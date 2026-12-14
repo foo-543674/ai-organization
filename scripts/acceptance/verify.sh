@@ -86,11 +86,20 @@ gates=$(jq -r --arg sha "$head_sha" --arg wf "$TRUSTED_WORKFLOW" --arg job "$GAT
   [ .[] | select(.workflow_path == $wf and .event == "pull_request" and .head_sha == $sha) ]
   | sort_by(.run_id) | last
   | if . == null then "missing"
-    else ([ .jobs[]? | select(.name == $job) ] | last
-          | if . == null then "missing-job" else (.conclusion // "pending") end)
+    else .status as $run_status
+         | ([ .jobs[]? | select(.name == $job) ] | last
+          | if . == null then
+              (if $run_status != "completed" then "running:" + ($run_status // "unknown") else "missing-job" end)
+            elif .status != "completed" then "running:" + (.status // "unknown")
+            else (.conclusion // "none") end)
     end' "$in/runs.json")
 case $gates in
   success) ;;
+  running:*)
+    # Not yet run to completion is not success (case 3), but the remedy is to wait, not to fix:
+    # the workflow_run trigger issues the verdict again when ci completes.
+    note_mech "決定的ゲート: $GATES_JOB ジョブがまだ終わっていません (${gates#running:})。成功するまでは不合格として数えます。CI が終わると判定は自動で出し直されるので、終わるのを待ってください。"
+    ;;
   missing)
     note_mech "決定的ゲート: 対象の HEAD ($head_sha) で $TRUSTED_WORKFLOW が実行されていません。CI の完了を待つか、CI を再実行してください。"
     ;;
