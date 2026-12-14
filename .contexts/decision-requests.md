@@ -94,7 +94,7 @@
 
 ## 済んだ作業: GitHub のリモートを使い始める (2026-12-14)
 
-人間の作業は残っていない。結果は `docs/remote-acceptance.md`「マージを止められるか (現在の状態)」(「PR に警告を出すだけ」)。この節は経緯の記録として残す。
+人間の作業は残っていない。この時点 (2026-12-14) の結果は「PR に警告を出すだけ」だった。2026-12-15 に `main` の ruleset を作った後の状態は `docs/remote-acceptance.md`「マージを止められるか (現在の状態)」。この節は経緯の記録として残す。
 
 - GitHub にリポジトリを作り (https://github.com/foo-543674/ai-organization 、public)、`origin` を設定した
 - `.github/CODEOWNERS` のオーナーのログインを `@foo-543674` にした (AI が作業ツリーで置き換えた。最初の commit に入る)
