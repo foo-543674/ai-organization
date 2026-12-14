@@ -1,0 +1,44 @@
+# Deterministic gates on GitHub (docs/remote-acceptance.md "検証の経路").
+# This workflow runs the pull request's code with read-only permissions. It does not decide
+# acceptance; acceptance.yml verifies its result from the default branch.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The job name "gates" is what acceptance.yml trusts. Do not rename it without changing
+  # scripts/acceptance/verify.sh in the same reviewed change.
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the dev image repository
+        run: echo "DEV_IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}-dev" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR (pull only)
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # DO NOT REMOVE OR WEAKEN: the same gate as the local pre-push hook, through the same entry.
+      - name: Push gate (./dev check push)
+        env:
+          AIORG_CONTAINER_ENGINE: docker
+        run: ./dev check push
+
+      # DO NOT REMOVE OR WEAKEN: dependency audit (docs/remote-acceptance.md 承認なしの条件).
+      - name: Dependency audit
+        env:
+          AIORG_CONTAINER_ENGINE: docker
+        run: ./dev pnpm audit --audit-level high

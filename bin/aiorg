@@ -1,0 +1,8 @@
+#!/bin/sh
+# The command agents call to claim a task and report its result (src/interfaces/cli/).
+# Runs the built CLI next to this file: <app root>/dist/server/interfaces/cli/main.js.
+# Build first (`./dev pnpm run build`). Usage: aiorg claim | aiorg report --artifact <text>
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+exec node "$root/dist/server/interfaces/cli/main.js" "$@"

@@ -1,0 +1,252 @@
+#!/bin/sh
+# Remote acceptance verifier (docs/remote-acceptance.md). A pure function of the inputs in
+# <in-dir> (collected by collect.sh); no network. Runs on the CI runner or in the dev image
+# (needs git, jq, awk).
+#
+# usage: verify.sh <in-dir> <out-dir>
+# writes: <out-dir>/verdict.md, <out-dir>/state (success|failure|error), <out-dir>/description
+# exit:   0 success, 1 failure (acceptance conditions not met), 2 error (verification path broken)
+set -eu
+
+[ "$#" -eq 2 ] || {
+  printf 'usage: verify.sh <in-dir> <out-dir>\n' >&2
+  exit 2
+}
+in=$1
+out=$2
+mkdir -p "$out"
+
+TRUSTED_WORKFLOW=".github/workflows/ci.yml"
+GATES_JOB="gates"
+TAB=$(printf '\t')
+
+mech="$out/.mechanical"
+human="$out/.human"
+pending="$out/.pending"
+: >"$mech"
+: >"$human"
+: >"$pending"
+
+broken() {
+  # The verification path itself failed: not an acceptance failure.
+  {
+    printf '# 受け入れ判定: 検証経路の故障\n\n'
+    printf '判定処理が入力を読めなかったため、受け入れ条件を判定していません。これは変更の不合格ではなく、検証の仕組みの故障です。\n\n'
+    printf -- '- 原因: %s\n' "$1"
+    printf -- '- 対処: acceptance workflow のログを確認し、入力の収集 (scripts/acceptance/collect.sh) を直してから判定を出し直してください。\n'
+  } >"$out/verdict.md"
+  printf 'error\n' >"$out/state"
+  printf '検証経路の故障 (詳細は判定の要約)\n' >"$out/description"
+  exit 2
+}
+
+for f in pr.json runs.json changed_files.txt codeowners contract_blob; do
+  [ -f "$in/$f" ] || broken "必要な入力 $f がありません"
+done
+jq -e 'type == "object" and (.head_sha | type == "string") and (.base_sha | type == "string") and (.author | type == "string")' \
+  "$in/pr.json" >/dev/null 2>&1 || broken "pr.json の形が想定と違います"
+jq -e 'type == "array"' "$in/runs.json" >/dev/null 2>&1 || broken "runs.json の形が想定と違います"
+reviews="$in/reviews.json"
+if [ -f "$reviews" ]; then
+  jq -e 'type == "array"' "$reviews" >/dev/null 2>&1 || broken "reviews.json の形が想定と違います"
+else
+  reviews="$out/.reviews.json"
+  printf '[]\n' >"$reviews"
+fi
+
+head_sha=$(jq -r '.head_sha' "$in/pr.json")
+base_sha=$(jq -r '.base_sha' "$in/pr.json")
+author=$(jq -r '.author' "$in/pr.json")
+contract_blob=$(tr -d ' \n' <"$in/contract_blob")
+decisions_file="$in/decision-requests.md"
+
+note_mech() { printf -- '- %s\n' "$*" >>"$mech"; }
+note_human() { printf -- '- %s\n' "$*" >>"$human"; }
+note_pending() { printf -- '- %s\n' "$*" >>"$pending"; }
+
+decision_is_settled() {
+  # True only when the default branch records the request as answered or withdrawn. A request
+  # that is open, or missing from the default branch, is still pending.
+  [ -f "$decisions_file" ] || return 1
+  awk -v id="$1" '
+    /^## / {
+      in_section = 0
+      rest = substr($0, 4)
+      if (index(rest, id) == 1 && substr(rest, length(id) + 1, 1) !~ /[0-9]/) in_section = 1
+      next
+    }
+    in_section && /^- 状態: *(answered|withdrawn) *$/ { found = 1 }
+    END { exit found ? 0 : 1 }' "$decisions_file"
+}
+
+# --- 1. deterministic gates ran and succeeded on this HEAD -----------------------------------
+# DO NOT REMOVE OR WEAKEN: only the trusted workflow's gates job counts; skipped, neutral or a
+# same-named check from another workflow is never success.
+gates=$(jq -r --arg sha "$head_sha" --arg wf "$TRUSTED_WORKFLOW" --arg job "$GATES_JOB" '
+  [ .[] | select(.workflow_path == $wf and .event == "pull_request" and .head_sha == $sha) ]
+  | sort_by(.run_id) | last
+  | if . == null then "missing"
+    else ([ .jobs[]? | select(.name == $job) ] | last
+          | if . == null then "missing-job" else (.conclusion // "pending") end)
+    end' "$in/runs.json")
+case $gates in
+  success) ;;
+  missing)
+    note_mech "決定的ゲート: 対象の HEAD ($head_sha) で $TRUSTED_WORKFLOW が実行されていません。CI の完了を待つか、CI を再実行してください。"
+    ;;
+  missing-job)
+    note_mech "決定的ゲート: $TRUSTED_WORKFLOW の run に $GATES_JOB ジョブがありません。workflow の定義を確認してください。"
+    ;;
+  *)
+    note_mech "決定的ゲート: $GATES_JOB ジョブの結論が $gates です (success 以外は不合格)。ログを見て直し、push し直してください。"
+    ;;
+esac
+
+# --- 2. review ledger snapshot --------------------------------------------------------------
+# DO NOT REMOVE OR WEAKEN: a missing, broken or stale snapshot is a failure, never a pass.
+snap="$in/snapshot.txt"
+field() { sed -n "s/^$1: //p" "$snap" | head -n 1; }
+snapshot_ok=yes
+if [ ! -f "$snap" ]; then
+  note_mech "レビュー台帳: スナップショットが提出されていません。scripts/review/ledger snapshot の出力を PR にコメントしてください。"
+  snapshot_ok=no
+elif ! grep -q '^<!-- aiorg-review-snapshot v1 -->$' "$snap" ||
+  ! grep -q '^<!-- /aiorg-review-snapshot -->$' "$snap" ||
+  ! grep -q '^--- rounds$' "$snap" || ! grep -q '^--- findings$' "$snap" ||
+  [ -z "$(field head)" ] || [ -z "$(field base)" ] || [ -z "$(field contract)" ] ||
+  [ -z "$(field diff_hash)" ] || [ -z "$(field content_hash)" ]; then
+  note_mech "レビュー台帳: スナップショットが壊れています (必要な行がありません)。scripts/review/ledger snapshot の出力をそのまま提出し直してください。"
+  snapshot_ok=no
+fi
+
+if [ "$snapshot_ok" = yes ]; then
+  if [ "$(field head)" != "$head_sha" ]; then
+    note_mech "レビュー台帳: スナップショットの head ($(field head)) が PR の HEAD ($head_sha) と違います。現在の HEAD でレビューし直し、スナップショットを出し直してください。"
+  fi
+  if [ "$(field base)" != "$base_sha" ]; then
+    note_mech "レビュー台帳: スナップショットの base ($(field base)) が現在の base ($base_sha) と違います。base に追従してからレビューし直してください。"
+  fi
+  if [ "$(field contract)" != "$contract_blob" ]; then
+    note_mech "レビュー台帳: スナップショットのレビュー契約の版が既定ブランチの docs/review-contract.md と違います。現在の契約でレビューし直してください。"
+  fi
+  body="$out/.snapshot-body"
+  sed -n '/^--- rounds$/,/^<!-- \/aiorg-review-snapshot -->$/p' "$snap" | sed '$d' >"$body"
+  if [ "$(git hash-object --stdin <"$body")" != "$(field content_hash)" ]; then
+    note_mech "レビュー台帳: スナップショットの内容が content_hash と一致しません (編集された可能性)。出し直してください。"
+  fi
+  rounds_part="$out/.rounds"
+  findings_part="$out/.findings"
+  sed -n '/^--- rounds$/,/^--- findings$/p' "$body" | sed '1d;$d' >"$rounds_part"
+  sed -n '/^--- findings$/,$p' "$body" | sed '1d' >"$findings_part"
+  if ! awk -F "$TAB" -v h="$(field diff_hash)" '$2 == "push" && $3 == h && $6 == "completed" { f = 1 } END { exit f ? 0 : 1 }' "$rounds_part"; then
+    note_mech "レビュー台帳: push の対象 diff ($(field diff_hash)) をレビューした完了済みの回がありません。"
+  fi
+  while IFS="$TAB" read -r id _round severity state target _basis disposition _origin escalation _at; do
+    [ -n "$id" ] || continue
+    [ "$severity" = minor ] && continue
+    case $state in
+      resolved) ;;
+      rejected)
+        [ "$disposition" != "-" ] || note_mech "レビュー台帳: $id ($severity) が根拠なしで却下されています。"
+        ;;
+      deferred)
+        if [ "$severity" = critical ]; then
+          note_mech "レビュー台帳: $id (critical) が保留になっています。critical は保留にできません。"
+        elif [ "$disposition" = "-" ]; then
+          note_mech "レビュー台帳: $id (important) が根拠なしで保留されています。"
+        fi
+        ;;
+      escalated)
+        note_pending "$id ($severity, $target) はエスカレーション中です (判断依頼 $escalation)。裁定が出て解消が確認されるまで受け入れられません。"
+        ;;
+      *)
+        note_mech "レビュー台帳: $id ($severity) が $state のままです ($target)。直して解消の確認を受けてください。"
+        ;;
+    esac
+  done <"$findings_part"
+
+  for dr in $(field decisions); do
+    [ "$dr" = "-" ] && continue
+    if ! decision_is_settled "$dr"; then
+      note_pending "この変更は未裁定の判断依頼 $dr に依存しています (既定ブランチの .contexts/decision-requests.md で answered / withdrawn になっていません)。"
+    fi
+  done
+fi
+
+# --- 3. protected files need human approval -----------------------------------------------------
+# DO NOT REMOVE OR WEAKEN: changing the acceptance criteria themselves needs a human.
+protected=$(awk '
+  function glob_to_regex(p,   r) {
+    anchored = (substr(p, 1, 1) == "/")
+    if (anchored) p = substr(p, 2)
+    dir = (substr(p, length(p), 1) == "/")
+    r = p
+    gsub(/[.+?(){}|^$]/, "\\\\&", r)
+    gsub(/\*\*/, "\001", r)
+    gsub(/\*/, "[^/]*", r)
+    gsub(/\001/, ".*", r)
+    if (dir) r = r ".*"
+    if (anchored || index(p, "/") > 0) return "^" r "$"
+    return "(^|/)" r "$"
+  }
+  FNR == NR {
+    sub(/#.*/, "")
+    if (NF == 0) next
+    patterns[++n] = glob_to_regex($1)
+    next
+  }
+  NF > 0 {
+    for (i = 1; i <= n; i++) if ($0 ~ patterns[i]) { print $0; break }
+  }' "$in/codeowners" "$in/changed_files.txt")
+
+if [ -n "$protected" ]; then
+  approvals=$(jq --arg sha "$head_sha" --arg author "$author" \
+    '[ .[] | select(.state == "APPROVED" and .commit_id == $sha and .user != $author) ] | length' "$reviews")
+  files=$(printf '%s' "$protected" | tr '\n' ' ')
+  if [ "$approvals" -eq 0 ]; then
+    note_human "人間の確認が必要、受け入れ保証なし: 基準ファイルが変更されています ($files)。PR の作成者以外が現在の HEAD を approve するまで受け入れられません (承認後の push で承認は失効します)。"
+  else
+    note_human "基準ファイルの変更 ($files) は、現在の HEAD に対して人間が承認しています。"
+  fi
+else
+  note_human "基準ファイルの変更はありません。"
+fi
+
+# --- verdict ----------------------------------------------------------------------------------------
+state=success
+[ -s "$mech" ] && state=failure
+[ -s "$pending" ] && state=failure
+grep -q '^- 人間の確認が必要' "$human" && state=failure
+
+{
+  if [ "$state" = success ]; then
+    printf '# 受け入れ判定: 条件を満たしています\n\n'
+  else
+    printf '# 受け入れ判定: 条件を満たしていません\n\n'
+  fi
+  printf '対象: HEAD %s / base %s\n\n' "$head_sha" "$base_sha"
+  printf '> この構成は PR に警告を出すだけで、GitHub はマージを止めません (docs/remote-acceptance.md「マージを止められるか」)。\n'
+  printf '> 機械的な検証が成功しても、人間の承認と受け入れ保証は別の項目です。\n\n'
+  printf '## 機械的な検証\n\n'
+  if [ -s "$mech" ]; then cat "$mech"; else printf -- '- すべて成功しました (決定的ゲート、レビュー台帳のスナップショット)。\n'; fi
+  printf '\n## 人間の承認・受け入れ保証\n\n'
+  cat "$human"
+  printf '\n## 人間の判断待ち\n\n'
+  if [ -s "$pending" ]; then cat "$pending"; else printf -- '- ありません。\n'; fi
+} >"$out/verdict.md"
+
+printf '%s\n' "$state" >"$out/state"
+# Short fixed phrases only: the commit status description is limited to 140 characters.
+mech_count=$(grep -c '^- ' "$mech" || true)
+pending_count=$(grep -c '^- ' "$pending" || true)
+if grep -q '^- 人間の確認が必要' "$human"; then human_needed=要; else human_needed=不要; fi
+if [ "$state" = success ]; then
+  printf '受け入れ条件を満たしています (警告のみの構成)\n' >"$out/description"
+else
+  printf '不合格: 機械的な検証 %s 件 / 判断待ち %s 件 / 人間の確認 %s\n' \
+    "$mech_count" "$pending_count" "$human_needed" >"$out/description"
+fi
+rm -f "$mech" "$human" "$pending" "$out/.snapshot-body" "$out/.rounds" "$out/.findings" "$out/.reviews.json"
+
+[ "$state" = success ] && exit 0
+exit 1

@@ -1,0 +1,388 @@
+#!/bin/sh
+# Review ledger (docs/review-contract.md "台帳の形式と置き場所").
+#
+# Runs on a bare host: only git and POSIX tools (sh, awk, sed, grep, tr, date). No node/jq.
+# Only the reviewer (a context separate from the implementer) may change the ledger state.
+set -eu
+
+EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+# Diff options pinned so the hash does not depend on user git config (external diff, color,
+# textconv, prefixes) and matches between the host and the dev image.
+DIFF_OPTS="--binary --no-ext-diff --no-color --no-textconv --src-prefix=a/ --dst-prefix=b/"
+TAB=$(printf '\t')
+
+die() {
+  printf 'ledger: %s\n' "$*" >&2
+  exit 2
+}
+
+usage() {
+  cat <<'USAGE'
+usage: scripts/review/ledger <subcommand> [options]
+
+  help                                   show this help
+  path                                   print the ledger directory of the current branch
+  diff-hash commit|push [--head SHA] [--base REF]
+                                         print the hash of the reviewed diff
+  round commit|push completed|failed --reviewer NAME [--note TEXT] [--head SHA] [--base REF]
+                                         record a review round for the current diff (prints R-id)
+  finding --round R-id --id F-id|new --severity critical|important|minor
+          --state open|fixed-unconfirmed|resolved|rejected|deferred|escalated
+          --target TEXT --basis TEXT [--disposition TEXT] [--origin TEXT] [--escalation DR-id]
+                                         record a finding state (prints F-id)
+  show                                   print rounds and the current state of each finding
+  check commit|push [--head SHA] [--base REF]
+                                         exit 0 if the gate allows, 1 if it blocks
+  snapshot [--head SHA] [--base REF] [--decisions "DR-0001 DR-0002"]
+                                         print the snapshot to submit as a PR comment
+
+Rules: docs/review-contract.md. push base: --base, $AIORG_REVIEW_BASE, origin/main, main,
+else the empty tree.
+USAGE
+}
+
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git work tree"
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || printf 'detached')
+# Reversible-enough encoding: "_" is escaped first so "a/b" and "a__b" do not collide.
+branch_dir=$(printf '%s' "$branch" | sed 's#_#_u#g; s#/#_s#g; s#[^A-Za-z0-9._-]#_x#g')
+ledger_dir="$common_dir/aiorg-review/$branch_dir"
+rounds="$ledger_dir/rounds.tsv"
+findings="$ledger_dir/findings.tsv"
+decisions_file="$toplevel/.contexts/decision-requests.md"
+
+clean() {
+  # Tabs and newlines would break the TSV; empty values are stored as "-" because tab is IFS
+  # whitespace and `read` would otherwise merge adjacent empty fields.
+  value=$(printf '%s' "$1" | tr '\t\r\n' '   ')
+  printf '%s' "${value:--}"
+}
+
+now() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+ensure_ledger() {
+  mkdir -p "$ledger_dir"
+  [ -f "$rounds" ] || : >"$rounds"
+  [ -f "$findings" ] || : >"$findings"
+}
+
+# --- diff hash ------------------------------------------------------------------------------
+resolve_base() {
+  # $1: explicit base or empty. Prints a commit SHA or nothing.
+  for ref in "$1" "${AIORG_REVIEW_BASE:-}" origin/main main; do
+    [ -n "$ref" ] || continue
+    if sha=$(git rev-parse --verify --quiet "$ref^{commit}"); then
+      printf '%s' "$sha"
+      return 0
+    fi
+  done
+  return 0
+}
+
+push_range_start() {
+  # $1: head SHA, $2: explicit base. Prints the commit or tree the push diff starts from.
+  base_sha=$(resolve_base "$2")
+  if [ -z "$base_sha" ]; then
+    printf '%s' "$EMPTY_TREE"
+    return 0
+  fi
+  mb=$(git merge-base "$base_sha" "$1" 2>/dev/null || true)
+  if [ -z "$mb" ] || [ "$mb" = "$1" ]; then
+    # No common history, or head is the base itself (e.g. on main without a remote).
+    printf '%s' "$EMPTY_TREE"
+  else
+    printf '%s' "$mb"
+  fi
+}
+
+diff_hash() {
+  # $1: scope, $2: head (may be empty), $3: base (may be empty)
+  tmp=$(mktemp)
+  case $1 in
+    commit)
+      # shellcheck disable=SC2086 # DIFF_OPTS is a fixed list of words
+      git diff --cached $DIFF_OPTS >"$tmp"
+      ;;
+    push)
+      head_sha=$(git rev-parse --verify "${2:-HEAD}^{commit}") || die "unknown head: ${2:-HEAD}"
+      start=$(push_range_start "$head_sha" "$3")
+      # shellcheck disable=SC2086 # DIFF_OPTS is a fixed list of words
+      git diff $DIFF_OPTS "$start" "$head_sha" >"$tmp"
+      ;;
+    *)
+      rm -f "$tmp"
+      die "scope must be commit or push"
+      ;;
+  esac
+  git hash-object --stdin <"$tmp"
+  rm -f "$tmp"
+}
+
+# --- ids ------------------------------------------------------------------------------------
+next_id() {
+  # $1: prefix, $2: file
+  awk -F "$TAB" -v prefix="$1" '
+    { n = $1; sub("^" prefix "-", "", n); if (n + 0 > max) max = n + 0 }
+    END { printf "%s-%04d\n", prefix, max + 1 }' "$2"
+}
+
+current_findings() {
+  # Last row per finding id, in order of first appearance.
+  awk -F "$TAB" '
+    !($1 in last) { order[++count] = $1 }
+    { last[$1] = $0 }
+    END { for (i = 1; i <= count; i++) print last[order[i]] }' "$findings"
+}
+
+decision_is_open() {
+  # $1: DR id. True when .contexts/decision-requests.md has "## <id>" whose section says open.
+  [ -f "$decisions_file" ] || return 1
+  awk -v id="$1" '
+    /^## / {
+      in_section = 0
+      rest = substr($0, 4)
+      if (index(rest, id) == 1) {
+        next_char = substr(rest, length(id) + 1, 1)
+        if (next_char !~ /[0-9]/) in_section = 1
+      }
+      next
+    }
+    in_section && /^- 状態: *open *$/ { found = 1 }
+    END { exit found ? 0 : 1 }' "$decisions_file"
+}
+
+# --- argument parsing helpers ---------------------------------------------------------------
+opt_head=""
+opt_base=""
+opt_reviewer=""
+opt_note=""
+opt_decisions=""
+opt_round=""
+opt_id=""
+opt_severity=""
+opt_state=""
+opt_target=""
+opt_basis=""
+opt_disposition=""
+opt_origin="unknown"
+opt_escalation="-"
+
+parse_options() {
+  while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || die "option $1 needs a value"
+    case $1 in
+      --head) opt_head=$2 ;;
+      --base) opt_base=$2 ;;
+      --reviewer) opt_reviewer=$2 ;;
+      --note) opt_note=$2 ;;
+      --decisions) opt_decisions=$2 ;;
+      --round) opt_round=$2 ;;
+      --id) opt_id=$2 ;;
+      --severity) opt_severity=$2 ;;
+      --state) opt_state=$2 ;;
+      --target) opt_target=$2 ;;
+      --basis) opt_basis=$2 ;;
+      --disposition) opt_disposition=$2 ;;
+      --origin) opt_origin=$2 ;;
+      --escalation) opt_escalation=$2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift 2
+  done
+}
+
+# --- subcommands ----------------------------------------------------------------------------
+cmd_round() {
+  [ "$#" -ge 2 ] || die "usage: ledger round commit|push completed|failed --reviewer NAME"
+  scope=$1
+  outcome=$2
+  shift 2
+  parse_options "$@"
+  case $scope in commit | push) ;; *) die "scope must be commit or push" ;; esac
+  case $outcome in completed | failed) ;; *) die "outcome must be completed or failed" ;; esac
+  [ -n "$opt_reviewer" ] || die "--reviewer is required"
+  ensure_ledger
+  hash=$(diff_hash "$scope" "$opt_head" "$opt_base")
+  id=$(next_id R "$rounds")
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$scope" "$hash" "$(now)" \
+    "$(clean "$opt_reviewer")" "$outcome" "$(clean "$opt_note")" >>"$rounds"
+  printf '%s\n' "$id"
+}
+
+cmd_finding() {
+  parse_options "$@"
+  ensure_ledger
+  [ -n "$opt_round" ] || die "--round is required"
+  awk -F "$TAB" -v r="$opt_round" '$1 == r { found = 1 } END { exit found ? 0 : 1 }' "$rounds" ||
+    die "unknown round: $opt_round"
+  case $opt_severity in critical | important | minor) ;; *) die "--severity must be critical, important or minor" ;; esac
+  case $opt_state in
+    open | fixed-unconfirmed | resolved | rejected | deferred | escalated) ;;
+    *) die "--state must be open, fixed-unconfirmed, resolved, rejected, deferred or escalated" ;;
+  esac
+  [ -n "$opt_target" ] || die "--target is required"
+  [ -n "$opt_basis" ] || die "--basis is required"
+  if [ "$opt_state" = deferred ] && [ "$opt_severity" = critical ]; then
+    die "a critical finding cannot be deferred (docs/review-contract.md)"
+  fi
+  case $opt_state in
+    resolved | rejected | deferred)
+      [ -n "$opt_disposition" ] || die "--disposition (evidence) is required for $opt_state"
+      ;;
+  esac
+  if [ "$opt_state" = escalated ]; then
+    printf '%s' "$opt_escalation" | grep -Eq '^DR-[0-9]+$' ||
+      die "--escalation DR-xxxx is required for escalated"
+  fi
+  if [ "$opt_id" = new ]; then
+    id=$(next_id F "$findings")
+  else
+    printf '%s' "$opt_id" | grep -Eq '^F-[0-9]+$' || die "--id must be F-xxxx or new"
+    awk -F "$TAB" -v f="$opt_id" '$1 == f { found = 1 } END { exit found ? 0 : 1 }' "$findings" ||
+      die "unknown finding: $opt_id (use --id new for a new finding)"
+    id=$opt_id
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$opt_round" "$opt_severity" \
+    "$opt_state" "$(clean "$opt_target")" "$(clean "$opt_basis")" \
+    "$(clean "$opt_disposition")" "$(clean "$opt_origin")" "$(clean "$opt_escalation")" \
+    "$(now)" >>"$findings"
+  printf '%s\n' "$id"
+}
+
+cmd_show() {
+  ensure_ledger
+  printf '# ledger: %s\n# rounds (round_id scope diff_hash recorded_at reviewer outcome note)\n' "$ledger_dir"
+  cat "$rounds"
+  printf '# findings, current state (finding_id round_id severity state target basis disposition origin escalation_ref recorded_at)\n'
+  current_findings
+}
+
+cmd_check() {
+  [ "$#" -ge 1 ] || die "usage: ledger check commit|push"
+  scope=$1
+  shift
+  parse_options "$@"
+  ensure_ledger
+  hash=$(diff_hash "$scope" "$opt_head" "$opt_base")
+  blocked=0
+
+  # DO NOT REMOVE OR WEAKEN: no completed review round for this exact diff means "not reviewed".
+  # A failed round (no or broken reviewer output) is a processing failure, never "no findings".
+  round_state=$(awk -F "$TAB" -v s="$scope" -v h="$hash" '
+    $2 == s && $3 == h { if ($6 == "completed") c = 1; else if ($6 == "failed") f = 1 }
+    END { if (c) print "completed"; else if (f) print "failed"; else print "none" }' "$rounds")
+  case $round_state in
+    none)
+      printf 'BLOCKED: no review record for the current %s diff (%s).\n' "$scope" "$hash"
+      blocked=1
+      ;;
+    failed)
+      printf 'BLOCKED: the review of the current %s diff produced no usable output (failed round). Run the review again.\n' "$scope"
+      blocked=1
+      ;;
+  esac
+
+  # DO NOT REMOVE OR WEAKEN: per-finding completion rules (docs/review-contract.md 完了の判定).
+  tmp=$(mktemp)
+  current_findings >"$tmp"
+  while IFS="$TAB" read -r id _round severity state target _basis disposition _origin escalation _at; do
+    [ -n "$id" ] || continue
+    case $severity in
+      minor) continue ;;
+    esac
+    case $state in
+      resolved) continue ;;
+      rejected | deferred)
+        if [ "$state" = deferred ] && [ "$severity" = critical ]; then
+          printf 'BLOCKED: %s (critical) is deferred; critical findings cannot be deferred.\n' "$id"
+          blocked=1
+        elif [ "$disposition" = "-" ]; then
+          printf 'BLOCKED: %s (%s) is %s without a recorded reason.\n' "$id" "$severity" "$state"
+          blocked=1
+        fi
+        ;;
+      escalated)
+        if ! decision_is_open "$escalation"; then
+          printf 'BLOCKED: %s (%s) is escalated but %s is not an open decision request in .contexts/decision-requests.md.\n' "$id" "$severity" "$escalation"
+          blocked=1
+        fi
+        ;;
+      *)
+        printf 'BLOCKED: %s (%s) is %s at %s.\n' "$id" "$severity" "$state" "$target"
+        blocked=1
+        ;;
+    esac
+  done <"$tmp"
+  rm -f "$tmp"
+
+  if [ "$blocked" -eq 0 ]; then
+    printf 'review gate (%s): OK\n' "$scope"
+    return 0
+  fi
+  printf 'See AGENTS.md "レビューゲート" and docs/review-contract.md. Do not bypass the gate.\n'
+  return 1
+}
+
+repo_slug() {
+  url=$(git remote get-url origin 2>/dev/null || true)
+  slug=$(printf '%s' "$url" | sed -n 's#^.*github\.com[:/]\(.*\)$#\1#p' | sed 's#\.git$##')
+  printf '%s' "${slug:-unknown}"
+}
+
+cmd_snapshot() {
+  parse_options "$@"
+  ensure_ledger
+  head_sha=$(git rev-parse --verify "${opt_head:-HEAD}^{commit}") || die "unknown head"
+  base_sha=$(resolve_base "$opt_base")
+  start=$(push_range_start "$head_sha" "$opt_base")
+  if [ "$start" = "$EMPTY_TREE" ]; then merge_base=-; else merge_base=$start; fi
+  contract=$(git hash-object "$toplevel/docs/review-contract.md")
+  hash=$(diff_hash push "$head_sha" "$opt_base")
+  body=$(mktemp)
+  {
+    printf -- '--- rounds\n'
+    cat "$rounds"
+    printf -- '--- findings\n'
+    current_findings
+  } >"$body"
+  content_hash=$(git hash-object --stdin <"$body")
+  printf '<!-- aiorg-review-snapshot v1 -->\n'
+  printf 'repo: %s\n' "$(repo_slug)"
+  printf 'head: %s\n' "$head_sha"
+  printf 'base: %s\n' "${base_sha:--}"
+  printf 'merge_base: %s\n' "$merge_base"
+  printf 'range: merge_base..head\n'
+  printf 'contract: %s\n' "$contract"
+  printf 'diff_hash: %s\n' "$hash"
+  printf 'decisions: %s\n' "${opt_decisions:--}"
+  printf 'content_hash: %s\n' "$content_hash"
+  cat "$body"
+  printf '<!-- /aiorg-review-snapshot -->\n'
+  rm -f "$body"
+}
+
+[ "$#" -ge 1 ] || {
+  usage
+  exit 2
+}
+sub=$1
+shift
+case $sub in
+  help | -h | --help) usage ;;
+  path) printf '%s\n' "$ledger_dir" ;;
+  diff-hash)
+    [ "$#" -ge 1 ] || die "usage: ledger diff-hash commit|push"
+    scope=$1
+    shift
+    parse_options "$@"
+    diff_hash "$scope" "$opt_head" "$opt_base"
+    ;;
+  round) cmd_round "$@" ;;
+  finding) cmd_finding "$@" ;;
+  show) cmd_show ;;
+  check) cmd_check "$@" ;;
+  snapshot) cmd_snapshot "$@" ;;
+  *) die "unknown subcommand: $sub (see: scripts/review/ledger help)" ;;
+esac

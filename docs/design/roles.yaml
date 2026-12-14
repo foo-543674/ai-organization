@@ -1,0 +1,76 @@
+# MVP の Role の定義 (正本)。
+# 概念の定義は docs/design/domain.md、検証は src/domain の型と docs/design の検査テストが持つ。
+# 値が決まっていない項目は空にせず `undecided` と理由を書く (推測で埋めない)。
+version: 1
+
+# Role が活動を始める合図。LLM ではなく決まったプログラムが配る。
+events:
+  - id: owner-spoke
+    description: オーナーが入口に話しかけた
+  - id: escalation-raised
+    description: 判断の要求 (Escalation) が出た
+  - id: unclaimed-task-exists
+    description: まだ誰も引き受けていない Task がある
+  - id: decision-recorded
+    description: Decision (判断と理由) が記録された
+
+roles:
+  - id: front-desk
+    name: 窓口
+    summary: オーナーとの唯一の入口
+    responsibilities:
+      - 依頼を Task にする
+      - 判断の要求をまとめて並べる (どの Task の、何のための判断かを添える)
+      - オーナーの答えを Decision として記録する
+      - 誰が何を進めているかを答える
+    authority:
+      undecided: MVP の範囲で明示された権限はまだない
+    observes:
+      - オーナーからの入力
+      - Escalation の一覧
+      - Task の引き受け状態
+    starts_when:
+      - owner-spoke
+      - escalation-raised
+    judgment_criteria:
+      undecided: 判断の要求をまとめる単位と並べ順の基準は未定
+    metrics:
+      undecided: 評価指標は未定
+
+  - id: executor
+    name: 遂行役
+    summary: Task を引き受けて遂行し、Artifact を出す
+    responsibilities:
+      - Task を引き受ける (引き受けを記録してから始める)
+      - Task を遂行し、Artifact を出す
+      - 判断できないことを Escalation にする
+    authority:
+      undecided: MVP の範囲で明示された権限はまだない
+    observes:
+      - まだ誰も引き受けていない Task
+      - 組織とオーナーのコンテキスト
+    starts_when:
+      - unclaimed-task-exists
+    judgment_criteria:
+      undecided: 自分で判断するか Escalation にするかの基準は、コンテキストの更新で育てる
+    metrics:
+      undecided: 評価指標は未定
+
+  - id: context-curator
+    name: コンテキスト管理役
+    summary: Decision の理由を層に分け、持ち主のリポジトリへ書き足す
+    responsibilities:
+      - Decision の理由を Context の層に分ける (docs/design/context-layers.yaml)
+      - 層ごとの持ち主のリポジトリへ書き足す
+      - 次の似た仕事で、書き足した知識が効いたかを確かめる
+    authority:
+      undecided: MVP の範囲で明示された権限はまだない
+    observes:
+      - 記録された Decision
+      - 次の似た Task での判断
+    starts_when:
+      - decision-recorded
+    judgment_criteria:
+      undecided: 理由を層に分ける基準は context-layers.yaml の層の定義に従う。それ以上の基準は未定
+    metrics:
+      undecided: 評価指標は未定

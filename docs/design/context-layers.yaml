@@ -1,0 +1,58 @@
+# Context の層と持ち主 (正本)。
+# コンテキスト管理役 (docs/design/roles.yaml の context-curator) は Decision の理由をこの層に分ける。
+version: 1
+
+owners:
+  - id: task
+    description: その Task。Task が終われば効かなくなる
+  - id: owner
+    description: Owner のコンテキストのリポジトリ。全組織に効く
+  - id: organization
+    description: その Organization のコンテキストのリポジトリ
+
+layers:
+  - id: one-off
+    name: 今回だけの判断
+    owner: task
+    examples: []
+  - id: universal-way-of-thinking
+    name: 普遍の考え方・振る舞い
+    owner: owner
+    applies_to: 全組織
+    examples:
+      - コンテキストの自己改善
+      - 指摘のパターンから意図を読む
+  - id: situational-way-of-thinking
+    name: 場面で使い分ける考え方
+    owner: owner
+    applies_to: 各 Organization が選んで使う
+    examples:
+      - 組織論
+      - 設計論
+      - 創作論
+  - id: purpose-context
+    name: 目的の文脈
+    owner: organization
+    applies_to: その Organization
+    examples:
+      - 固有の知識
+      - 調べ方
+      - 文書のありか
+
+# 両方にまたがる理由の分け方
+split_rules:
+  - when: 理由が考え方と目的の具体の両方にまたがる
+    then:
+      - 考え方の部分を一般の形にして owner の層 (universal-way-of-thinking か situational-way-of-thinking) へ
+      - 具体の部分を organization の層 (purpose-context) へ
+
+# 書き込みの経路
+write_policy:
+  - target: organization
+    gate: none
+    note: 承認なしで反映し、不都合は事後に直す
+  - target: owner
+    gate: owner-reviews-diff-before-push
+    note: >-
+      組織のリポジトリで出た考え方をオーナーのリポジトリへ書くときは、push の前に止まり、
+      オーナーが差分を見てから push する。仕事の中身が外に出る経路をここ 1 本に絞る

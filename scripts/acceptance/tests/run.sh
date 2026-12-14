@@ -1,0 +1,197 @@
+#!/bin/sh
+# Tests for scripts/acceptance/verify.sh: cases 1-10 of docs/remote-acceptance.md
+# "確かめるケース" with fixed inputs. Needs git, jq and awk (all in the dev image).
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+verify="$here/../verify.sh"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+failures=0
+n=0
+
+HEAD=1111111111111111111111111111111111111111
+NEW_HEAD=2222222222222222222222222222222222222222
+BASE=3333333333333333333333333333333333333333
+NEW_BASE=4444444444444444444444444444444444444444
+CONTRACT=5555555555555555555555555555555555555555
+DIFF=6666666666666666666666666666666666666666
+TAB=$(printf '\t')
+
+round_line() { printf 'R-0001%spush%s%s%s2026-12-14T00:00:00Z%scodex%scompleted%s-\n' "$TAB" "$TAB" "$DIFF" "$TAB" "$TAB" "$TAB" "$TAB"; }
+finding_line() {
+  # $1 id, $2 severity, $3 state, $4 disposition, $5 escalation
+  printf '%s\tR-0001\t%s\t%s\tsrc/a.ts:1\tbasis\t%s\tinitial\t%s\t2026-12-14T00:00:00Z\n' "$1" "$2" "$3" "$4" "$5"
+}
+
+# make_case <name>: writes a fully passing input set into $dir; tests then break one thing.
+make_case() {
+  n=$((n + 1))
+  name=$1
+  dir="$work/case$n"
+  mkdir -p "$dir/in"
+  jq -n --arg h "$HEAD" --arg b "$BASE" \
+    '{number: 7, head_sha: $h, base_sha: $b, base_ref: "main", author: "owner"}' >"$dir/in/pr.json"
+  jq -n --arg h "$HEAD" '[{run_id: 10, workflow_path: ".github/workflows/ci.yml", event: "pull_request",
+    head_sha: $h, status: "completed", conclusion: "success",
+    jobs: [{name: "gates", status: "completed", conclusion: "success"}]}]' >"$dir/in/runs.json"
+  printf 'src/domain/task.ts\nweb/app.tsx\n' >"$dir/in/changed_files.txt"
+  printf '# protected\n/AGENTS.md @owner\n/scripts/checks/ @owner\n/.github/workflows/ @owner\n*.cjs @owner\n' >"$dir/in/codeowners"
+  printf '%s\n' "$CONTRACT" >"$dir/in/contract_blob"
+  printf '[]\n' >"$dir/in/reviews.json"
+  printf '# 判断依頼\n\n## DR-0001: pending\n\n- 状態: open\n\n## DR-0002: done\n\n- 状態: answered\n' >"$dir/in/decision-requests.md"
+  snap_head=$HEAD
+  snap_base=$BASE
+  snap_contract=$CONTRACT
+  snap_decisions=-
+  snap_findings=$(finding_line F-0001 important rejected "spec allows it" -)
+}
+
+write_snapshot() {
+  body="$dir/body"
+  {
+    printf -- '--- rounds\n'
+    round_line
+    printf -- '--- findings\n'
+    printf '%s\n' "$snap_findings"
+  } >"$body"
+  {
+    printf '<!-- aiorg-review-snapshot v1 -->\n'
+    printf 'repo: owner/ai-organization\nhead: %s\nbase: %s\nmerge_base: %s\n' "$snap_head" "$snap_base" "$snap_base"
+    printf 'range: merge_base..head\ncontract: %s\ndiff_hash: %s\ndecisions: %s\n' "$snap_contract" "$DIFF" "$snap_decisions"
+    printf 'content_hash: %s\n' "$(git hash-object --stdin <"$body")"
+    cat "$body"
+    printf '<!-- /aiorg-review-snapshot -->\n'
+  } >"$dir/in/snapshot.txt"
+}
+
+run_case() {
+  # $1 expected exit, $2 expected text in verdict.md (or empty)
+  set +e
+  sh "$verify" "$dir/in" "$dir/out" >/dev/null 2>"$dir/stderr"
+  code=$?
+  set -e
+  if [ "$code" -ne "$1" ]; then
+    printf 'FAIL %s (exit %s, expected %s)\n' "$name" "$code" "$1"
+    sed 's/^/    /' "$dir/out/verdict.md" "$dir/stderr" 2>/dev/null || true
+    failures=$((failures + 1))
+    return 0
+  fi
+  if [ -n "$2" ] && ! grep -q -- "$2" "$dir/out/verdict.md"; then
+    printf 'FAIL %s (verdict lacks: %s)\n' "$name" "$2"
+    sed 's/^/    /' "$dir/out/verdict.md"
+    failures=$((failures + 1))
+    return 0
+  fi
+  printf 'PASS %s\n' "$name"
+}
+
+make_case "all conditions met => success, still states that it only warns"
+write_snapshot
+run_case 0 "GitHub はマージを止めません"
+
+make_case "case 1a: no snapshot => failure"
+run_case 1 "スナップショットが提出されていません"
+
+make_case "case 1b: garbled snapshot => failure"
+printf '<!-- aiorg-review-snapshot v1 -->\nhead: x\n' >"$dir/in/snapshot.txt"
+run_case 1 "スナップショットが壊れています"
+
+make_case "case 1c: edited snapshot (content_hash mismatch) => failure"
+write_snapshot
+sed 's/spec allows it/edited later/' "$dir/in/snapshot.txt" >"$dir/edited" && mv "$dir/edited" "$dir/in/snapshot.txt"
+run_case 1 "content_hash と一致しません"
+
+make_case "case 2: snapshot for an older HEAD => failure"
+write_snapshot
+jq --arg h "$NEW_HEAD" '.head_sha = $h' "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
+jq --arg h "$NEW_HEAD" '.[0].head_sha = $h' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "PR の HEAD"
+
+make_case "case 3a: gates job skipped => failure"
+write_snapshot
+jq '.[0].jobs[0].conclusion = "skipped"' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "結論が skipped"
+
+make_case "case 3b: gates never ran on this HEAD => failure"
+write_snapshot
+printf '[]\n' >"$dir/in/runs.json"
+run_case 1 "実行されていません"
+
+make_case "case 4: unresolved critical in the snapshot => failure"
+snap_findings=$(finding_line F-0001 critical open - -)
+write_snapshot
+run_case 1 "F-0001 (critical) が open"
+
+make_case "case 5: same-named success from an untrusted workflow => failure"
+write_snapshot
+jq '.[0].workflow_path = ".github/workflows/other.yml"' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "実行されていません"
+
+make_case "case 6: protected file changed without approval => human check needed"
+write_snapshot
+printf 'scripts/checks/push.sh\n.dependency-cruiser.cjs\n' >>"$dir/in/changed_files.txt"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6b: protected file changed with approval on HEAD by a non-author => success"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+jq -n --arg h "$HEAD" '[{user: "reviewer", state: "APPROVED", commit_id: $h}]' >"$dir/in/reviews.json"
+run_case 0 "現在の HEAD に対して人間が承認しています"
+
+make_case "case 6c: renaming a protected file away counts as changing it"
+write_snapshot
+printf 'eslint.config.mjs\nAGENTS.md\n' >>"$dir/in/changed_files.txt"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 7: approval given before the last push does not count"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+jq -n --arg h "$NEW_HEAD" '[{user: "reviewer", state: "APPROVED", commit_id: $h}]' >"$dir/in/reviews.json"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 7b: self-approval by the PR author does not count"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+jq -n --arg h "$HEAD" '[{user: "owner", state: "APPROVED", commit_id: $h}]' >"$dir/in/reviews.json"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 8: inputs unreadable => verification path broken (not a failure)"
+rm "$dir/in/runs.json"
+run_case 2 "検証経路の故障"
+
+make_case "case 9a: base advanced after the snapshot => failure"
+write_snapshot
+jq --arg b "$NEW_BASE" '.base_sha = $b' "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
+run_case 1 "現在の base"
+
+make_case "case 9b: review contract changed after the snapshot => failure"
+snap_contract=7777777777777777777777777777777777777777
+write_snapshot
+run_case 1 "レビュー契約の版"
+
+make_case "case 10a: depends on an open decision request => pending and failure"
+snap_decisions="DR-0001 DR-0002"
+write_snapshot
+run_case 1 "未裁定の判断依頼 DR-0001"
+
+make_case "case 10b: escalated finding => pending and failure"
+snap_findings=$(finding_line F-0003 critical escalated - DR-0001)
+write_snapshot
+run_case 1 "エスカレーション中です"
+
+make_case "case 10c: decision request missing from the default branch is pending"
+snap_decisions=DR-0099
+write_snapshot
+run_case 1 "未裁定の判断依頼 DR-0099"
+
+make_case "case 10d: answered decision request is not pending"
+snap_decisions=DR-0002
+write_snapshot
+run_case 0 ""
+
+if [ "$failures" -ne 0 ]; then
+  printf '\nacceptance verifier tests: %s failure(s)\n' "$failures"
+  exit 1
+fi
+printf '\nacceptance verifier tests: all passed\n'

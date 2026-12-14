@@ -1,0 +1,237 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AcceptRequestDeps } from "../../application/accept-request.js";
+import { acceptRequest } from "../../application/accept-request.js";
+import { claimTaskForAgent } from "../../application/claim-task.js";
+import { reportTaskResult } from "../../application/report-task-result.js";
+import { showWorkBoard } from "../../application/show-work-board.js";
+import {
+  claimTaskBody,
+  reportTaskBody,
+  submitRequestBody,
+  type SubmitRequestResponse,
+  type WorkBoardResponse,
+} from "../../contract/work-board.js";
+import { parseArtifactText } from "../../domain/artifact-text.js";
+import { parseAgentId, parseTaskId, type OrganizationId } from "../../domain/ids.js";
+import { unreachable } from "../../domain/result.js";
+import { sendError, sendJson } from "./json-response.js";
+import { readJsonBody, type BodyReadFailure } from "./read-json-body.js";
+import { serveStatic } from "./serve-static.js";
+import { toWorkBoardTask } from "./to-work-board-task.js";
+
+export interface RequestListenerDeps extends AcceptRequestDeps {
+  readonly organizationId: OrganizationId;
+  /** Host header values the server answers to, e.g. "127.0.0.1:8787" (DNS rebinding guard). */
+  readonly allowedHosts: readonly string[];
+  readonly webRoot: string;
+  readonly reportError: (error: unknown) => void;
+}
+
+type Listener = (req: IncomingMessage, res: ServerResponse) => void;
+
+const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
+const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
+
+const isJson = (contentType: string | undefined): boolean =>
+  contentType?.split(";")[0]?.trim().toLowerCase() === "application/json";
+
+const safeDecode = (value: string): string | undefined => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+};
+
+const sendBodyFailure = (res: ServerResponse, failure: BodyReadFailure): void => {
+  switch (failure.kind) {
+    case "too-large":
+      sendError(res, 413, "payload-too-large", "Request body is too large");
+      return;
+    case "malformed-json":
+      sendError(res, 400, "invalid-request", "Request body is not valid JSON");
+      return;
+    default:
+      unreachable(failure);
+  }
+};
+
+/** Maps HTTP requests of the owner's entry point and of agents (claim, report) to use cases. */
+export const createRequestListener = (deps: RequestListenerDeps): Listener => {
+  const accept = acceptRequest(deps);
+  const claim = claimTaskForAgent(deps);
+  const report = reportTaskResult(deps);
+  const board = showWorkBoard(deps);
+
+  const respondToSubmit = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = submitRequestBody.safeParse(raw.value);
+    if (!body.success) {
+      sendError(res, 400, "invalid-request", "Body must be { text }");
+      return;
+    }
+    const result = await accept({ organizationId: deps.organizationId, text: body.data.text });
+    if (!result.ok) {
+      const message =
+        result.error.reason === "empty" ? "Request text is empty" : "Request text is too long";
+      sendError(res, 400, "invalid-request", message);
+      return;
+    }
+    const response: SubmitRequestResponse = { taskId: result.value.taskId };
+    sendJson(res, 201, response);
+  };
+
+  const respondToClaim = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawTaskId: string,
+  ): Promise<void> => {
+    const taskId = parseTaskId(safeDecode(rawTaskId) ?? "");
+    if (!taskId.ok) {
+      sendError(res, 404, "not-found", "Task not found");
+      return;
+    }
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = claimTaskBody.safeParse(raw.value);
+    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
+    if (!agentId?.ok) {
+      sendError(res, 400, "invalid-request", "Body must be { agentId } with a valid id");
+      return;
+    }
+    const result = await claim({
+      organizationId: deps.organizationId,
+      taskId: taskId.value,
+      agentId: agentId.value,
+    });
+    if (result.ok) {
+      sendJson(res, 200, toWorkBoardTask(result.value));
+      return;
+    }
+    switch (result.error.kind) {
+      case "not-found":
+        sendError(res, 404, "not-found", "Task not found");
+        return;
+      case "already-claimed":
+        sendError(res, 409, "already-claimed", "Task is already claimed by another agent");
+        return;
+      default:
+        unreachable(result.error);
+    }
+  };
+
+  const respondToReport = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawTaskId: string,
+  ): Promise<void> => {
+    const taskId = parseTaskId(safeDecode(rawTaskId) ?? "");
+    if (!taskId.ok) {
+      sendError(res, 404, "not-found", "Task not found");
+      return;
+    }
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = reportTaskBody.safeParse(raw.value);
+    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
+    const artifact = body.success ? parseArtifactText(body.data.artifact) : undefined;
+    if (!agentId?.ok || !artifact?.ok) {
+      sendError(
+        res,
+        400,
+        "invalid-request",
+        "Body must be { agentId, artifact } with valid values",
+      );
+      return;
+    }
+    const result = await report({
+      organizationId: deps.organizationId,
+      taskId: taskId.value,
+      agentId: agentId.value,
+      artifact: artifact.value,
+    });
+    if (result.ok) {
+      sendJson(res, 200, toWorkBoardTask(result.value));
+      return;
+    }
+    switch (result.error.kind) {
+      case "not-found":
+        sendError(res, 404, "not-found", "Task not found");
+        return;
+      case "not-claimed":
+        sendError(res, 409, "not-claimed", "Claim the task before reporting its result");
+        return;
+      case "claimed-by-another-agent":
+        sendError(res, 409, "claimed-by-another-agent", "Task is claimed by another agent");
+        return;
+      case "already-completed":
+        sendError(res, 409, "already-completed", "Task is already completed");
+        return;
+      default:
+        unreachable(result.error);
+    }
+  };
+
+  const route = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    // A page on another site must not drive the owner's entry point: answer only to the expected
+    // Host (DNS rebinding) and Origin, and require JSON on POST so browsers send a preflight.
+    if (!deps.allowedHosts.includes(req.headers.host ?? "")) {
+      sendError(res, 403, "forbidden", "Unexpected Host header");
+      return;
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined && !deps.allowedHosts.some((host) => origin === `http://${host}`)) {
+      sendError(res, 403, "forbidden", "Cross-origin requests are not allowed");
+      return;
+    }
+    if (req.method === "POST" && !isJson(req.headers["content-type"])) {
+      sendError(res, 415, "unsupported-media-type", "Content-Type must be application/json");
+      return;
+    }
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+
+    if (req.method === "GET" && path === "/api/work-board") {
+      const tasks = await board({ organizationId: deps.organizationId });
+      const body: WorkBoardResponse = { tasks: tasks.map(toWorkBoardTask) };
+      sendJson(res, 200, body);
+      return;
+    }
+    if (req.method === "POST" && path === "/api/requests") {
+      await respondToSubmit(req, res);
+      return;
+    }
+    const claimMatch = CLAIM_PATH.exec(path);
+    if (req.method === "POST" && claimMatch?.[1] !== undefined) {
+      await respondToClaim(req, res, claimMatch[1]);
+      return;
+    }
+    const reportMatch = REPORT_PATH.exec(path);
+    if (req.method === "POST" && reportMatch?.[1] !== undefined) {
+      await respondToReport(req, res, reportMatch[1]);
+      return;
+    }
+    if (!path.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD")) {
+      await serveStatic(res, deps.webRoot, path);
+      return;
+    }
+    sendError(res, 404, "not-found", "Not found");
+  };
+
+  return (req, res) => {
+    route(req, res).catch((error: unknown) => {
+      deps.reportError(error);
+      if (!res.headersSent) sendError(res, 500, "internal-error", "Internal error");
+      else res.end();
+    });
+  };
+};

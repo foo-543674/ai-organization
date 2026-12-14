@@ -1,0 +1,184 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AgentAssignment, AgentRunOutcome } from "../../application/agent-launcher.js";
+import { dispatchEvents, type EventSkipped } from "../../application/dispatch-events.js";
+import type { TaskRepository } from "../../application/task-repository.js";
+import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
+import type { EventId } from "../../domain/organization-event.js";
+import type { RequestText } from "../../domain/request-text.js";
+import { openTask } from "../../domain/task.js";
+import { migrations } from "./migrations.js";
+import { openDatabase } from "./open-database.js";
+import { sqliteEventLog } from "./sqlite-event-log.js";
+import { sqliteTaskRepository } from "./sqlite-task-repository.js";
+
+const org = "org" as OrganizationId;
+const at = new Date("2026-12-14T00:05:00Z");
+
+const announce = (repo: TaskRepository, id: string, minute: number) => {
+  const opened = openTask({
+    id: id as TaskId,
+    organizationId: org,
+    request: `依頼 ${id}` as RequestText,
+    createdAt: new Date(Date.UTC(2026, 11, 14, 0, minute)),
+  });
+  return repo.open(opened, {
+    id: `e-${id}` as EventId,
+    organizationId: org,
+    occurredAt: opened.createdAt,
+    kind: "unclaimed-task-exists",
+    taskId: opened.id,
+  });
+};
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  tempDirs.splice(0).forEach((dir) => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+const tempDbPath = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), "aiorg-events-"));
+  tempDirs.push(dir);
+  return join(dir, "test.sqlite");
+};
+
+describe("sqliteEventLog", () => {
+  it("hands out events oldest first, each once, then nothing", async () => {
+    const db = openDatabase(":memory:");
+    const repo = sqliteTaskRepository(db);
+    await announce(repo, "t-2", 2);
+    await announce(repo, "t-1", 1);
+    const log = sqliteEventLog(db);
+    expect((await log.takeNextUndispatched(at))?.taskId).toBe("t-1");
+    expect((await log.takeNextUndispatched(at))?.taskId).toBe("t-2");
+    expect(await log.takeNextUndispatched(at)).toBeUndefined();
+  });
+
+  it("hands an event to only one of two connections", async () => {
+    const path = tempDbPath();
+    const first = openDatabase(path);
+    const second = openDatabase(path);
+    await announce(sqliteTaskRepository(first), "t-1", 1);
+    const taken = [
+      await sqliteEventLog(first).takeNextUndispatched(at),
+      await sqliteEventLog(second).takeNextUndispatched(at),
+    ];
+    expect(taken.filter((event) => event !== undefined)).toHaveLength(1);
+  });
+});
+
+describe("dispatchEvents with the SQLite event table", () => {
+  const setup = () => {
+    const db = openDatabase(":memory:");
+    const tasks = sqliteTaskRepository(db);
+    const launched: AgentAssignment[] = [];
+    const runs: [AgentAssignment, AgentRunOutcome][] = [];
+    const skipped: EventSkipped[] = [];
+    const errors: unknown[] = [];
+    let outcome: () => Promise<AgentRunOutcome> = () => Promise.resolve({ kind: "finished" });
+    const dispatch = dispatchEvents({
+      events: sqliteEventLog(db),
+      tasks,
+      agents: {
+        launch: (assignment) => {
+          launched.push(assignment);
+          return outcome();
+        },
+      },
+      agentIds: { issue: (role) => `${role}-1` as AgentId },
+      clock: { now: () => at },
+      reportRun: (assignment, result) => runs.push([assignment, result]),
+      reportSkip: (skip) => skipped.push(skip),
+      reportError: (error) => errors.push(error),
+    });
+    return {
+      tasks,
+      dispatch,
+      launched,
+      runs,
+      skipped,
+      errors,
+      failWith: (next: () => Promise<AgentRunOutcome>) => {
+        outcome = next;
+      },
+    };
+  };
+
+  it("starts one executor for a new task, with the owner's request", async () => {
+    const s = setup();
+    await announce(s.tasks, "t-1", 1);
+    await Promise.all(await s.dispatch());
+    expect(s.launched).toEqual([
+      expect.objectContaining({ role: "executor", agentId: "executor-1", taskRequest: "依頼 t-1" }),
+    ]);
+    expect(s.runs.map(([, outcome]) => outcome)).toEqual([{ kind: "finished" }]);
+  });
+
+  it("does not start an agent again for an event already dispatched", async () => {
+    const s = setup();
+    await announce(s.tasks, "t-1", 1);
+    await Promise.all(await s.dispatch());
+    await Promise.all(await s.dispatch());
+    expect(s.launched).toHaveLength(1);
+  });
+
+  it("skips the event of a task someone already claimed", async () => {
+    const s = setup();
+    await announce(s.tasks, "t-1", 1);
+    const task = await s.tasks.find(org, "t-1" as TaskId);
+    if (task?.state !== "unclaimed") throw new Error("task should be unclaimed");
+    await s.tasks.recordClaim({
+      ...task,
+      state: "claimed",
+      claimedBy: "x" as AgentId,
+      claimedAt: at,
+    });
+    await Promise.all(await s.dispatch());
+    expect(s.launched).toEqual([]);
+    expect(s.skipped).toEqual([expect.objectContaining({ kind: "task-taken", state: "claimed" })]);
+  });
+
+  it("reports a failed agent run and keeps dispatching later events", async () => {
+    const s = setup();
+    s.failWith(() => Promise.resolve({ kind: "exited-with-failure", exitCode: 3, output: "boom" }));
+    await announce(s.tasks, "t-1", 1);
+    await announce(s.tasks, "t-2", 2);
+    await Promise.all(await s.dispatch());
+    expect(s.launched).toHaveLength(2);
+    expect(s.runs.map(([, outcome]) => outcome.kind)).toEqual([
+      "exited-with-failure",
+      "exited-with-failure",
+    ]);
+  });
+
+  it("reports an adapter that rejects as an error instead of crashing", async () => {
+    const s = setup();
+    s.failWith(() => Promise.reject(new Error("adapter bug")));
+    await announce(s.tasks, "t-1", 1);
+    await Promise.all(await s.dispatch());
+    expect(s.errors).toHaveLength(1);
+  });
+});
+
+describe("migrations", () => {
+  it("keeps tasks stored before completion existed", async () => {
+    const path = tempDbPath();
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT");
+    old.exec(migrations[0] ?? "");
+    old.exec("INSERT INTO schema_version (version) VALUES (1)");
+    old.exec(
+      "INSERT INTO tasks VALUES ('t-1', 'org', '調べて', 0, 'agent-a', 1000), ('t-2', 'org', '比べて', 1, NULL, NULL)",
+    );
+    old.close();
+    const tasks = await sqliteTaskRepository(openDatabase(path)).list(org);
+    expect(tasks.map((task) => [task.id, task.state])).toEqual([
+      ["t-1", "claimed"],
+      ["t-2", "unclaimed"],
+    ]);
+  });
+});

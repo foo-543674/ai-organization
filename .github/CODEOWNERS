@@ -1,0 +1,24 @@
+# Protected criteria files (docs/remote-acceptance.md "保護する基準ファイル").
+# This file is the canonical list of protected paths; scripts/acceptance/verify.sh reads it from
+# the default branch. A change to any path below is shown as "人間の確認が必要、受け入れ保証なし"
+# until someone other than the PR author approves the current HEAD.
+
+/AGENTS.md                      @foo-543674
+/docs/review-contract.md        @foo-543674
+/docs/remote-acceptance.md      @foo-543674
+/.github/                       @foo-543674
+/.githooks/                     @foo-543674
+/.claude/                       @foo-543674
+/.agents/                       @foo-543674
+/scripts/                       @foo-543674
+/dev                            @foo-543674
+/docker/                        @foo-543674
+/.dependency-cruiser.*          @foo-543674
+/eslint.config.*                @foo-543674
+/.eslintrc*                     @foo-543674
+/tsconfig*.json                 @foo-543674
+/vitest.config.*                @foo-543674
+/vitest.workspace.*             @foo-543674
+/.prettierrc*                   @foo-543674
+/prettier.config.*              @foo-543674
+/.prettierignore                @foo-543674

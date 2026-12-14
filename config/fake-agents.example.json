@@ -1,0 +1,10 @@
+{
+  "agents": {
+    "executor": {
+      "command": ["sh", "scripts/agents/fake-executor.sh"],
+      "cwd": "..",
+      "timeoutMs": 60000
+    }
+  },
+  "dispatchIntervalMs": 500
+}

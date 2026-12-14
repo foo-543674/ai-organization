@@ -1,0 +1,103 @@
+# Remote acceptance verdict (docs/remote-acceptance.md).
+# Runs from the DEFAULT branch only (workflow_run / issue_comment / workflow_dispatch) and never
+# checks out or executes code from the pull request, so a PR cannot change its own verdict.
+# Current configuration: warn only. The verdict is a commit status, not a required check.
+name: acceptance
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+  statuses: write
+
+# One verdict at a time per PR, newest wins, so an older run cannot overwrite a newer status.
+concurrency:
+  group: acceptance-${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || github.event.inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  verdict:
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the default branch (criteria and verifier, never the PR)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Find the pull request
+        id: pr
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          COMMENT_PR: ${{ github.event.issue.number }}
+          INPUT_PR: ${{ github.event.inputs.pr }}
+        run: |
+          case "$EVENT" in
+            workflow_run) pr="$RUN_PR" ;;
+            issue_comment) pr="$COMMENT_PR" ;;
+            *) pr="$INPUT_PR" ;;
+          esac
+          case "$pr" in ''|*[!0-9]*) echo "no pull request number"; exit 1 ;; esac
+          echo "number=$pr" >> "$GITHUB_OUTPUT"
+
+      - name: Collect inputs
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/acceptance/collect.sh "$GITHUB_REPOSITORY" "${{ steps.pr.outputs.number }}" "$RUNNER_TEMP/in"
+
+      # DO NOT REMOVE OR WEAKEN: missing evidence or skipped gates must never be reported as success.
+      - name: Verify
+        id: verify
+        if: always()
+        run: |
+          set +e
+          if [ "${{ steps.collect.outcome }}" != "success" ]; then
+            mkdir -p "$RUNNER_TEMP/out"
+            printf 'error\n' > "$RUNNER_TEMP/out/state"
+            printf '検証経路の故障 (入力の収集に失敗)\n' > "$RUNNER_TEMP/out/description"
+            printf '# 受け入れ判定: 検証経路の故障\n\n入力の収集 (collect.sh) に失敗しました。ログを確認してください。\n' > "$RUNNER_TEMP/out/verdict.md"
+          else
+            sh scripts/acceptance/verify.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/out"
+          fi
+          cat "$RUNNER_TEMP/out/verdict.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "state=$(cat "$RUNNER_TEMP/out/state")" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the evidence used for this verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-pr-${{ steps.pr.outputs.number }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/in
+            ${{ runner.temp }}/out
+
+      - name: Publish the commit status
+        if: always() && steps.verify.outputs.state != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head_sha=$(jq -r '.head_sha' "$RUNNER_TEMP/in/pr.json" 2>/dev/null || true)
+          [ -n "$head_sha" ] && [ "$head_sha" != "null" ] || { echo "head SHA unknown; status not published"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$head_sha" \
+            -f state="${{ steps.verify.outputs.state }}" \
+            -f context="aiorg/acceptance" \
+            -f description="$(cat "$RUNNER_TEMP/out/description")" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

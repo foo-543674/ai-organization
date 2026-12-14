@@ -1,0 +1,99 @@
+import { describe, expect, it } from "vitest";
+import type { ArtifactText } from "./artifact-text.js";
+import type { AgentId, OrganizationId, TaskId } from "./ids.js";
+import type { RequestText } from "./request-text.js";
+import { claimTask, completeTask, openTask } from "./task.js";
+
+const facts = {
+  id: "t-1" as TaskId,
+  organizationId: "org" as OrganizationId,
+  request: "調べて" as RequestText,
+  createdAt: new Date("2026-12-14T00:00:00Z"),
+};
+const alice = "agent-a" as AgentId;
+const bob = "agent-b" as AgentId;
+const at = new Date("2026-12-14T00:01:00Z");
+
+describe("claimTask", () => {
+  it("lets an agent claim an unclaimed task", () => {
+    const result = claimTask(openTask(facts), alice, at);
+    expect(result).toEqual({
+      ok: true,
+      value: { ...facts, state: "claimed", claimedBy: alice, claimedAt: at },
+    });
+  });
+
+  it("refuses a second claim and names the agent that holds the task", () => {
+    const first = claimTask(openTask(facts), alice, at);
+    if (!first.ok) throw new Error("first claim should succeed");
+    expect(claimTask(first.value, bob, at)).toEqual({
+      ok: false,
+      error: { kind: "already-claimed", claimedBy: alice },
+    });
+  });
+
+  it("refuses a repeated claim by the same agent as already claimed", () => {
+    const first = claimTask(openTask(facts), alice, at);
+    if (!first.ok) throw new Error("first claim should succeed");
+    expect(claimTask(first.value, alice, at).ok).toBe(false);
+  });
+
+  it("refuses to claim a completed task and names the agent that did it", () => {
+    expect(claimTask(completedByAlice(), bob, at)).toEqual({
+      ok: false,
+      error: { kind: "already-claimed", claimedBy: alice },
+    });
+  });
+});
+
+const artifact = "まとめた" as ArtifactText;
+const done = new Date("2026-12-14T00:02:00Z");
+
+const claimedByAlice = () => {
+  const claimed = claimTask(openTask(facts), alice, at);
+  if (!claimed.ok) throw new Error("claim should succeed");
+  return claimed.value;
+};
+
+const completedByAlice = () => {
+  const completed = completeTask(claimedByAlice(), alice, artifact, done);
+  if (!completed.ok) throw new Error("completion should succeed");
+  return completed.value;
+};
+
+describe("completeTask", () => {
+  it("lets the agent that claimed the task complete it with an artifact", () => {
+    expect(completeTask(claimedByAlice(), alice, artifact, done)).toEqual({
+      ok: true,
+      value: {
+        ...facts,
+        state: "completed",
+        claimedBy: alice,
+        claimedAt: at,
+        completedAt: done,
+        artifact,
+      },
+    });
+  });
+
+  it("refuses to complete a task nobody claimed", () => {
+    expect(completeTask(openTask(facts), alice, artifact, done)).toEqual({
+      ok: false,
+      error: { kind: "not-claimed" },
+    });
+  });
+
+  it("refuses a completion by an agent that did not claim the task", () => {
+    expect(completeTask(claimedByAlice(), bob, artifact, done)).toEqual({
+      ok: false,
+      error: { kind: "claimed-by-another-agent", claimedBy: alice },
+    });
+  });
+
+  it("refuses to complete a task twice", () => {
+    expect(completeTask(completedByAlice(), alice, artifact, done)).toEqual({
+      ok: false,
+      error: { kind: "already-completed" },
+    });
+  });
+});

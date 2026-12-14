@@ -1,0 +1,194 @@
+#!/bin/sh
+# Development command entry for ai-organization.
+#
+# Every language command (node, pnpm, tsc, eslint, vitest, ...) runs inside the dev image
+# (docker/dev.Dockerfile). The host needs only git, a POSIX shell, and docker or podman.
+#
+#   ./dev <command> [args...]   run a command in the dev image (cwd is preserved)
+#   ./dev check commit|push     run the deterministic gates (scripts/checks/)
+#   ./dev serve                 run the built server, published on 127.0.0.1:8787
+#   ./dev image                 ensure the dev image exists and print its reference
+#
+# Environment:
+#   AIORG_CONTAINER_ENGINE  docker | podman (default: podman if found, else docker)
+#   AIORG_PUBLISH           extra ports to publish on 127.0.0.1, space separated
+#   DEV_IMAGE_REPO          registry repository to pull the image from (also read from
+#                           docker/dev-image.env). If unset or the pull fails, the image is built.
+#
+# This script must never fall back to running language tools on the host.
+set -eu
+
+die() {
+  printf 'dev: %s\n' "$*" >&2
+  exit 1
+}
+
+# --- repository root ---------------------------------------------------------------------------
+# Call this script by its path (./dev, ../dev); a symlink to the file itself is not supported.
+root=$(cd "$(dirname "$0")" && pwd -P)
+
+# --- usage -----------------------------------------------------------------------------------
+if [ "$#" -eq 0 ]; then
+  sed -n '2,20p' "$root/dev" | sed 's/^# \{0,1\}//'
+  exit 2
+fi
+
+# --- git hooks ---------------------------------------------------------------------------------
+# git does not enable repository hooks on clone, so the entry enables them on first use.
+if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  hooks_path=$(git -C "$root" config --get core.hooksPath || true)
+  if [ -z "$hooks_path" ]; then
+    git -C "$root" config core.hooksPath .githooks
+  elif [ "$hooks_path" != ".githooks" ]; then
+    printf 'dev: warning: core.hooksPath is %s, not .githooks; the review gate is not active.\n' "$hooks_path" >&2
+  fi
+fi
+
+# --- commands mapped to scripts ---------------------------------------------------------------
+publish=${AIORG_PUBLISH:-}
+extra_env=""
+case $1 in
+  check)
+    [ "$#" -eq 2 ] || die "usage: ./dev check commit|push"
+    case $2 in
+      commit | push) ;;
+      *) die "usage: ./dev check commit|push" ;;
+    esac
+    set -- sh scripts/checks/"$2".sh
+    ;;
+  serve)
+    shift
+    publish="8787 $publish"
+    extra_env="HOST=0.0.0.0 PORT=8787"
+    set -- node dist/server/main.js "$@"
+    ;;
+esac
+
+# --- dependency installation is needed unless the command manages dependencies itself ------
+needs_deps=yes
+if [ "$1" = "pnpm" ]; then
+  case ${2:-} in
+    install | i | add | remove | rm | update | up | peers | audit | outdated | why | --version | -v) needs_deps=no ;;
+  esac
+fi
+[ "$1" = "image" ] && needs_deps=no
+
+install_deps_if_stale() {
+  # $@: how to run a command in the image
+  stamp="$root/node_modules/.aiorg-install-stamp"
+  if [ ! -f "$root/pnpm-lock.yaml" ]; then
+    return 0
+  fi
+  if [ -f "$root/node_modules/.modules.yaml" ] && [ -f "$stamp" ] &&
+    [ -z "$(find "$root/pnpm-lock.yaml" -newer "$stamp")" ]; then
+    return 0
+  fi
+  printf 'dev: installing dependencies (pnpm install --frozen-lockfile)\n' >&2
+  "$@" pnpm install --frozen-lockfile >&2 || die "pnpm install failed"
+  : >"$stamp"
+}
+
+# --- already inside the dev image (CI container, devcontainer) --------------------------------
+if [ "${AIORG_IN_DEV_IMAGE:-}" = "1" ]; then
+  run_here() { (cd "$root" && "$@"); }
+  [ "$1" = "image" ] && { printf 'dev: already inside the dev image\n'; exit 0; }
+  [ "$needs_deps" = yes ] && install_deps_if_stale run_here
+  for kv in $extra_env; do export "${kv?}"; done
+  exec "$@"
+fi
+
+# --- container engine ---------------------------------------------------------------------------
+engine=${AIORG_CONTAINER_ENGINE:-}
+if [ -z "$engine" ]; then
+  if command -v podman >/dev/null 2>&1; then
+    engine=podman
+  elif command -v docker >/dev/null 2>&1; then
+    engine=docker
+  else
+    die "neither podman nor docker was found. Install one of them; language tools are never run on the host."
+  fi
+fi
+command -v "$engine" >/dev/null 2>&1 || die "container engine '$engine' was not found"
+
+# --- dev image ----------------------------------------------------------------------------------
+tag=$(git -C "$root" hash-object "$root/docker/dev.Dockerfile" | cut -c1-12)
+image="localhost/aiorg-dev:$tag"
+
+repo=${DEV_IMAGE_REPO:-}
+if [ -z "$repo" ] && [ -f "$root/docker/dev-image.env" ]; then
+  repo=$(sed -n 's/^DEV_IMAGE_REPO=//p' "$root/docker/dev-image.env" | tail -n 1)
+fi
+repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
+
+ensure_image() {
+  if "$engine" image inspect "$image" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "$repo" ]; then
+    printf 'dev: pulling %s:%s\n' "$repo" "$tag" >&2
+    if "$engine" pull "$repo:$tag" >&2; then
+      "$engine" tag "$repo:$tag" "$image"
+      return 0
+    fi
+    printf 'dev: pull failed; building the image locally instead\n' >&2
+  fi
+  printf 'dev: building %s from docker/dev.Dockerfile\n' "$image" >&2
+  "$engine" build -t "$image" -f "$root/docker/dev.Dockerfile" "$root/docker" >&2 ||
+    die "building the dev image failed (see output above)"
+}
+ensure_image
+
+if [ "$1" = "image" ]; then
+  printf '%s\n' "$image"
+  exit 0
+fi
+
+# --- run ------------------------------------------------------------------------------------------
+cwd=$(pwd -P)
+case $cwd in
+  "$root") workdir=/work ;;
+  "$root"/*) workdir=/work/${cwd#"$root"/} ;;
+  *) workdir=/work ;;
+esac
+
+run_in_image() {
+  # Build the argument list in "$@" so that values with spaces survive.
+  wd=$1
+  shift
+  cmd_count=$#
+  set -- "$@" --rm -i -v "$root:/work" -w "$wd" -e HOME=/tmp/home
+  if [ -t 0 ] && [ -t 1 ]; then set -- "$@" -t; fi
+  if [ "$engine" = docker ]; then
+    # Rootful docker: run as the caller so created files belong to the caller.
+    set -- "$@" --user "$(id -u):$(id -g)"
+  fi
+  # Rootless podman maps container root to the caller, so no --user there.
+  for name in CI TERM; do
+    if eval "[ -n \"\${$name+x}\" ]"; then set -- "$@" -e "$name"; fi
+  done
+  for name in $(env | sed -n 's/^\(AIORG_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    [ "$name" = AIORG_IN_DEV_IMAGE ] && continue
+    set -- "$@" -e "$name"
+  done
+  for kv in $extra_env; do set -- "$@" -e "$kv"; done
+  for port in $publish; do set -- "$@" -p "127.0.0.1:$port:$port"; done
+  set -- "$@" "$image"
+  # Rotate the original command (first $cmd_count args) to the end.
+  i=0
+  while [ "$i" -lt "$cmd_count" ]; do
+    arg=$1
+    shift
+    set -- "$@" "$arg"
+    i=$((i + 1))
+  done
+  exec_or_run=${RUN_MODE:-run}
+  if [ "$exec_or_run" = exec ]; then
+    exec "$engine" run "$@"
+  fi
+  "$engine" run "$@"
+}
+
+install_in_image() { RUN_MODE="run" run_in_image /work "$@"; }
+[ "$needs_deps" = yes ] && install_deps_if_stale install_in_image
+
+RUN_MODE="exec" run_in_image "$workdir" "$@"

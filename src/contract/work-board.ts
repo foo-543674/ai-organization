@@ -1,0 +1,65 @@
+import { z } from "zod";
+
+// HTTP contract between the server and the web app. Dates travel as ISO 8601 strings.
+
+export const submitRequestBody = z.object({ text: z.string() });
+export type SubmitRequestBody = z.infer<typeof submitRequestBody>;
+
+export const submitRequestResponse = z.object({ taskId: z.string() });
+export type SubmitRequestResponse = z.infer<typeof submitRequestResponse>;
+
+export const claimTaskBody = z.object({ agentId: z.string() });
+export type ClaimTaskBody = z.infer<typeof claimTaskBody>;
+
+export const reportTaskBody = z.object({ agentId: z.string(), artifact: z.string() });
+export type ReportTaskBody = z.infer<typeof reportTaskBody>;
+
+export const workBoardTask = z.discriminatedUnion("state", [
+  z.object({
+    id: z.string(),
+    request: z.string(),
+    state: z.literal("unclaimed"),
+    createdAt: z.iso.datetime(),
+  }),
+  z.object({
+    id: z.string(),
+    request: z.string(),
+    state: z.literal("claimed"),
+    claimedBy: z.string(),
+    createdAt: z.iso.datetime(),
+    claimedAt: z.iso.datetime(),
+  }),
+  z.object({
+    id: z.string(),
+    request: z.string(),
+    state: z.literal("completed"),
+    claimedBy: z.string(),
+    createdAt: z.iso.datetime(),
+    claimedAt: z.iso.datetime(),
+    completedAt: z.iso.datetime(),
+    artifact: z.string(),
+  }),
+]);
+export type WorkBoardTask = z.infer<typeof workBoardTask>;
+
+export const workBoardResponse = z.object({ tasks: z.array(workBoardTask) });
+export type WorkBoardResponse = z.infer<typeof workBoardResponse>;
+
+export const errorCode = z.enum([
+  "invalid-request",
+  "forbidden",
+  "not-found",
+  "unsupported-media-type",
+  "already-claimed",
+  "not-claimed",
+  "claimed-by-another-agent",
+  "already-completed",
+  "payload-too-large",
+  "internal-error",
+]);
+export type ErrorCode = z.infer<typeof errorCode>;
+
+export const errorResponse = z.object({
+  error: z.object({ code: errorCode, message: z.string() }),
+});
+export type ErrorResponse = z.infer<typeof errorResponse>;

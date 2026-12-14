@@ -1,0 +1,26 @@
+#!/bin/sh
+# Commit gate (AGENTS.md "レビューゲート"). Runs on the host with git and POSIX sh only;
+# language tools run in the dev image through ./dev.
+set -eu
+root=$(git rev-parse --show-toplevel)
+
+# DO NOT REMOVE OR WEAKEN: the deterministic gate checks the working tree, so the working tree
+# must equal what is committed (no unstaged edits, no untracked files).
+if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
+  printf 'pre-commit: there are unstaged changes or untracked files. Stage them or stash them\n' >&2
+  printf '(git stash push --keep-index --include-untracked) so the gate checks exactly what is committed.\n' >&2
+  exit 1
+fi
+
+# DO NOT REMOVE OR WEAKEN: deterministic gate (format, lint, type checks).
+if ! "$root/dev" check commit </dev/null; then
+  printf '\npre-commit: the deterministic gate failed. Fix the errors above and commit again.\n' >&2
+  exit 1
+fi
+
+# DO NOT REMOVE OR WEAKEN: an unreviewed staged diff must never be committed as if reviewed.
+if ! "$root/scripts/review/ledger" check commit >&2; then
+  printf '\npre-commit: have a reviewer in a separate context review the staged diff\n' >&2
+  printf '(.agents/skills/code-review/SKILL.md), record it with scripts/review/ledger, then commit again.\n' >&2
+  exit 1
+fi

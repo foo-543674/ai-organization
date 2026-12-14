@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.cache/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.tsbuildinfo
+.env
+.env.*
+secrets/

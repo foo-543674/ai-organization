@@ -1,0 +1,46 @@
+#!/bin/sh
+# Push gate (AGENTS.md "レビューゲート"). Runs on the host with git and POSIX sh only.
+# stdin: "<local ref> <local sha> <remote ref> <remote sha>" per line (githooks(5)).
+set -eu
+root=$(git rev-parse --show-toplevel)
+zero=0000000000000000000000000000000000000000
+
+# Read every ref line first: commands below (containers started with -i) would otherwise
+# consume the rest of stdin and later refs would never be checked.
+refs=$(mktemp)
+trap 'rm -f "$refs"' EXIT
+cat >"$refs"
+
+head_sha=$(git rev-parse HEAD)
+
+# DO NOT REMOVE OR WEAKEN: the deterministic gate checks the working tree, so it must equal
+# what is pushed: no uncommitted changes, and every pushed ref must be HEAD.
+if [ -n "$(git status --porcelain)" ]; then
+  printf 'pre-push: the working tree has uncommitted or untracked changes. Commit or stash them so the gate checks what you push.\n' >&2
+  exit 1
+fi
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue # deleting a remote ref
+  if [ "$local_sha" != "$head_sha" ]; then
+    printf 'pre-push: %s is not the checked-out HEAD. Check out each branch and push it separately.\n' "$local_sha" >&2
+    exit 1
+  fi
+done <"$refs"
+
+# DO NOT REMOVE OR WEAKEN: deterministic gate (tests, architecture tests, build, ...).
+if grep -qv "^[^ ]* $zero " "$refs"; then
+  if ! "$root/dev" check push </dev/null; then
+    printf '\npre-push: the deterministic gate failed. Fix the errors above and push again.\n' >&2
+    exit 1
+  fi
+fi
+
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  # DO NOT REMOVE OR WEAKEN: the diff against the base must have a completed review.
+  if ! "$root/scripts/review/ledger" check push --head "$local_sha" </dev/null >&2; then
+    printf '\npre-push: have a reviewer in a separate context review the diff against the base\n' >&2
+    printf '(.agents/skills/code-review/SKILL.md), record it with scripts/review/ledger, then push again.\n' >&2
+    exit 1
+  fi
+done <"$refs"
