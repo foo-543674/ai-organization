@@ -100,13 +100,13 @@
 
 - GitHub にリポジトリを作り (https://github.com/foo-543674/ai-organization 、public)、`origin` を設定した
 - `.github/CODEOWNERS` のオーナーのログインを `@foo-543674` にした (AI が作業ツリーで置き換えた。最初の commit に入る)
+- 手順 1: 最初の commit をオーナーが差分を見て `main` に push した (2e3878f)。`main` の `ci` (`gates`) は成功した
+- 手順 2: `dev-image` workflow を手動で 1 回実行し、成功した (run 49248575268、job `publish`)。パッケージ `ghcr.io/foo-543674/ai-organization-dev` ができ、公開範囲は public (オーナーがパッケージの画面で確かめた)。AI が `docker/dev-image.env` に `DEV_IMAGE_REPO=ghcr.io/foo-543674/ai-organization-dev` を書いた。認証情報を持たない Docker の設定 (空の `DOCKER_CONFIG`) で `./dev image` を実行し、手元でビルドせずにイメージを pull できた (観測済み、2026-12-14)
 
-残り (順に行う):
+残り:
 
-1. AI が最初の commit を作り、オーナーが差分を見て `main` に push する。リポジトリが空なので、最初の push は PR を通らない (受け入れの判定は既定ブランチの workflow で動くため、まず既定ブランチに置く必要がある)
-2. Actions が有効か確かめ、`dev-image` workflow を一度手動で実行する (開発イメージが `ghcr.io/foo-543674/ai-organization-dev` に置かれる)。置かれたら AI が `docker/dev-image.env` に `DEV_IMAGE_REPO=ghcr.io/foo-543674/ai-organization-dev` を書く。NOTE: GHCR のパッケージの公開範囲が private だと、認証していない環境 (ai-box 等) からは pull できない。`./dev` は pull に失敗すると手元でビルドするので、この端末の作業は止まらない (未検証。確かめ方: 置かれたパッケージの設定画面で公開範囲を見る)
-3. 試しに PR を 1 つ作り (AI が作ってよい)、`ci` の `gates` と、コミットステータス `aiorg/acceptance` が出ることを確かめる
+3. 試しに PR を 1 つ作り (AI が作ってよい)、`ci` の `gates` と、コミットステータス `aiorg/acceptance` が出ることを確かめる。`docker/dev-image.env` を書く変更の PR をこの試しにする
 
-返してほしいもの: 手順 2 の workflow の実行結果 (成功したか) と、手順 3 の PR の URL。AI が実際の権限とルールを読み戻し、`docs/remote-acceptance.md`「現在の状態」を更新する。往復の見込みは 1〜2 回 (手順 1 の push と、手順 2・3 の後)。
+返してほしいもの: 手順 3 の PR の URL。AI が PR の CI の結果と、実際の権限とルールを読み戻し、`docs/remote-acceptance.md`「現在の状態」を更新する。往復の見込みは 1 回 (手順 3 の後)。
 
 前提として知っておいてほしいこと: AI はオーナーの資格情報で PR を作るので、PR の作成者はオーナー自身になる。GitHub は作成者が自分の PR を approve することを認めないため、基準ファイル (CODEOWNERS のパス) を変える PR は、いつも「人間の確認が必要、受け入れ保証なし」と表示される。目指す構成は「PR に警告を出すだけ」で、push の前にオーナーが全差分を見る運用 (DR-0002) で補うので、作業は止まらない。
