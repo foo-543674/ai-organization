@@ -4,11 +4,14 @@
 
 返事は、依頼ごとに「選んだ案と理由」を書いてもらえれば足りる。理由はコンテキストの更新に使う。
 
-いま open の依頼は 2 件 (DR-0004、DR-0005)。どちらも最初の commit のレビューで出た指摘 (レビュー台帳 F-0003、F-0005) で、検証器と hook の改訂が要るためエスカレーションした。commit は止めないが、push (受け入れ) の前に裁定が要る。
+いま open の依頼は 1 件 (DR-0005)。最初の commit のレビューで出た指摘 (レビュー台帳 F-0005) で、hook の改訂が要るためエスカレーションした。commit は止めないが、push (受け入れ) の前に裁定が要る。
 
 ## DR-0004: リモートの判定で、基準ファイルの変更の「人間の承認」として誰の approve を数えるか
 
-- 状態: open
+- 状態: answered
+- 裁定: **A** (2026-12-14、オーナーの答え「直してからpush」。推奨の A で直してから push してよい)
+- 裁定の理由: 推奨の通り。外部のアカウントによる承認の偽装を塞ぐ
+- 反映先: `scripts/acceptance/collect.sh` (レビューの `author_association`・`submitted_at`・`id` を集める)、`scripts/acceptance/verify.sh` (OWNER / MEMBER / COLLABORATOR だけ、レビュアーごとに最新の状態を変えるレビューだけを数える)、`scripts/acceptance/tests/run.sh` (case 6d〜6j)、`docs/remote-acceptance.md`「保護する基準ファイル」「確かめるケース」7a・7b
 - 問い: `scripts/acceptance/verify.sh` は、PR の作成者以外が現在の HEAD に出した `APPROVED` のレビューを、誰のものでも承認として数える (`docs/remote-acceptance.md`「保護する基準ファイル」の書かれた通り)。リポジトリは public なので、無関係のアカウントが approve するだけで「基準ファイルの変更は人間が承認しています」と表示され、判定が通る。また同じレビュアーが後から同じ版に `CHANGES_REQUESTED` を出しても、前の `APPROVED` が数えられたまま残る。数える範囲をどう絞るか
 - 止めた理由: 検証器 (`scripts/acceptance/`) と受け入れ規則 (`docs/remote-acceptance.md`) の改訂で、AI に委任されていない (AGENTS.md「判断を求めるとき」の 4 つ目の条件)。現状は書かれた規則の通りに実装されており、規則自体を変える必要がある
 - 判断してほしい観点: 承認として数える範囲を、リポジトリの権限で絞るか、CODEOWNERS で絞るか

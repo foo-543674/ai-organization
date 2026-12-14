@@ -72,7 +72,7 @@ content_hash: <下の rounds と findings の部分の git hash-object>
 
 ## 保護する基準ファイル
 
-`.github/CODEOWNERS` に挙げたパスを基準ファイルとする (一覧の正本は CODEOWNERS)。検証器は既定ブランチの CODEOWNERS を読み、PR がそのパスを変えていれば (リネームの元のパスを含む)「人間の確認が必要、受け入れ保証なし」と表示する。承認として数えるのは、PR の作成者以外が、現在の HEAD に対して出した approve だけ (承認後の push で失効する)。
+`.github/CODEOWNERS` に挙げたパスを基準ファイルとする (一覧の正本は CODEOWNERS)。検証器は既定ブランチの CODEOWNERS を読み、PR がそのパスを変えていれば (リネームの元のパスを含む)「人間の確認が必要、受け入れ保証なし」と表示する。承認として数えるのは、PR の作成者以外で、レビューの `author_association` が OWNER / MEMBER / COLLABORATOR のレビュアー (個人アカウントが持つ今のリポジトリでは、どれも書き込み権限を持つ。組織が持つリポジトリでは MEMBER・COLLABORATOR が書き込み権限を意味しないので、移したら見直す)が、現在の HEAD に対して出した approve だけ。レビュアーごとに最新の状態を変えるレビュー (APPROVED / CHANGES_REQUESTED / DISMISSED。COMMENTED は状態を変えない) だけを見るので、同じレビュアーが後から変更を要求すると前の approve は数えない。承認後の push でも失効する (DR-0004)。
 
 - 基準ファイル: AGENTS.md、`docs/review-contract.md`、この文書、アーキテクチャテストと lint・型検査の設定、git hook、Claude Code の設定と hook、CI の workflow と、そこから呼ばれるスクリプト、開発コマンドの入口と開発イメージ、CODEOWNERS 自身
 - `package.json` は基準ファイルにしない。CI と git hook は `package.json` の `scripts` を呼ばず、開発コマンドの入口 (`./dev check`) と、その中の `scripts/checks/` を呼ぶ。依存の一覧の変更に承認を要らなくするため (混在するファイルを作らない)
@@ -93,6 +93,8 @@ content_hash: <下の rounds と findings の部分の git hash-object>
 | 5   | 定義外の workflow が出した同じ名前の成功チェック                  | 不合格 (信頼しない)                              |
 | 6   | 人間の承認なしの基準ファイルの変更                                | 「人間の確認が必要、受け入れ保証なし」           |
 | 7   | 承認後の push                                                     | 承認を数えない (6 と同じ表示)                    |
+| 7a  | 書き込み権限の無いアカウント・作成者自身の approve                | 承認を数えない (6 と同じ表示)                    |
+| 7b  | approve の後に同じレビュアーが変更を要求した                      | 承認を数えない (6 と同じ表示)                    |
 | 8   | 判定の入力が取れない・判定処理の失敗                              | 「検証経路の故障」                               |
 | 9   | HEAD は同じで base や契約の版だけが進んだ後の古いスナップショット | 不合格                                           |
 | 10  | 対象の変更が依存する未裁定の判断依頼が残っている                  | 「人間の判断待ち」として列挙し、受け入れは不合格 |

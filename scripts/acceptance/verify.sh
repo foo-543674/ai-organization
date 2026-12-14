@@ -200,11 +200,23 @@ protected=$(awk '
   }' "$in/codeowners" "$in/changed_files.txt")
 
 if [ -n "$protected" ]; then
-  approvals=$(jq --arg sha "$head_sha" --arg author "$author" \
-    '[ .[] | select(.state == "APPROVED" and .commit_id == $sha and .user != $author) ] | length' "$reviews")
+  # DO NOT REMOVE OR WEAKEN: only reviewers associated as OWNER / MEMBER / COLLABORATOR count
+  # (on a repository owned by a personal account, as this one is, all three have write access;
+  # on an organization-owned repository MEMBER / COLLABORATOR do not imply it, so revisit then), and only each reviewer's latest state-changing review: a later CHANGES_REQUESTED or
+  # DISMISSED cancels an earlier APPROVED. COMMENTED and PENDING do not change a reviewer's state
+  # (as on GitHub). Reviews without author_association are untrusted.
+  approvals=$(jq --arg sha "$head_sha" --arg author "$author" '
+    [ .[]
+      | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")
+      | select((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+      | select(.user != $author) ]
+    | group_by(.user)
+    | map(sort_by([(.submitted_at // ""), (.id // 0)]) | last)
+    | [ .[] | select(.state == "APPROVED" and .commit_id == $sha) ]
+    | length' "$reviews") || broken "reviews.json の形が想定と違います"
   files=$(printf '%s' "$protected" | tr '\n' ' ')
   if [ "$approvals" -eq 0 ]; then
-    note_human "人間の確認が必要、受け入れ保証なし: 基準ファイルが変更されています ($files)。PR の作成者以外が現在の HEAD を approve するまで受け入れられません (承認後の push で承認は失効します)。"
+    note_human "人間の確認が必要、受け入れ保証なし: 基準ファイルが変更されています ($files)。PR の作成者以外で、リポジトリとの関係が OWNER / MEMBER / COLLABORATOR のレビュアーが現在の HEAD を approve するまで受け入れられません (承認後の push、同じレビュアーの後の変更要求で承認は失効します)。"
   else
     note_human "基準ファイルの変更 ($files) は、現在の HEAD に対して人間が承認しています。"
   fi

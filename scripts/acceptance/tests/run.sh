@@ -24,6 +24,17 @@ finding_line() {
   printf '%s\tR-0001\t%s\t%s\tsrc/a.ts:1\tbasis\t%s\tinitial\t%s\t2026-12-14T00:00:00Z\n' "$1" "$2" "$3" "$4" "$5"
 }
 
+review() {
+  # $1 id, $2 user, $3 author_association, $4 state, $5 commit_id: one review object (JSON)
+  jq -n --argjson id "$1" --arg u "$2" --arg a "$3" --arg s "$4" --arg c "$5" \
+    '{id: $id, user: $u, author_association: $a, state: $s, commit_id: $c,
+      submitted_at: ("2026-12-14T00:00:" + (if $id < 10 then "0" else "" end) + ($id | tostring) + "Z")}'
+}
+reviews() {
+  # reviews <review-json>...: writes them as reviews.json
+  printf '%s\n' "$@" | jq -s '.' >"$dir/in/reviews.json"
+}
+
 # make_case <name>: writes a fully passing input set into $dir; tests then break one thing.
 make_case() {
   n=$((n + 1))
@@ -136,8 +147,62 @@ run_case 1 "人間の確認が必要、受け入れ保証なし"
 make_case "case 6b: protected file changed with approval on HEAD by a non-author => success"
 write_snapshot
 printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
-jq -n --arg h "$HEAD" '[{user: "reviewer", state: "APPROVED", commit_id: $h}]' >"$dir/in/reviews.json"
+reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")"
 run_case 0 "現在の HEAD に対して人間が承認しています"
+
+make_case "case 6d: approval by an account without write access (NONE) does not count"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 stranger NONE APPROVED "$HEAD")"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6e: approval by a CONTRIBUTOR does not count"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 contributor CONTRIBUTOR APPROVED "$HEAD")"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6f: a review without author_association is untrusted"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+jq -n --arg h "$HEAD" '[{id: 1, user: "reviewer", state: "APPROVED", commit_id: $h, submitted_at: "2026-12-14T00:00:01Z"}]' >"$dir/in/reviews.json"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6g: a later CHANGES_REQUESTED by the same reviewer cancels the APPROVED"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 reviewer MEMBER APPROVED "$HEAD")" "$(review 2 reviewer MEMBER CHANGES_REQUESTED "$HEAD")"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6h: a later APPROVED by the same reviewer replaces an earlier CHANGES_REQUESTED"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 2 reviewer OWNER APPROVED "$HEAD")" "$(review 1 reviewer OWNER CHANGES_REQUESTED "$HEAD")"
+run_case 0 "現在の HEAD に対して人間が承認しています"
+
+make_case "case 6i: a later COMMENTED does not cancel the APPROVED"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")" "$(review 2 reviewer COLLABORATOR COMMENTED "$HEAD")"
+run_case 0 "現在の HEAD に対して人間が承認しています"
+
+make_case "case 6k: an approval on HEAD that was later dismissed does not count"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 reviewer COLLABORATOR DISMISSED "$HEAD")"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6l: a later dismissal by the same reviewer cancels an earlier APPROVED"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")" "$(review 2 reviewer COLLABORATOR DISMISSED "$HEAD")"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 6j: a later CHANGES_REQUESTED on an older commit still cancels the APPROVED"
+write_snapshot
+printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")" "$(review 2 reviewer COLLABORATOR CHANGES_REQUESTED "$NEW_HEAD")"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6c: renaming a protected file away counts as changing it"
 write_snapshot
@@ -147,13 +212,13 @@ run_case 1 "人間の確認が必要、受け入れ保証なし"
 make_case "case 7: approval given before the last push does not count"
 write_snapshot
 printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
-jq -n --arg h "$NEW_HEAD" '[{user: "reviewer", state: "APPROVED", commit_id: $h}]' >"$dir/in/reviews.json"
+reviews "$(review 1 reviewer COLLABORATOR APPROVED "$NEW_HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 7b: self-approval by the PR author does not count"
 write_snapshot
 printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
-jq -n --arg h "$HEAD" '[{user: "owner", state: "APPROVED", commit_id: $h}]' >"$dir/in/reviews.json"
+reviews "$(review 1 owner OWNER APPROVED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 8: inputs unreadable => verification path broken (not a failure)"

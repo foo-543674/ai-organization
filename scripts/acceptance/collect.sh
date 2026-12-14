@@ -69,7 +69,8 @@ gh api --paginate "repos/$repo/pulls/$pr/files?per_page=100" \
   >"$out/changed_files.txt" || fail "listing changed files failed"
 
 gh api --paginate "repos/$repo/pulls/$pr/reviews?per_page=100" \
-  --jq '.[] | {user: .user.login, state: .state, commit_id: .commit_id}' >"$out/.reviews.jsonl" ||
+  --jq '.[] | {id: .id, user: .user.login, author_association: .author_association, state: .state,
+    commit_id: .commit_id, submitted_at: .submitted_at}' >"$out/.reviews.jsonl" ||
   fail "listing reviews failed"
 jq -s '.' "$out/.reviews.jsonl" >"$out/reviews.json"
 rm -f "$out/.reviews.jsonl"
