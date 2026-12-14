@@ -205,4 +205,8 @@ if [ "$failures" -ne 0 ]; then
   printf '\nreview ledger tests: %s failure(s)\n' "$failures"
   exit 1
 fi
-printf '\nreview ledger tests: all passed\n'
+printf '\nreview ledger tests: all passed\n\n'
+
+# DO NOT REMOVE OR WEAKEN: the Claude Code hook tests run wherever the ledger tests run
+# (./dev check push), so the hook cannot silently stop refusing bypasses (DR-0005).
+sh "$here/hook.sh"

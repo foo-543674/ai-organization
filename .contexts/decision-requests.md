@@ -4,7 +4,7 @@
 
 返事は、依頼ごとに「選んだ案と理由」を書いてもらえれば足りる。理由はコンテキストの更新に使う。
 
-いま open の依頼は 1 件 (DR-0005)。最初の commit のレビューで出た指摘 (レビュー台帳 F-0005) で、hook の改訂が要るためエスカレーションした。commit は止めないが、push (受け入れ) の前に裁定が要る。
+いま open の依頼は無い。
 
 ## DR-0004: リモートの判定で、基準ファイルの変更の「人間の承認」として誰の approve を数えるか
 
@@ -27,7 +27,12 @@
 
 ## DR-0005: Claude Code の review-gate hook を、同じコマンドの 2 つ目以降の commit / push も調べるように強めるか
 
-- 状態: open
+- 状態: answered
+- 裁定: **A. 直す** (2026-12-14、オーナーの答え「直してからpush」。推奨の A で直してから push してよい)
+- 裁定の理由: 推奨の通り。最初の対象だけを見るのは、迂回を止めるという hook の目的に対する穴
+- 反映先: `.claude/hooks/review-gate.sh` (JSON の文字列を復号し、引用符を守って区切ったすべてのコマンドを調べる。`sh -c`・`eval`・`env` 等の包みの中も調べる。no-verify・`commit -n`・`core.hooksPath` の上書き (`-c`・`git config`・`GIT_CONFIG_*`)・`-c alias.*` は何番目でも止め、commit と push のそれぞれで台帳を確かめる。ラッパー (env・nohup・sudo・timeout 等) は包んだコマンドを同じように調べる。hook が読めないもの (コマンド置換、コマンド名や commit / push の引数の `$` 展開、xargs から git に渡すもの、stdin やファイルからスクリプトを読むシェル・`source`・`.`、python・awk・`find -exec` 等の別のインタプリタ) は、呼び出しが git と commit / push に触れていれば止める。heredoc の本文はコマンドとして扱わないが、stdin を読むシェルがあれば本文も調べる。`trap` の引数も調べる)、`scripts/review/tests/hook.sh` (JSON を入力にした 98 件。`scripts/review/tests/run.sh` から呼ぶので `./dev check push` で走る。前の版の hook では 51 件落ちる)
+- 残る穴 (hook の外の層で守る): git の設定に既にある alias は解かない。ファイルのスクリプトの中は読まない。展開した後で初めて「git commit」になる文字列 (`x=g; echo "${x}it commit -n" | sh` 等) は見分けない。hook は事故の防止で、意図的な回避を全部は止められない。git の pre-commit / pre-push hook と、許可設定の deny が別の層として残る
+- 許可設定の deny の効き方 (観測済み、2026-12-14): 無害な複合コマンド `git status --short && git clean -n` (`git clean -n` は何も消さない) を実行すると、許可設定の拒否 (「Permission to use Bash with command ... has been denied」) で止まった。deny の規則は複合コマンドの 2 つ目にも当たる。no-verify の規則は hook が先に止めるため、deny 単独の効き方は観測できていない (`git status --short && git commit --dry-run -n` は hook のメッセージで止まった)
 - 問い: `.claude/hooks/review-gate.sh` は、コマンドを `&&` `;` `|` で区切った中で、最初に見つかった `git commit` / `git push` だけを調べて止める。2 つ目以降に `--no-verify` や `-n` が付いていても見ない。また、引用符を考えずに分けるので、引数の文中に「commit」と no-verify の文字列があると誤って止める (レビュー中に `scripts/review/ledger finding --basis "..."` が止められた)。この hook のテストも無く、`./dev check push` に入っていない。直してよいか
 - 止めた理由: Claude Code の hook と push のゲート (`scripts/checks/push.sh`) は基準ファイル (`docs/remote-acceptance.md`「保護する基準ファイル」) で、強める改訂であっても AI に委任されていない (AGENTS.md「判断を求めるとき」の 4 つ目の条件)
 - 判断してほしい観点: 改訂の中身 (下の推奨) を認めるか。どれも緩める変更ではない
