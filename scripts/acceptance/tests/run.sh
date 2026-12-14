@@ -129,6 +129,32 @@ write_snapshot
 printf '[]\n' >"$dir/in/runs.json"
 run_case 1 "実行されていません"
 
+make_case "case 3c: gates still running => failure that says to wait, not to re-push"
+write_snapshot
+jq '.[0].status = "in_progress" | .[0].conclusion = null
+  | .[0].jobs[0].status = "in_progress" | .[0].jobs[0].conclusion = null' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "gates ジョブがまだ終わっていません (in_progress)"
+if grep -q -- "push し直してください" "$dir/out/verdict.md"; then
+  printf 'FAIL %s (tells to re-push while CI is still running)\n' "$name"
+  failures=$((failures + 1))
+fi
+
+make_case "case 3d: gates job queued => failure that says to wait"
+write_snapshot
+jq '.[0].status = "queued" | .[0].conclusion = null
+  | .[0].jobs[0].status = "queued" | .[0].jobs[0].conclusion = null' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "gates ジョブがまだ終わっていません (queued)"
+
+make_case "case 3e: ci run not started, no jobs listed yet => failure that says to wait"
+write_snapshot
+jq '.[0].status = "queued" | .[0].conclusion = null | .[0].jobs = []' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "gates ジョブがまだ終わっていません (queued)"
+
+make_case "case 3f: completed ci run without a gates job => failure about the workflow definition"
+write_snapshot
+jq '.[0].jobs = []' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "ジョブがありません"
+
 make_case "case 4: unresolved critical in the snapshot => failure"
 snap_findings=$(finding_line F-0001 critical open - -)
 write_snapshot

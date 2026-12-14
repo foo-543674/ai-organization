@@ -92,21 +92,13 @@
 - 問い: `docs/remote-acceptance.md`「人間の承認なしでマージしてよい変更」の案で任せてよいか
 - 止めた理由: 受け入れの基準の改訂で、AI には委任されていない (4 つ目の条件)
 
-## 人間の作業: GitHub のリモートを使い始める
+## 済んだ作業: GitHub のリモートを使い始める (2026-12-14)
 
-判断ではなく、AI の権限では行えない作業の一覧。2026-12-14 時点の状態。
-
-済んだこと:
+人間の作業は残っていない。結果は `docs/remote-acceptance.md`「マージを止められるか (現在の状態)」(「PR に警告を出すだけ」)。この節は経緯の記録として残す。
 
 - GitHub にリポジトリを作り (https://github.com/foo-543674/ai-organization 、public)、`origin` を設定した
 - `.github/CODEOWNERS` のオーナーのログインを `@foo-543674` にした (AI が作業ツリーで置き換えた。最初の commit に入る)
+- 手順 1: オーナーが `main` の履歴 (7bef5cb から 2e3878f までの 3 commit) を公開してよいかを確かめ (社名・人名・製品名・秘密の値の検索の結果で判断)、push を承認した。オーナーの承認のもとで、AI (オーナーの資格情報で動くホストの Claude Code) が `main` に push した。`main` の `ci` (`gates`) は成功した
+- 手順 2: オーナーの承認のもとで、AI が `gh workflow run` で `dev-image` workflow を 1 回実行し、成功した (run 49248575268、job `publish`)。パッケージ `ghcr.io/foo-543674/ai-organization-dev` ができた。AI が GitHub の API (`GET /users/foo-543674/packages/container/ai-organization-dev`) で読み、visibility は public だった。AI が `docker/dev-image.env` に `DEV_IMAGE_REPO=ghcr.io/foo-543674/ai-organization-dev` を書いた。認証情報を持たない Docker の設定 (空の `DOCKER_CONFIG`) で `./dev image` を実行し、手元でビルドせずにイメージを pull できた (観測済み、2026-12-14)
 
-残り (順に行う):
-
-1. AI が最初の commit を作り、オーナーが差分を見て `main` に push する。リポジトリが空なので、最初の push は PR を通らない (受け入れの判定は既定ブランチの workflow で動くため、まず既定ブランチに置く必要がある)
-2. Actions が有効か確かめ、`dev-image` workflow を一度手動で実行する (開発イメージが `ghcr.io/foo-543674/ai-organization-dev` に置かれる)。置かれたら AI が `docker/dev-image.env` に `DEV_IMAGE_REPO=ghcr.io/foo-543674/ai-organization-dev` を書く。NOTE: GHCR のパッケージの公開範囲が private だと、認証していない環境 (ai-box 等) からは pull できない。`./dev` は pull に失敗すると手元でビルドするので、この端末の作業は止まらない (未検証。確かめ方: 置かれたパッケージの設定画面で公開範囲を見る)
-3. 試しに PR を 1 つ作り (AI が作ってよい)、`ci` の `gates` と、コミットステータス `aiorg/acceptance` が出ることを確かめる
-
-返してほしいもの: 手順 2 の workflow の実行結果 (成功したか) と、手順 3 の PR の URL。AI が実際の権限とルールを読み戻し、`docs/remote-acceptance.md`「現在の状態」を更新する。往復の見込みは 1〜2 回 (手順 1 の push と、手順 2・3 の後)。
-
-前提として知っておいてほしいこと: AI はオーナーの資格情報で PR を作るので、PR の作成者はオーナー自身になる。GitHub は作成者が自分の PR を approve することを認めないため、基準ファイル (CODEOWNERS のパス) を変える PR は、いつも「人間の確認が必要、受け入れ保証なし」と表示される。目指す構成は「PR に警告を出すだけ」で、push の前にオーナーが全差分を見る運用 (DR-0002) で補うので、作業は止まらない。
+- 手順 3: オーナーの承認のもとで、AI が作業ブランチ `chore/dev-image-repo` (b82025e) を push し、試しの PR #1 (https://github.com/foo-543674/ai-organization/pull/1) を出して、スナップショットをコメントで提出した。`ci` の `gates` は成功した (run 49250358436)。`aiorg/acceptance` は 2 回出た。1 回目 (run 49250397219、`issue_comment`) は `gates` が実行中のうちに動き、「機械的な検証 1 件」の不合格に「ログを見て直し、push し直してください」と誤った対処を書いた (artifact の `runs.json` で `gates` が `in_progress`)。検証器を直し、実行中は終わるのを待つよう示すようにした (`scripts/acceptance/tests/run.sh` case 3c〜3f)。2 回目 (run 49250506785、`workflow_run`) は「機械的な検証 0 件 / 判断待ち 0 件 / 人間の確認 要」で、基準ファイルを変えていて作成者がオーナー自身なので想定どおり (DR-0002・DR-0004)。rulesets・効くルール・ブランチ保護は無く、PR は failure のまま `MERGEABLE` だった
