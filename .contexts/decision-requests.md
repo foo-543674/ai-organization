@@ -94,14 +94,14 @@
 
 ## 人間の作業: GitHub のリモートを使い始める
 
-判断ではなく、AI の権限では行えない作業の一覧。2026-12-14 時点の状態。
+判断ではなく、リモートを使い始める作業の一覧。AI の権限では行えないもの (公開してよいかの確認、push や workflow の実行の承認) をオーナーが担い、承認のもとでの操作は AI が行う。2026-12-14 時点の状態。
 
 済んだこと:
 
 - GitHub にリポジトリを作り (https://github.com/foo-543674/ai-organization 、public)、`origin` を設定した
 - `.github/CODEOWNERS` のオーナーのログインを `@foo-543674` にした (AI が作業ツリーで置き換えた。最初の commit に入る)
-- 手順 1: 最初の commit をオーナーが差分を見て `main` に push した (2e3878f)。`main` の `ci` (`gates`) は成功した
-- 手順 2: `dev-image` workflow を手動で 1 回実行し、成功した (run 49248575268、job `publish`)。パッケージ `ghcr.io/foo-543674/ai-organization-dev` ができ、公開範囲は public (オーナーがパッケージの画面で確かめた)。AI が `docker/dev-image.env` に `DEV_IMAGE_REPO=ghcr.io/foo-543674/ai-organization-dev` を書いた。認証情報を持たない Docker の設定 (空の `DOCKER_CONFIG`) で `./dev image` を実行し、手元でビルドせずにイメージを pull できた (観測済み、2026-12-14)
+- 手順 1: オーナーが `main` の履歴 (7bef5cb から 2e3878f までの 3 commit) を公開してよいかを確かめ (社名・人名・製品名・秘密の値の検索の結果で判断)、push を承認した。オーナーの承認のもとで、AI (オーナーの資格情報で動くホストの Claude Code) が `main` に push した。`main` の `ci` (`gates`) は成功した
+- 手順 2: オーナーの承認のもとで、AI が `gh workflow run` で `dev-image` workflow を 1 回実行し、成功した (run 49248575268、job `publish`)。パッケージ `ghcr.io/foo-543674/ai-organization-dev` ができた。AI が GitHub の API (`GET /users/foo-543674/packages/container/ai-organization-dev`) で読み、visibility は public だった。AI が `docker/dev-image.env` に `DEV_IMAGE_REPO=ghcr.io/foo-543674/ai-organization-dev` を書いた。認証情報を持たない Docker の設定 (空の `DOCKER_CONFIG`) で `./dev image` を実行し、手元でビルドせずにイメージを pull できた (観測済み、2026-12-14)
 
 残り:
 
