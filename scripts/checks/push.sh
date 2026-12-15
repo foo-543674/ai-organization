@@ -26,7 +26,7 @@ pnpm exec vite build
 
 step "shell lint (shellcheck)"
 shellcheck dev .githooks/pre-commit .githooks/pre-push .claude/hooks/review-gate.sh \
-  scripts/checks/*.sh scripts/review/ledger scripts/review/tests/*.sh \
+  scripts/checks/*.sh scripts/review/ledger scripts/review/tests/*.sh scripts/push/check-business-terms \
   scripts/acceptance/*.sh scripts/acceptance/tests/*.sh \
   bin/aiorg scripts/agents/*.sh
 

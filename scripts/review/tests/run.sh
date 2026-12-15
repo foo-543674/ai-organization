@@ -6,6 +6,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 ledger_src="$here/../ledger"
 hooks_src="$here/../../../.githooks"
+push_src="$here/../../push"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failures=0
@@ -160,6 +161,8 @@ fi
 with_hooks() {
   mkdir -p "$repo/.githooks"
   cp "$hooks_src/pre-commit" "$hooks_src/pre-push" "$repo/.githooks/"
+  mkdir -p "$repo/scripts/push"
+  cp "$push_src/check-business-terms" "$repo/scripts/push/"
   printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' >"$repo/dev"
   chmod +x "$repo/dev"
   git -C "$repo" add -A
@@ -193,13 +196,192 @@ head=$(git -C "$repo" rev-parse HEAD)
 other=$(git -C "$repo" rev-parse main)
 zero=0000000000000000000000000000000000000000
 if printf 'refs/heads/feature %s refs/heads/feature %s\n' "$head" "$zero" |
-  (cd "$repo" && sh .githooks/pre-push origin url >/dev/null 2>&1); then
+  (cd "$repo" && unset GH_APP_ID AIORG_BUSINESS_TERMS_FILE && sh .githooks/pre-push origin url >/dev/null 2>&1); then
   pass "pre-push allows the reviewed HEAD"
 else fail "pre-push allows the reviewed HEAD"; fi
 if printf 'refs/heads/feature %s refs/heads/feature %s\nrefs/heads/main %s refs/heads/main %s\n' \
-  "$head" "$zero" "$other" "$zero" | (cd "$repo" && sh .githooks/pre-push origin url >/dev/null 2>&1); then
+  "$head" "$zero" "$other" "$zero" |
+  (cd "$repo" && unset GH_APP_ID AIORG_BUSINESS_TERMS_FILE && sh .githooks/pre-push origin url >/dev/null 2>&1); then
   fail "pre-push checks every ref, not only the first (stdin is not consumed by ./dev)"
 else pass "pre-push checks every ref, not only the first (stdin is not consumed by ./dev)"; fi
+
+# --- business-term check in pre-push (AGENTS.md "push と PR の受け入れ") ------------------------
+# The terms are fictitious. The tests run in the dev image, where /run/ai-box-secrets does not exist,
+# so GH_APP_ID alone decides "inside ai-box" here.
+terms="$work/terms.txt"
+printf '# fictitious terms\n\n  zorblax  \r\n\nquuxfrobnicator\n' >"$terms"
+
+# Fresh repository with hooks, on a new feature branch.
+term_repo() {
+  new_repo
+  with_hooks
+  git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "change"
+  git -C "$repo" checkout -q -b feature
+  push_remote=origin
+  push_ref=refs/heads/feature
+  push_remote_sha=$zero
+}
+term_commit() {
+  # $1: file, $2: content, $3: message
+  printf '%s' "$2" >"$repo/$1"
+  git -C "$repo" add -A
+  git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "$3"
+}
+# $@: env assignments; GH_APP_ID and AIORG_BUSINESS_TERMS_FILE are unset unless given.
+# push_remote / push_ref / push_remote_sha describe the push (reset by term_repo). Output in $work/out.
+term_push() {
+  L round push completed --reviewer test >/dev/null
+  printf 'refs/heads/feature %s %s %s\n' "$(git -C "$repo" rev-parse HEAD)" "$push_ref" "$push_remote_sha" |
+    (cd "$repo" && unset GH_APP_ID AIORG_BUSINESS_TERMS_FILE &&
+      env "$@" sh .githooks/pre-push "$push_remote" url >"$work/out" 2>&1)
+}
+# $1: test name. Expects the push to be blocked with a line matching $2 in the output.
+expect_term_blocked() {
+  if term_push AIORG_BUSINESS_TERMS_FILE="$terms"; then
+    fail "$1"
+  elif grep -q -e "$2" "$work/out"; then
+    pass "$1"
+  else
+    fail "$1"
+    sed 's/^/    /' "$work/out"
+  fi
+}
+expect_term_allowed() {
+  if term_push AIORG_BUSINESS_TERMS_FILE="$terms"; then pass "$1"; else
+    fail "$1"
+    sed 's/^/    /' "$work/out"
+  fi
+}
+
+term_repo
+term_commit f.txt 'plain line
+a ZORBLAX here
+' "add f"
+if term_push AIORG_BUSINESS_TERMS_FILE="$terms"; then
+  fail "pre-push blocks a business term (case-insensitive) and names the term, file and line"
+elif grep -q '"zorblax" found in [0-9a-f]* f.txt:2$' "$work/out"; then
+  pass "pre-push blocks a business term (case-insensitive) and names the term, file and line"
+else
+  fail "pre-push blocks a business term (case-insensitive) and names the term, file and line"
+  sed 's/^/    /' "$work/out"
+fi
+
+term_repo
+term_commit f.txt 'nothing to see
+' "add f"
+if term_push AIORG_BUSINESS_TERMS_FILE="$terms"; then
+  pass "pre-push allows a push without business terms (blank lines in the list match nothing)"
+else
+  fail "pre-push allows a push without business terms (blank lines in the list match nothing)"
+  sed 's/^/    /' "$work/out"
+fi
+
+if term_push GH_APP_ID=123; then
+  fail "pre-push inside ai-box blocks when no term list is configured"
+elif grep -q 'AIORG_BUSINESS_TERMS_FILE' "$work/out"; then
+  pass "pre-push inside ai-box blocks when no term list is configured"
+else
+  fail "pre-push inside ai-box blocks when no term list is configured"
+  sed 's/^/    /' "$work/out"
+fi
+
+if term_push GH_APP_ID=123 AIORG_BUSINESS_TERMS_FILE="$work/missing.txt"; then
+  fail "pre-push inside ai-box blocks when the term list cannot be read"
+else pass "pre-push inside ai-box blocks when the term list cannot be read"; fi
+
+if term_push; then
+  pass "pre-push on the host without a term list skips the check"
+else
+  fail "pre-push on the host without a term list skips the check"
+  sed 's/^/    /' "$work/out"
+fi
+
+term_repo
+term_commit "spaced name.txt" 'quuxfrobnicator
+' "add"
+term_commit "spaced name.txt" 'clean
+' "remove it again"
+if term_push AIORG_BUSINESS_TERMS_FILE="$terms"; then
+  fail "pre-push blocks a term added and removed again in the pushed commits"
+elif grep -q '"quuxfrobnicator" found in [0-9a-f]* spaced name.txt:1$' "$work/out"; then
+  pass "pre-push blocks a term added and removed again in the pushed commits"
+else
+  fail "pre-push blocks a term added and removed again in the pushed commits"
+  sed 's/^/    /' "$work/out"
+fi
+
+term_repo
+term_commit g.txt 'clean
+' "mention Zorblax in the message"
+if term_push AIORG_BUSINESS_TERMS_FILE="$terms"; then
+  fail "pre-push blocks a business term in a commit message"
+elif grep -q '"zorblax" found in [0-9a-f]* commit message:1$' "$work/out"; then
+  pass "pre-push blocks a business term in a commit message"
+else
+  fail "pre-push blocks a business term in a commit message"
+  sed 's/^/    /' "$work/out"
+fi
+
+printf '\n' >"$work/empty-terms.txt"
+if term_push AIORG_BUSINESS_TERMS_FILE="$work/empty-terms.txt"; then
+  fail "pre-push blocks when a configured term list has no terms"
+else pass "pre-push blocks when a configured term list has no terms"; fi
+
+if term_push AIORG_BUSINESS_TERMS_FILE="$work/missing.txt"; then
+  fail "pre-push on the host blocks when a configured term list cannot be read"
+else pass "pre-push on the host blocks when a configured term list cannot be read"; fi
+
+# Type change: a symlink replaced by a regular file is status T, not A/M.
+term_repo
+ln -s target "$repo/t.txt"
+git -C "$repo" add -A
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "link"
+rm "$repo/t.txt"
+term_commit t.txt 'zorblax
+' "typechange"
+expect_term_blocked "pre-push checks a file whose type changed" '"zorblax" found in [0-9a-f]* t.txt:1$'
+
+term_repo
+printf 'clean\n' >"$repo/a.txt"
+git -C "$repo" add -A
+git -C "$repo" -c core.hooksPath=/dev/null -c user.email=dev@zorblax.example commit -q -m "by email"
+expect_term_blocked "pre-push checks author and committer email" '"zorblax" found in [0-9a-f]* author/committer:1$'
+
+term_repo
+term_commit a.txt 'clean
+' "clean"
+push_ref=refs/heads/zorblax-feature
+expect_term_blocked "pre-push checks the remote ref name" '"zorblax" found in remote ref refs/heads/zorblax-feature$'
+
+# Range: commits the remote already has are not checked again; unknown remote shas check everything.
+term_repo
+term_commit a.txt 'zorblax
+' "already public"
+public=$(git -C "$repo" rev-parse HEAD)
+term_commit a.txt 'clean
+' "new"
+push_remote_sha=$public
+expect_term_allowed "pre-push checks only the commits after the remote sha"
+push_remote_sha=1111111111111111111111111111111111111111
+expect_term_blocked "pre-push checks every reachable commit when the remote sha is not known locally" \
+  '"zorblax" found in [0-9a-f]* a.txt:1$'
+
+# Remote-tracking refs: only the destination's refs count as public.
+push_remote_sha=$zero
+git -C "$repo" remote add origin "$work/nowhere-origin"
+git -C "$repo" remote add other "$work/nowhere-other"
+git -C "$repo" update-ref refs/remotes/other/main "$public"
+expect_term_blocked "pre-push ignores remote-tracking refs of another remote" '"zorblax" found in [0-9a-f]* a.txt:1$'
+git -C "$repo" update-ref refs/remotes/origin/main "$public"
+expect_term_allowed "pre-push treats the destination's remote-tracking refs as already public"
+git -C "$repo" update-ref -d refs/remotes/origin/main
+# `git remote add` refuses nested names, but a hand-edited config can still have one.
+git -C "$repo" config remote.origin/nested.url "$work/nowhere-nested"
+git -C "$repo" update-ref refs/remotes/origin/nested/main "$public"
+expect_term_blocked "pre-push ignores remote-tracking refs of a remote nested under the destination name" \
+  '"zorblax" found in [0-9a-f]* a.txt:1$'
+push_remote="$work/nowhere-origin"
+expect_term_blocked "pre-push pushing to a URL excludes nothing" '"zorblax" found in [0-9a-f]* a.txt:1$'
 
 if [ "$failures" -ne 0 ]; then
   printf '\nreview ledger tests: %s failure(s)\n' "$failures"

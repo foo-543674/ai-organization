@@ -1,0 +1,125 @@
+#!/bin/sh
+# Business-term check before a push (AGENTS.md "push と PR の受け入れ").
+# Stops a push whose commits contain a term from the owner's list, so business context does not
+# reach the public repository. The list itself is business context and never lives in this
+# repository: AIORG_BUSINESS_TERMS_FILE points to it (one term per line, '#' comments).
+# Inside ai-box the list is required (no owner looks at the diff there). On the host the check runs
+# only when the list is configured (the owner looks at the diff of host AI pushes).
+#
+# usage: check-business-terms [<remote name or URL>]   (pre-push passes its $1)
+# stdin: "<local ref> <local sha> <remote ref> <remote sha>" per line (githooks(5)).
+# Runs with git and POSIX sh only, on the host and inside ai-box.
+#
+# Checked, for every pushed commit: the content of each file it adds or changes (including type
+# changes), each such path, the commit message, author and committer name/email; and each
+# remote ref name.
+# Not covered: terms inside compressed or UTF-16 content, terms split across lines, case folding
+# beyond what grep -i does in the current locale, and text sent outside git (PR bodies, comments).
+# Cost: one grep per term per changed file per commit.
+set -eu
+
+zero=0000000000000000000000000000000000000000
+die() {
+  printf 'pre-push: %s\n' "$*" >&2
+  exit 1
+}
+
+# ai-box passes GH_APP_ID from secrets/.env and mounts the App key at this path (ai-box compose.yaml).
+in_box=no
+if [ -n "${GH_APP_ID:-}" ] || [ -e /run/ai-box-secrets/app-private-key.pem ]; then
+  in_box=yes
+fi
+
+list=${AIORG_BUSINESS_TERMS_FILE:-}
+if [ -z "$list" ]; then
+  # DO NOT REMOVE OR WEAKEN: inside ai-box a push is never let through unchecked.
+  [ "$in_box" = yes ] &&
+    die "inside ai-box, AIORG_BUSINESS_TERMS_FILE must point to the business-term list (set it in ai-box secrets/.env)."
+  exit 0
+fi
+if [ ! -f "$list" ] || [ ! -r "$list" ]; then
+  die "the business-term list $list cannot be read."
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Normalise: drop CR, trim, drop blank and comment lines. An empty pattern would match every line.
+tr -d '\r' <"$list" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e '/^#/d' >"$work/terms"
+[ -s "$work/terms" ] || die "the business-term list $list has no terms."
+
+# Only remote-tracking refs of the push destination count as already public. A URL or an unknown
+# name excludes nothing, so every commit reachable from the pushed sha is checked. --remotes=a means
+# refs/remotes/a/*, which also covers the refs of a remote named a/b, so then nothing is excluded either.
+remote=${1:-}
+exclude=""
+if [ -n "$remote" ] && git remote | grep -q -x -F -e "$remote" &&
+  ! git remote | cut -c "1-$((${#remote} + 1))" | grep -q -x -F -e "$remote/"; then
+  exclude="--remotes=$remote"
+fi
+
+refs=$work/refs
+cat >"$refs"
+
+found=0
+# $1: text file to search, $2: location label. Reports each term with each matching line number.
+scan() {
+  while IFS= read -r term; do
+    grep -a -n -i -F -e "$term" "$1" | cut -d: -f1 >"$work/lines" || true
+    while IFS= read -r n; do
+      printf 'pre-push: business term "%s" found in %s:%s\n' "$term" "$2" "$n" >&2
+      found=1
+    done <"$work/lines"
+  done <"$work/terms"
+}
+# $1: text, $2: location label. The text is checked as a whole, without line numbers.
+scan_text() {
+  while IFS= read -r term; do
+    if printf '%s\n' "$1" | grep -a -q -i -F -e "$term"; then
+      printf 'pre-push: business term "%s" found in %s %s\n' "$term" "$2" "$1" >&2
+      found=1
+    fi
+  done <"$work/terms"
+}
+
+while read -r _local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  scan_text "$remote_ref" "remote ref"
+  if [ "$remote_sha" != "$zero" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    git rev-list "$remote_sha..$local_sha" >"$work/commits"
+  elif [ -n "$exclude" ]; then
+    git rev-list "$local_sha" --not "$exclude" >"$work/commits"
+  else
+    git rev-list "$local_sha" >"$work/commits"
+  fi
+  while IFS= read -r c; do
+    short=$(git rev-parse --short "$c")
+    git log -1 --format=%B "$c" >"$work/message"
+    scan "$work/message" "$short commit message"
+    git log -1 --format='%an <%ae>%n%cn <%ce>' "$c" >"$work/people"
+    scan "$work/people" "$short author/committer"
+    # Every path except deletions (type changes included). -z keeps paths unquoted; a path with a
+    # newline cannot be read back line by line, so it stops the push. -m lists merges per parent.
+    git diff-tree --root -m --no-commit-id -r -z --name-only --diff-filter=d "$c" >"$work/paths.z"
+    tr '\0' '\n' <"$work/paths.z" | sort -u >"$work/paths"
+    nul_count=$(tr -cd '\0' <"$work/paths.z" | wc -c)
+    line_count=$(tr '\0' '\n' <"$work/paths.z" | wc -l)
+    [ "$nul_count" -eq "$line_count" ] ||
+      die "commit $short has a path containing a newline; the business-term check cannot read it."
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      scan_text "$path" "$short path"
+      # Gitlinks (submodules, mode 160000) point to another repository's commit: no content here.
+      mode=$(git --literal-pathspecs ls-tree "$c" -- "$path" | cut -c1-6)
+      [ "$mode" = 160000 ] && continue
+      git cat-file blob "$c:$path" >"$work/blob" 2>/dev/null || die "cannot read $path in commit $short."
+      scan "$work/blob" "$short $path"
+    done <"$work/paths"
+  done <"$work/commits"
+done <"$refs"
+
+if [ "$found" -ne 0 ]; then
+  printf 'pre-push: remove the business terms above from the commits (rewrite them) and push again.\n' >&2
+  exit 1
+fi
+exit 0

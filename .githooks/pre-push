@@ -1,5 +1,5 @@
 #!/bin/sh
-# Push gate (AGENTS.md "レビューゲート"). Runs on the host with git and POSIX sh only.
+# Push gate (AGENTS.md "レビューゲート"). Runs with git and POSIX sh only, on the host and inside ai-box.
 # stdin: "<local ref> <local sha> <remote ref> <remote sha>" per line (githooks(5)).
 set -eu
 root=$(git rev-parse --show-toplevel)
@@ -26,6 +26,14 @@ while read -r _local_ref local_sha _remote_ref _remote_sha; do
     exit 1
   fi
 done <"$refs"
+
+# DO NOT REMOVE OR WEAKEN: business terms must be stopped before they reach the public repository
+# (CI runs after the push, so it cannot replace this). Inside ai-box no owner looks at the diff, and
+# the check refuses the push when the term list is missing (AGENTS.md "push と PR の受け入れ").
+if ! "$root/scripts/push/check-business-terms" "${1:-}" <"$refs"; then
+  printf '\npre-push: the business-term check failed.\n' >&2
+  exit 1
+fi
 
 # DO NOT REMOVE OR WEAKEN: deterministic gate (tests, architecture tests, build, ...).
 if grep -qv "^[^ ]* $zero " "$refs"; then
