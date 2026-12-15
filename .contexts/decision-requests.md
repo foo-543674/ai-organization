@@ -6,7 +6,14 @@
 
 ## DR-0006: ai-box の中で業務の語の検査を必ず走らせるために、ai-box を変えるか
 
-- 状態: open
+- 状態: answered
+- 裁定: **A** (2026-12-15、オーナーの答え「Aでいいよ」)
+- 裁定の理由: 推奨の通り。リポジトリが持つ hook を有効にするという汎用の変更で、ai-box に業務やこのリポジトリの知識を入れずに、いちばん起きやすい穴 (clone 直後の push) を閉じられる
+- ai-box の側で済んだこと (このリポジトリの外。オーナーの端末で入れた): ai-box の entrypoint が、起動のたびに `git config --global core.hooksPath .githooks` を設定する。箱の中の全ての clone (起動の後に clone したものを含む) で、リポジトリの `.githooks/` が hook になる。リポジトリの local の `core.hooksPath` が入っていればそちらが優先される。最初の実装は、起動のたびに `~/work/<owner>/<repo>` の clone を数えて、`.githooks/` があり `core.hooksPath` が未設定のものに local で設定する形だったが、起動の後の clone に効かないので同じ日に global に変えた。ai-box の App は 2026-12-15 にこのリポジトリへインストールされた
+- 箱の中で確かめたこと (2026-12-15、オーナー側の AI が App の資格情報で): `scripts/push/check-business-terms` が業務の語の一覧を読んで語を検出する。起動の後に `/tmp` へ clone した ai-organization で、業務の語を含むブランチ名を `git push --dry-run` すると pre-push の検査が止めた。起動時に clone した ai-organization でも止めた (最初の実装のとき)。App のトークンでの管理者の操作 (ai-box-sandbox のリポジトリの説明の変更) は `403 Resource not accessible by integration` になった (App の権限は App 単位なので ai-organization でも同じ。ai-organization では試していない)
+- 反映先: AGENTS.md「レビューゲート」(ai-box の中では起動時に hook が有効になること)、「push と PR の受け入れ」(残る穴から、clone しただけで走らない穴を外した。箱の中のエージェントへの `./dev` を走らせて確かめる規則を、`core.hooksPath` を確かめ、未設定なら `./dev` で設定し、別の値なら push をやめて判断依頼に積む規則に改めた。検査を含む `main` から切る規則は残した。App のインストール)、`.contexts/bootstrap-decisions.md` (git hook の行と PR を作る主体の行)、`docs/remote-acceptance.md`「主体ごとに止まるもの」(App のインストールの状態、403 を確かめたこと。App の approve が数えられるかは未了と書いた)
+- 残る穴: hook はチェックアウトしている木から読まれるので、検査が入る前の木のブランチを push すると古い pre-push が走る。リポジトリの local の `core.hooksPath` に別の値が入った clone では、global の設定より local が優先されて効かない。どちらもエージェントへの規則 (AGENTS.md「push と PR の受け入れ」) と `core.hooksPath` を変えない禁止で補う。箱の中で一覧が無いときに止まることは確かめていない (AGENTS.md の NOTE)
+- 残る作業 (App のインストールの後): `docs/remote-acceptance.md`「主体ごとに止まるもの」の NOTE (App の approve が必須の approve に数えられるか) を確かめ、表を読み戻して更新する。App のトークンが要り、ホストの AI からはできない。App に Administration の権限が無いこと (管理者の操作が 403 になる) は上の通り確かめ済み
 - 問い: ai-box の中のエージェントの push は、オーナーの確認の代わりに pre-push の業務の語の検査 (`scripts/push/check-business-terms`) を通して出る (2026-12-15 のオーナーの決定。試行)。ただし pre-push は `core.hooksPath` が `.githooks` のときだけ走り、それを設定するのは `./dev` の初回の実行 (と Claude Code の review-gate hook) だけ。ai-box の entrypoint が clone しただけのリポジトリで、`./dev` を走らせずに push すると検査は走らない。また hook はチェックアウトしている木から読まれるので、検査が入る前の木のブランチを push すると古い pre-push が走る。ai-box を変えてこの穴を閉じるか
 - 止めた理由: 閉じるには ai-box (foo-skills の ai-box スキル。このリポジトリの外) を変える必要があり、今回の依頼で「ai-box を変えない」と決められている (AGENTS.md「判断を求めるとき」の 2 つ目の条件「必要な権限がない」に当たる)。このリポジトリの中では、エージェントへの規則で補うことしかできない
 - 判断してほしい観点: ai-box を変える手間と、ai-box の中でエージェントが規則を守らずに push したときに業務の語が漏れる危険の比較
@@ -17,7 +24,7 @@
 - 推奨: A。理由: 汎用の変更 (リポジトリが持つ hook を有効にする) で、ai-box に業務やこのリポジトリの知識を入れずに、いちばん起きやすい穴 (clone 直後の push) を閉じられる。B は ai-box とこのリポジトリを結び付ける
 - 暫定で進めた内容: C の規則を AGENTS.md「push と PR の受け入れ」に書いた。ai-box の App はまだこのリポジトリにインストールしていないので、今は箱の中からの push は起きない
 - 差し替えの費用: A は ai-box の entrypoint に数行。このリポジトリの側は、AGENTS.md の規則の 1 行を直すだけ
-- 裁定を待っているもの: ai-box の App をこのリポジトリにインストールすること (インストールの前に裁定がほしい)
+- 裁定を待っているもの: ai-box の App をこのリポジトリにインストールすること (インストールの前に裁定がほしい。裁定と同じ 2026-12-15 にインストールされた)
 - 依頼の前提: ai-box は foo-skills 3.1.0 の実装 (entrypoint が `AI_BOX_REPO` を clone する。`./seed` を `/seed` に ro でマウントする。`secrets/.env` を env_file で渡す)。業務の語の一覧はオーナーが ai-box の `seed/` に置き、`secrets/.env` に `AIORG_BUSINESS_TERMS_FILE` を書く
 
 ## DR-0004: リモートの判定で、基準ファイルの変更の「人間の承認」として誰の approve を数えるか
