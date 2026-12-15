@@ -61,6 +61,7 @@ describe("App", () => {
         owner: "owner",
         placement: "awaiting-owner-review",
         location: "owner.md",
+        appended: "## 2026-12-15T00:00:00.000Z\n\nfirst\r\nsecond\n\n",
       },
       {
         ...facts,
@@ -74,7 +75,9 @@ describe("App", () => {
     ];
     await screen.findByText("普遍の考え方・振る舞い");
     expect(screen.getByText("owner.md")).toBeDefined();
-    expect(screen.getByText("+ first + second").textContent).toBe("+ first\n+ second");
+    expect(screen.getByText(/\+ ## /).textContent).toBe(
+      "+ ## 2026-12-15T00:00:00.000Z\n+\n+ first\n+ second\n+",
+    );
     expect(screen.getByText(/差分を確かめてください/)).toBeDefined();
     expect(screen.getByText("組織のコンテキストに反映しました")).toBeDefined();
     expect(screen.getByText("org.md")).toBeDefined();

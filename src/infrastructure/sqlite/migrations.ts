@@ -90,4 +90,12 @@ export const migrations: readonly string[] = [
              AND placement = 'awaiting-owner-review'))
    ) STRICT;
    CREATE INDEX context_additions_by_organization ON context_additions (organization_id, added_at);`,
+  // Reconstruct the old block for existing reviews without changing the working copies.
+  `ALTER TABLE context_additions ADD COLUMN appended TEXT;
+   UPDATE context_additions
+   SET appended = '## Decision ' || escalation_id || ' (' ||
+       (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', decided_at / 1000.0, 'unixepoch')
+        FROM escalations WHERE id = context_additions.escalation_id) ||
+       ')' || char(10, 10) || text || char(10, 10)
+   WHERE placement = 'awaiting-owner-review';`,
 ];

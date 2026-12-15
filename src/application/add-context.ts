@@ -59,25 +59,26 @@ export const addContext =
     let addition: ContextAddition;
     if (plan.owner === "task") {
       addition = plan;
+    } else if (plan.owner === "owner") {
+      const written = await deps.contextStore.append({
+        owner: plan.owner,
+        layer: plan.layer,
+        addedAt: plan.addedAt,
+        text: plan.text,
+      });
+      addition = { ...plan, ...written };
     } else {
       const { decidedAt, judgment, reason } = escalation.decision;
-      const entry = {
+      const { location } = await deps.contextStore.append({
+        owner: plan.owner,
+        layer: plan.layer,
         heading: `Decision ${escalationId} (${decidedAt.toISOString()})`,
         text: plan.text,
-      };
-      const location = await deps.contextStore.append(
-        plan.owner === "owner"
-          ? { ...entry, owner: plan.owner, layer: plan.layer }
-          : {
-              ...entry,
-              owner: plan.owner,
-              layer: plan.layer,
-              request: task.request,
-              question: escalation.question,
-              judgment,
-              reason,
-            },
-      );
+        request: task.request,
+        question: escalation.question,
+        judgment,
+        reason,
+      });
       addition = { ...plan, location };
     }
     // NOTE: The provisional file append and DB insert are not atomic. A crash between

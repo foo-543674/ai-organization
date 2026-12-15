@@ -10,6 +10,7 @@ import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { EventId } from "../../domain/organization-event.js";
 import { openTask, type UnclaimedTask } from "../../domain/task.js";
 import { reportTaskResult } from "../../application/report-task-result.js";
+import { migrations } from "./migrations.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteTaskRepository } from "./sqlite-task-repository.js";
 
@@ -136,7 +137,9 @@ describe("sqliteTaskRepository", () => {
     db.close();
     const reopened = openDatabase(path);
     expect(await sqliteTaskRepository(reopened).list(org)).toEqual([task("t-1")]);
-    expect(reopened.prepare("SELECT count(*) AS n FROM schema_version").get()).toEqual({ n: 4 });
+    expect(reopened.prepare("SELECT count(*) AS n FROM schema_version").get()).toEqual({
+      n: migrations.length,
+    });
   });
 
   it("stores no task when its announcement cannot be stored", async () => {

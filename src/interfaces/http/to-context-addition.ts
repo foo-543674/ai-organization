@@ -15,5 +15,5 @@ export const toContextAddition = (item: Addition): ContextAddition => {
   }
   const { layer, placement, owner, location } = item;
   if (placement === "applied") return { ...facts, layer, placement, owner, location };
-  return { ...facts, layer, placement, owner, location };
+  return { ...facts, layer, placement, owner, location, appended: item.appended };
 };

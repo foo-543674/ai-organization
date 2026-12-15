@@ -300,8 +300,9 @@ describe("escalations over HTTP", () => {
     }
     const result = await fetch(`${baseUrl}/api/context-additions`);
     const rows = contextAdditionsResponse.parse(await result.json()).contextAdditions;
+    const appended = "## 2026-12-14T00:00:00.000Z\n\nnote\n\n";
     expect(rows).toMatchObject([
-      { placement: "awaiting-owner-review" },
+      { placement: "awaiting-owner-review", appended },
       { placement: "applied" },
       local,
     ]);
@@ -315,7 +316,7 @@ describe("escalations over HTTP", () => {
     ];
     expect(org).toBe(`${heading}${provenance.join("\n")}\n\nnote\n\n`);
     const owner = join(root, "owner", "situational-way-of-thinking.md");
-    expect(readFileSync(owner, "utf8")).toBe(`${heading}note\n\n`);
+    expect(readFileSync(owner, "utf8")).toBe(appended);
   });
 
   it("requires an active claim by the requesting agent", async () => {

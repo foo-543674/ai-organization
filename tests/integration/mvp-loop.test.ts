@@ -47,6 +47,9 @@ it("uses a curated decision on the next request without escalating again", async
   expect(org).toContain(`- 依頼: ${text}\n`);
   expect(org).toContain(answer.reason);
   const owner = await readFile(join(workDir, "owner", "universal-way-of-thinking.md"), "utf8");
+  const review = additions.find((row) => row.placement === "awaiting-owner-review");
+  expect(owner).toBe(review?.appended);
+  expect(owner).not.toContain(open.id);
   expect(owner).not.toContain(text);
   expect(owner).not.toContain(answer.reason);
 

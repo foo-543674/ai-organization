@@ -5,7 +5,8 @@ import type { ContextEntry, ContextStore } from "../../application/context-store
 const oneLine = (value: string): string => value.replace(/\r\n|[\r\n]/g, " ");
 
 const markdown = (entry: ContextEntry): string => {
-  const lines = [`## ${entry.heading}`, ""];
+  const heading = entry.owner === "owner" ? entry.addedAt.toISOString() : entry.heading;
+  const lines = [`## ${heading}`, ""];
   if (entry.owner === "organization") {
     lines.push(
       `- 依頼: ${oneLine(entry.request)}`,
@@ -27,7 +28,8 @@ export const fileContextStore = (dirs: {
     const dir = dirs[entry.owner];
     const location = join(dir, `${entry.layer}.md`);
     await mkdir(dir, { recursive: true });
-    await appendFile(location, markdown(entry), "utf8");
-    return location;
+    const appended = markdown(entry);
+    await appendFile(location, appended, "utf8");
+    return { location, appended };
   },
 });

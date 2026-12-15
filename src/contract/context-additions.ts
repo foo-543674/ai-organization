@@ -43,6 +43,7 @@ export const contextAddition = z.discriminatedUnion("placement", [
     layer: z.enum(["universal-way-of-thinking", "situational-way-of-thinking"]),
     placement: z.literal("awaiting-owner-review"),
     owner: z.literal("owner"),
+    appended: z.string().min(1),
     location: z.string(),
   }),
 ]);

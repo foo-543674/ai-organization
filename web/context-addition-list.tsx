@@ -8,6 +8,13 @@ const layers = {
 };
 const owners = { task: "この Task", organization: "組織", owner: "オーナー" };
 
+const addedLines = (appended: string): string =>
+  appended
+    .replace(/(?:\r\n|[\r\n])$/, "")
+    .split(/\r\n|[\r\n]/)
+    .map((line) => (line === "" ? "+" : `+ ${line}`))
+    .join("\n");
+
 const Placement = ({ item }: { readonly item: ContextAddition }) => {
   switch (item.placement) {
     case "kept-with-task":
@@ -24,7 +31,7 @@ const Placement = ({ item }: { readonly item: ContextAddition }) => {
         <>
           <p>オーナーのリポジトリへの push の前で止まっています。差分を確かめてください</p>
           <code>{item.location}</code>
-          <pre>{`+ ${item.text.replace(/\r\n|[\r\n]/g, "\n+ ")}`}</pre>
+          <pre>{addedLines(item.appended)}</pre>
         </>
       );
   }

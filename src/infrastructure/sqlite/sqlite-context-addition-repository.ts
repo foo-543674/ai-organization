@@ -13,7 +13,7 @@ import type {
 
 const toAddition = (row: Record<string, unknown>): ContextAddition => {
   const { id, organization_id, escalation_id, task_id, layer, placement, location } = row;
-  const { text, added_by, added_at } = row;
+  const { text, added_by, added_at, appended } = row;
   const parsed = typeof layer === "string" ? parseContextLayerId(layer) : undefined;
   if (
     !parsed?.ok ||
@@ -41,7 +41,8 @@ const toAddition = (row: Record<string, unknown>): ContextAddition => {
     if (destination.placement === "kept-with-task") {
       if (location === null) return { ...facts, ...destination };
     } else if (typeof location === "string") {
-      return { ...facts, ...destination, location };
+      if (destination.placement === "applied") return { ...facts, ...destination, location };
+      if (typeof appended === "string") return { ...facts, ...destination, location, appended };
     }
   }
   throw new Error("context_additions row has an invalid placement");
@@ -50,8 +51,9 @@ const toAddition = (row: Record<string, unknown>): ContextAddition => {
 export const sqliteContextAdditionRepository = (db: DatabaseSync): ContextAdditionRepository => {
   const insert = db.prepare(
     `INSERT INTO context_additions
-       (id, organization_id, escalation_id, task_id, layer, placement, location, text, added_by, added_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, organization_id, escalation_id, task_id, layer, placement, location,
+        text, added_by, added_at, appended)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const list = db.prepare(
     "SELECT * FROM context_additions WHERE organization_id = ? ORDER BY added_at DESC, rowid DESC",
@@ -70,6 +72,7 @@ export const sqliteContextAdditionRepository = (db: DatabaseSync): ContextAdditi
           item.text,
           item.addedBy,
           item.addedAt.getTime(),
+          item.placement === "awaiting-owner-review" ? item.appended : null,
         );
       }),
     list: (organizationId) => Promise.resolve(list.all(organizationId).map(toAddition)),

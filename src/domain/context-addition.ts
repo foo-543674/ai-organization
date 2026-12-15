@@ -39,9 +39,13 @@ export const destinationFor = (layer: ContextLayerId) => {
 };
 
 export type PlannedAddition = Source & ReturnType<typeof destinationFor>;
-type LocalAddition = Extract<PlannedAddition, { placement: "kept-with-task" }>;
-type RepositoryAddition = Exclude<PlannedAddition, LocalAddition>;
-export type ContextAddition = LocalAddition | (RepositoryAddition & { readonly location: string });
+export type ContextAddition =
+  | Extract<PlannedAddition, { placement: "kept-with-task" }>
+  | (Extract<PlannedAddition, { placement: "applied" }> & { readonly location: string })
+  | (Extract<PlannedAddition, { placement: "awaiting-owner-review" }> & {
+      readonly location: string;
+      readonly appended: string;
+    });
 
 export interface DecisionNotRecorded {
   readonly kind: "decision-not-recorded";
