@@ -82,7 +82,7 @@ const launcherWith = (command: AgentCommand) =>
 describe("commandAgentLauncher", () => {
   it("gives the agent the assignment on stdin and its ids in the environment", async () => {
     const launcher = launcherWith(agent("cat > stdin.txt; env > env.txt"));
-    expect(await launcher.launch(assignment)).toEqual({ kind: "finished" });
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
     const stdin = readFileSync(join(dir, "stdin.txt"), "utf8");
     expect(stdin).toContain("資料を集めて");
     expect(stdin).toContain("Organization context ($AIORG_CONTEXT_ORGANIZATION_DIR): /org\n");
@@ -162,7 +162,7 @@ describe("commandAgentLauncher", () => {
 
   it("does not interpret the command through a shell", async () => {
     const launcher = launcherWith({ ...agent(""), argv: ["echo", "$(touch pwned)"] });
-    expect(await launcher.launch(assignment)).toEqual({ kind: "finished" });
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
     expect(() => readFileSync(join(dir, "pwned"))).toThrow();
   });
 
@@ -178,7 +178,7 @@ describe("commandAgentLauncher", () => {
   it("ends the run when the agent exits and stops what it left running in the background", async () => {
     const launcher = launcherWith(agent("sleep 30 & echo $! > bg.pid; exit 0"));
     const started = Date.now();
-    expect(await launcher.launch(assignment)).toEqual({ kind: "finished" });
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
     expect(Date.now() - started).toBeLessThan(4000);
     const pid = Number(readFileSync(join(dir, "bg.pid"), "utf8"));
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -190,7 +190,7 @@ describe("commandAgentLauncher", () => {
       agent('(trap "" TERM; exec sleep 30) & echo $! > bg.pid; exit 0'),
     );
     const started = Date.now();
-    expect(await launcher.launch(assignment)).toEqual({ kind: "finished" });
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
     expect(Date.now() - started).toBeLessThan(9000);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(isRunning(Number(readFileSync(join(dir, "bg.pid"), "utf8")))).toBe(false);
@@ -204,6 +204,18 @@ describe("commandAgentLauncher", () => {
       kind: "exited-with-failure",
       exitCode: 1,
       output: "token=[redacted]\n",
+    });
+  });
+
+  it("reports the end of the output of an agent that exits normally, secrets hidden", async () => {
+    const launcher = launcherWith(
+      agent("echo could not read the context; echo token=$PASSED_TOKEN", {
+        passEnv: ["PATH", "PASSED_TOKEN"],
+      }),
+    );
+    expect(await launcher.launch(assignment)).toEqual({
+      kind: "finished",
+      output: "could not read the context\ntoken=[redacted]\n",
     });
   });
 
@@ -259,7 +271,7 @@ describe("commandAgentLauncher", () => {
 
   it("still finds programs when the config does not pass PATH", async () => {
     const launcher = launcherWith(agent("exit 0", { passEnv: [] }));
-    expect(await launcher.launch(assignment)).toEqual({ kind: "finished" });
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
   });
 
   it("quotes the request between markers it cannot close", async () => {

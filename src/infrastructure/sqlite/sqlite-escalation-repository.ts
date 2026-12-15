@@ -75,7 +75,8 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
   const insert = db.prepare(
     `INSERT INTO escalations (id, organization_id, task_id, raised_by, question, raised_at)
      SELECT ?, organization_id, id, claimed_by, ?, ? FROM tasks
-     WHERE organization_id = ? AND id = ? AND claimed_by = ? AND completed_at IS NULL`,
+     WHERE organization_id = ? AND id = ? AND claimed_by = ? AND completed_at IS NULL
+       AND abandoned_at IS NULL`,
   );
   const update = db.prepare(
     `UPDATE escalations SET judgment = ?, reason = ?, decided_at = ?

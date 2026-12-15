@@ -2,6 +2,8 @@ import type { OrganizationId, TaskId } from "../domain/ids.js";
 import type { NewEventOf } from "../domain/organization-event.js";
 import type { Result } from "../domain/result.js";
 import type {
+  AbandonedTask,
+  AbandonmentRefused,
   ClaimedTask,
   CompletedTask,
   CompletionRefused,
@@ -29,6 +31,15 @@ export interface TaskRepository {
    * completed. Atomic across processes, like recordClaim.
    */
   recordCompletion(task: CompletedTask): Promise<Result<CompletedTask, CompletionRefused>>;
+  /**
+   * Persists an abandonment only if the task is still claimed by the same agent, not completed,
+   * and that agent raised no escalation on it at or after `unlessEscalatedSince` (the start of
+   * the run that ended). Atomic across processes, like recordClaim.
+   */
+  recordAbandonment(
+    task: AbandonedTask,
+    unlessEscalatedSince: Date,
+  ): Promise<Result<AbandonedTask, AbandonmentRefused | { readonly kind: "escalated" }>>;
   list(organizationId: OrganizationId): Promise<readonly Task[]>;
 }
 

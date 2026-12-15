@@ -37,7 +37,8 @@ export type Escalation = OpenEscalation | AnsweredEscalation;
 export type EscalationRefused =
   | { readonly kind: "not-claimed" }
   | { readonly kind: "claimed-by-another-agent"; readonly claimedBy: AgentId }
-  | { readonly kind: "already-completed" };
+  | { readonly kind: "already-completed" }
+  | { readonly kind: "abandoned" };
 
 export interface AlreadyAnswered {
   readonly kind: "already-answered";
@@ -50,6 +51,7 @@ export const raiseEscalation = (
 ): Result<OpenEscalation, EscalationRefused> => {
   if (task.state === "unclaimed") return err({ kind: "not-claimed" });
   if (task.state === "completed") return err({ kind: "already-completed" });
+  if (task.state === "abandoned") return err({ kind: "abandoned" });
   if (task.claimedBy !== agentId) {
     return err({ kind: "claimed-by-another-agent", claimedBy: task.claimedBy });
   }

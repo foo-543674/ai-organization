@@ -31,6 +31,18 @@ export const toWorkBoardTask = (task: Task): WorkBoardTask => {
         completedAt: task.completedAt.toISOString(),
         artifact: task.artifact,
       };
+    case "abandoned":
+      return {
+        id: task.id,
+        request: task.request,
+        state: "abandoned",
+        claimedBy: task.claimedBy,
+        createdAt: task.createdAt.toISOString(),
+        claimedAt: task.claimedAt.toISOString(),
+        abandonedAt: task.abandonedAt.toISOString(),
+        runEnding: task.runEnding,
+        outputTail: task.outputTail,
+      };
     default:
       return unreachable(task);
   }

@@ -1,3 +1,4 @@
+import type { AgentOutputTail } from "./agent-output-tail.js";
 import type { ArtifactText } from "./artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
@@ -31,7 +32,28 @@ export interface CompletedTask extends TaskFacts {
   readonly artifact: ArtifactText;
 }
 
-export type Task = UnclaimedTask | ClaimedTask | CompletedTask;
+/**
+ * How the run of the agent that claimed a task ended, when it left neither a result nor a
+ * question for the owner: it exited normally, exited with a failure, ran out of time, or never
+ * started.
+ */
+export type RunEnding = "ended-without-result" | "failed" | "timed-out" | "not-started";
+
+/**
+ * A task whose agent's run ended without reporting a result or asking the owner for a decision.
+ * Nobody continues it; the owner sees why it stopped and can ask again.
+ */
+export interface AbandonedTask extends TaskFacts {
+  readonly state: "abandoned";
+  readonly claimedBy: AgentId;
+  readonly claimedAt: Date;
+  readonly abandonedAt: Date;
+  readonly runEnding: RunEnding;
+  /** The end of the agent's output (for "not-started", the launcher's reason). May be empty. */
+  readonly outputTail: AgentOutputTail;
+}
+
+export type Task = UnclaimedTask | ClaimedTask | CompletedTask | AbandonedTask;
 
 export interface TaskAlreadyClaimed {
   readonly kind: "already-claimed";
@@ -41,7 +63,10 @@ export interface TaskAlreadyClaimed {
 export type CompletionRefused =
   | { readonly kind: "not-claimed" }
   | { readonly kind: "claimed-by-another-agent"; readonly claimedBy: AgentId }
-  | { readonly kind: "already-completed" };
+  | { readonly kind: "already-completed" }
+  | { readonly kind: "abandoned" };
+
+export type AbandonmentRefused = CompletionRefused;
 
 export const openTask = (facts: TaskFacts): UnclaimedTask => ({ ...facts, state: "unclaimed" });
 
@@ -67,9 +92,36 @@ export const completeTask = (
       return err({ kind: "not-claimed" });
     case "completed":
       return err({ kind: "already-completed" });
+    case "abandoned":
+      return err({ kind: "abandoned" });
     case "claimed":
       return task.claimedBy === agentId
         ? ok({ ...task, state: "completed", completedAt: at, artifact })
+        : err({ kind: "claimed-by-another-agent", claimedBy: task.claimedBy });
+  }
+};
+
+/**
+ * Records that the run of the agent working on a task ended without a result. Only a task still
+ * claimed by that agent can be abandoned; whether the run asked the owner for a decision (and so
+ * is waiting, not abandoned) is for the caller to rule out first.
+ */
+export const abandonTask = (
+  task: Task,
+  agentId: AgentId,
+  ending: { readonly runEnding: RunEnding; readonly outputTail: AgentOutputTail },
+  at: Date,
+): Result<AbandonedTask, AbandonmentRefused> => {
+  switch (task.state) {
+    case "unclaimed":
+      return err({ kind: "not-claimed" });
+    case "completed":
+      return err({ kind: "already-completed" });
+    case "abandoned":
+      return err({ kind: "abandoned" });
+    case "claimed":
+      return task.claimedBy === agentId
+        ? ok({ ...task, ...ending, state: "abandoned", abandonedAt: at })
         : err({ kind: "claimed-by-another-agent", claimedBy: task.claimedBy });
   }
 };

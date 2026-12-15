@@ -104,4 +104,14 @@ export const migrations: readonly string[] = [
    ALTER TABLE events ADD COLUMN recorded_by_role TEXT
      CHECK ((recorded_by_kind = 'agent') = (recorded_by_agent IS NOT NULL)
         AND (recorded_by_kind = 'agent') = (recorded_by_role IS NOT NULL));`,
+  // A task whose executor's run ended without a result or a question (ADR 0005 decision 5, and
+  // the abandoned-task rule in docs/design/architecture.md). Only a claimed, uncompleted task can
+  // be abandoned.
+  `ALTER TABLE tasks ADD COLUMN abandoned_at INTEGER;
+   ALTER TABLE tasks ADD COLUMN run_ending TEXT
+     CHECK (run_ending IN ('ended-without-result', 'failed', 'timed-out', 'not-started'));
+   ALTER TABLE tasks ADD COLUMN output_tail TEXT
+     CHECK ((abandoned_at IS NULL) = (run_ending IS NULL)
+        AND (abandoned_at IS NULL) = (output_tail IS NULL)
+        AND (abandoned_at IS NULL OR (claimed_by IS NOT NULL AND completed_at IS NULL)));`,
 ];

@@ -219,6 +219,9 @@ export const createAgentListener = (
       case "already-completed":
         sendError(res, 409, "already-completed", "Task is already completed");
         return;
+      case "abandoned":
+        sendError(res, 409, "abandoned", "Task was abandoned after its agent's run ended");
+        return;
       default:
         unreachable(result.error);
     }
@@ -278,6 +281,9 @@ export const createAgentListener = (
         return;
       case "already-completed":
         sendError(res, 409, "already-completed", "Task is already completed");
+        return;
+      case "abandoned":
+        sendError(res, 409, "abandoned", "Task was abandoned after its agent's run ended");
         return;
       default:
         unreachable(result.error);

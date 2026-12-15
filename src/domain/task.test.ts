@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { AgentOutputTail } from "./agent-output-tail.js";
 import type { ArtifactText } from "./artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
-import { claimTask, completeTask, openTask } from "./task.js";
+import { abandonTask, claimTask, completeTask, openTask } from "./task.js";
 
 const facts = {
   id: "t-1" as TaskId,
@@ -94,6 +95,76 @@ describe("completeTask", () => {
     expect(completeTask(completedByAlice(), alice, artifact, done)).toEqual({
       ok: false,
       error: { kind: "already-completed" },
+    });
+  });
+});
+
+const ending = {
+  runEnding: "ended-without-result",
+  outputTail: "コンテキストを読めませんでした" as AgentOutputTail,
+} as const;
+const stopped = new Date("2026-12-14T00:03:00Z");
+
+const abandonedByAlice = () => {
+  const abandoned = abandonTask(claimedByAlice(), alice, ending, stopped);
+  if (!abandoned.ok) throw new Error("abandonment should succeed");
+  return abandoned.value;
+};
+
+describe("abandonTask", () => {
+  it("records why the claiming agent's run ended without a result", () => {
+    expect(abandonTask(claimedByAlice(), alice, ending, stopped)).toEqual({
+      ok: true,
+      value: {
+        ...facts,
+        ...ending,
+        state: "abandoned",
+        claimedBy: alice,
+        claimedAt: at,
+        abandonedAt: stopped,
+      },
+    });
+  });
+
+  it("refuses to abandon a task nobody claimed", () => {
+    expect(abandonTask(openTask(facts), alice, ending, stopped)).toEqual({
+      ok: false,
+      error: { kind: "not-claimed" },
+    });
+  });
+
+  it("refuses to abandon a task for an agent that did not claim it", () => {
+    expect(abandonTask(claimedByAlice(), bob, ending, stopped)).toEqual({
+      ok: false,
+      error: { kind: "claimed-by-another-agent", claimedBy: alice },
+    });
+  });
+
+  it("refuses to abandon a completed task", () => {
+    expect(abandonTask(completedByAlice(), alice, ending, stopped)).toEqual({
+      ok: false,
+      error: { kind: "already-completed" },
+    });
+  });
+
+  it("refuses to abandon a task twice", () => {
+    expect(abandonTask(abandonedByAlice(), alice, ending, stopped)).toEqual({
+      ok: false,
+      error: { kind: "abandoned" },
+    });
+  });
+
+  it("refuses a late completion of an abandoned task", () => {
+    expect(completeTask(abandonedByAlice(), alice, artifact, done)).toEqual({
+      ok: false,
+      error: { kind: "abandoned" },
+    });
+  });
+
+  it("refuses a claim of an abandoned task and names the agent that had it", () => {
+    expect(claimTask(abandonedByAlice(), bob, at)).toEqual({
+      ok: false,
+      error: { kind: "already-claimed", claimedBy: alice },
     });
   });
 });

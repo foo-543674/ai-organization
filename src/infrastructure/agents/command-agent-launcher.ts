@@ -252,7 +252,7 @@ export const commandAgentLauncher = (
           });
         running.delete(child);
         if (timedOut) resolve({ kind: "timed-out", output: loggable() });
-        else if (leaderExit === 0) resolve({ kind: "finished" });
+        else if (leaderExit === 0) resolve({ kind: "finished", output: loggable() });
         else resolve({ kind: "exited-with-failure", exitCode: leaderExit, output: loggable() });
       });
       // An agent that never reads stdin closes the pipe early; that is not a failure.

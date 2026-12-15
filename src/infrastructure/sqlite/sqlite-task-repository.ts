@@ -1,16 +1,21 @@
 import { recorderColumns } from "./sqlite-event-log.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { TaskRepository } from "../../application/task-repository.js";
+import type { AgentOutputTail } from "../../domain/agent-output-tail.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { NewEventOf } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
+  abandonTask,
   completeTask,
+  type AbandonedTask,
+  type AbandonmentRefused,
   type ClaimedTask,
   type CompletedTask,
   type CompletionRefused,
+  type RunEnding,
   type Task,
   type TaskAlreadyClaimed,
   type UnclaimedTask,
@@ -26,7 +31,17 @@ interface TaskRow {
   readonly claimed_at: number | null;
   readonly completed_at: number | null;
   readonly artifact: string | null;
+  readonly abandoned_at: number | null;
+  readonly run_ending: string | null;
+  readonly output_tail: string | null;
 }
+
+const RUN_ENDINGS: readonly RunEnding[] = [
+  "ended-without-result",
+  "failed",
+  "timed-out",
+  "not-started",
+];
 
 const isNullOr = (value: unknown, type: "string" | "number"): boolean =>
   value === null || typeof value === type;
@@ -39,7 +54,10 @@ const isTaskRow = (row: Record<string, unknown>): row is Record<string, unknown>
   isNullOr(row["claimed_by"], "string") &&
   isNullOr(row["claimed_at"], "number") &&
   isNullOr(row["completed_at"], "number") &&
-  isNullOr(row["artifact"], "string");
+  isNullOr(row["artifact"], "string") &&
+  isNullOr(row["abandoned_at"], "number") &&
+  isNullOr(row["run_ending"], "string") &&
+  isNullOr(row["output_tail"], "string");
 
 // Rows were validated by the domain before they were written, so they are re-branded here.
 const toTask = (row: TaskRow): Task => {
@@ -55,6 +73,17 @@ const toTask = (row: TaskRow): Task => {
     claimedBy: row.claimed_by as AgentId,
     claimedAt: new Date(row.claimed_at),
   };
+  if (row.abandoned_at !== null && row.output_tail !== null) {
+    const runEnding = RUN_ENDINGS.find((ending) => ending === row.run_ending);
+    if (runEnding === undefined) throw new Error("tasks row has an unexpected run ending");
+    return {
+      ...claimed,
+      state: "abandoned",
+      abandonedAt: new Date(row.abandoned_at),
+      runEnding,
+      outputTail: row.output_tail as AgentOutputTail,
+    };
+  }
   return row.completed_at !== null && row.artifact !== null
     ? {
         ...claimed,
@@ -95,7 +124,22 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
   );
   const complete = db.prepare(
     "UPDATE tasks SET completed_at = ?, artifact = ? " +
-      "WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NULL",
+      "WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NULL " +
+      "AND abandoned_at IS NULL",
+  );
+  const abandon = db.prepare(
+    `UPDATE tasks SET abandoned_at = ?, run_ending = ?, output_tail = ?
+     WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NULL
+       AND abandoned_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM escalations
+                       WHERE escalations.organization_id = tasks.organization_id
+                         AND escalations.task_id = tasks.id
+                         AND escalations.raised_by = tasks.claimed_by
+                         AND escalations.raised_at >= ?)`,
+  );
+  const escalatedSince = db.prepare(
+    `SELECT 1 FROM escalations
+     WHERE organization_id = ? AND task_id = ? AND raised_by = ? AND raised_at >= ?`,
   );
   const findById = db.prepare("SELECT * FROM tasks WHERE organization_id = ? AND id = ?");
   const listByOrganization = db.prepare(
@@ -153,6 +197,36 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
       const refusal = completeTask(current, task.claimedBy, task.artifact, task.completedAt);
       if (refusal.ok) throw new Error("a completion failed to persist, but the rule allows it");
       return Promise.resolve(refusal);
+    },
+
+    recordAbandonment: (
+      task: AbandonedTask,
+      unlessEscalatedSince: Date,
+    ): Promise<Result<AbandonedTask, AbandonmentRefused | { readonly kind: "escalated" }>> => {
+      const { changes } = abandon.run(
+        task.abandonedAt.getTime(),
+        task.runEnding,
+        task.outputTail,
+        task.id,
+        task.organizationId,
+        task.claimedBy,
+        unlessEscalatedSince.getTime(),
+      );
+      if (Number(changes) === 1) return Promise.resolve(ok(task));
+      // The task changed in the meantime: let the domain rule explain why on the current state.
+      const current = findTask(task.organizationId, task.id);
+      if (current === undefined) throw new Error("an abandoned task disappeared from storage");
+      const refusal = abandonTask(current, task.claimedBy, task, task.abandonedAt);
+      if (!refusal.ok) return Promise.resolve(refusal);
+      const asked = escalatedSince.get(
+        task.organizationId,
+        task.id,
+        task.claimedBy,
+        unlessEscalatedSince.getTime(),
+      );
+      if (asked === undefined)
+        throw new Error("an abandonment failed to persist, but rules allow it");
+      return Promise.resolve(err({ kind: "escalated" }));
     },
 
     list: (organizationId: OrganizationId): Promise<readonly Task[]> =>

@@ -16,6 +16,15 @@ export type AssignmentEvent =
       readonly kind: "decision-recorded";
       readonly event: EventOf<"decision-recorded">;
       readonly escalation: AnsweredEscalation;
+    }
+  | {
+      /**
+       * The agent that claimed a task continues it once the owner has answered every question
+       * it asked. `decisions` holds all of them, oldest first; the event is the last answer.
+       */
+      readonly kind: "task-resumed";
+      readonly event: EventOf<"decision-recorded">;
+      readonly decisions: readonly AnsweredEscalation[];
     };
 
 export type AgentAssignment = AssignmentEvent & {
@@ -24,9 +33,12 @@ export type AgentAssignment = AssignmentEvent & {
   readonly taskRequest: RequestText;
 };
 
-/** How an agent run ended. A refused run is a predictable failure, not a crash of the app. */
+/**
+ * How an agent run ended. A refused run is a predictable failure, not a crash of the app.
+ * `output` is the end of what the agent printed, with passed-through secrets already replaced.
+ */
 export type AgentRunOutcome =
-  | { readonly kind: "finished" }
+  | { readonly kind: "finished"; readonly output: string }
   | { readonly kind: "not-configured" }
   | { readonly kind: "failed-to-start"; readonly reason: string }
   | {
