@@ -145,6 +145,7 @@ describe("sqliteEscalationRepository", () => {
       agentIds: { issue: () => agent },
       reportRun: () => undefined,
       reportSkip: (skip) => skipped.push(skip),
+      reportAbandoned: () => undefined,
       reportError: () => undefined,
     });
     expect(await dispatch()).toEqual([]);
@@ -188,6 +189,7 @@ describe("sqliteEscalationRepository", () => {
     await deps.escalations.raise(open, raised);
     await deps.tasks.recordCompletion(completed);
     await deps.escalations.recordAnswer(answered, recorded);
+    const skipped: EventSkipped[] = [];
     const runs: AgentAssignment[] = [];
     const dispatch = dispatchEvents({
       ...deps,
@@ -195,10 +197,13 @@ describe("sqliteEscalationRepository", () => {
       clock: { now: () => at },
       agentIds: { issue: () => agent },
       reportRun: (assignment) => runs.push(assignment),
-      reportSkip: () => undefined,
+      reportSkip: (skip) => skipped.push(skip),
+      reportAbandoned: () => undefined,
       reportError: () => undefined,
     });
     await Promise.all(await dispatch());
+    // The task is completed, so the executor that asked is not resumed.
+    expect(skipped).toEqual([{ kind: "resume-not-needed", event: recorded }]);
     expect(runs).toMatchObject([
       { role: "front-desk", escalation: open, taskRequest: task.request },
       { role: "context-curator", escalation: answered, taskRequest: task.request },

@@ -9,7 +9,11 @@ import { claimTaskForAgent } from "../../application/claim-task.js";
 import type { TaskRepository } from "../../application/task-repository.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { EventId } from "../../domain/organization-event.js";
-import { openTask, type UnclaimedTask } from "../../domain/task.js";
+import { openTask, type AbandonedTask, type UnclaimedTask } from "../../domain/task.js";
+import type { AgentOutputTail } from "../../domain/agent-output-tail.js";
+import type { EscalationId } from "../../domain/ids.js";
+import type { EscalationQuestion } from "../../domain/escalation-question.js";
+import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { reportTaskResult } from "../../application/report-task-result.js";
 import { migrations } from "./migrations.js";
 import { openDatabase } from "./open-database.js";
@@ -224,5 +228,122 @@ describe("sqliteTaskRepository completion", () => {
       { ok: true, value: completed },
       { ok: false, error: { kind: "already-completed" } },
     ]);
+  });
+});
+
+describe("sqliteTaskRepository abandonment", () => {
+  const started = new Date("2026-12-14T00:01:30Z");
+  const stopped = new Date("2026-12-14T00:03:00Z");
+  const abandonedBy = (agentId: AgentId): AbandonedTask => ({
+    ...task("t-1"),
+    state: "abandoned",
+    claimedBy: agentId,
+    claimedAt: at,
+    abandonedAt: stopped,
+    runEnding: "failed",
+    outputTail: "Permission denied" as AgentOutputTail,
+  });
+  const askAt = async (db: ReturnType<typeof openDatabase>, raisedAt: Date) => {
+    const result = await sqliteEscalationRepository(db).raise(
+      {
+        id: "q-1" as EscalationId,
+        state: "open",
+        organizationId: org,
+        taskId: "t-1" as TaskId,
+        raisedBy: alice,
+        question: "どちら?" as EscalationQuestion,
+        raisedAt,
+      },
+      {
+        id: "e-q-1" as EventId,
+        kind: "escalation-raised",
+        organizationId: org,
+        taskId: "t-1" as TaskId,
+        escalationId: "q-1" as EscalationId,
+        recordedBy: { kind: "agent", agentId: alice, role: "executor" },
+        occurredAt: raisedAt,
+      },
+    );
+    if (!result.ok) throw new Error("the escalation should be raised");
+  };
+
+  it("stores why the run ended and lists the task as abandoned", async () => {
+    const repo = sqliteTaskRepository(openDatabase(":memory:"));
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    expect(await repo.recordAbandonment(abandonedBy(alice), started)).toEqual({
+      ok: true,
+      value: abandonedBy(alice),
+    });
+    expect(await repo.list(org)).toEqual([abandonedBy(alice)]);
+  });
+
+  it("refuses to abandon a task claimed by another agent", async () => {
+    const repo = sqliteTaskRepository(openDatabase(":memory:"));
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    expect(await repo.recordAbandonment(abandonedBy(bob), started)).toEqual({
+      ok: false,
+      error: { kind: "claimed-by-another-agent", claimedBy: alice },
+    });
+  });
+
+  it("refuses to abandon a task whose agent asked the owner during the run", async () => {
+    const db = openDatabase(":memory:");
+    const repo = sqliteTaskRepository(db);
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    await askAt(db, started);
+    expect(await repo.recordAbandonment(abandonedBy(alice), started)).toEqual({
+      ok: false,
+      error: { kind: "escalated" },
+    });
+    expect((await repo.find(org, "t-1" as TaskId))?.state).toBe("claimed");
+  });
+
+  it("abandons a task whose agent asked only before the run started", async () => {
+    const db = openDatabase(":memory:");
+    const repo = sqliteTaskRepository(db);
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    await askAt(db, new Date(started.getTime() - 1));
+    expect((await repo.recordAbandonment(abandonedBy(alice), started)).ok).toBe(true);
+  });
+
+  it("refuses a late report and a late question once the task is abandoned", async () => {
+    const db = openDatabase(":memory:");
+    const repo = sqliteTaskRepository(db);
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    await repo.recordAbandonment(abandonedBy(alice), started);
+    expect(await reportOn(repo, alice)).toEqual({ ok: false, error: { kind: "abandoned" } });
+    await expect(askAt(db, stopped)).rejects.toThrow();
+  });
+
+  it("lets exactly one of two connections abandon the same task", async () => {
+    const path = tempDbPath();
+    const first = sqliteTaskRepository(openDatabase(path));
+    const second = sqliteTaskRepository(openDatabase(path));
+    await announce(first, task("t-1"));
+    await claimOn(first, "t-1", alice);
+    const results = [
+      await first.recordAbandonment(abandonedBy(alice), started),
+      await second.recordAbandonment(abandonedBy(alice), started),
+    ];
+    expect(results).toEqual([
+      { ok: true, value: abandonedBy(alice) },
+      { ok: false, error: { kind: "abandoned" } },
+    ]);
+  });
+
+  it("refuses to abandon a task that was completed first", async () => {
+    const repo = sqliteTaskRepository(openDatabase(":memory:"));
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    await reportOn(repo, alice);
+    expect(await repo.recordAbandonment(abandonedBy(alice), started)).toEqual({
+      ok: false,
+      error: { kind: "already-completed" },
+    });
   });
 });

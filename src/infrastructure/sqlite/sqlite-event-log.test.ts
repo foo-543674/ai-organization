@@ -95,7 +95,8 @@ describe("dispatchEvents with the SQLite event table", () => {
     const runs: [AgentAssignment, AgentRunOutcome][] = [];
     const skipped: EventSkipped[] = [];
     const errors: unknown[] = [];
-    let outcome: () => Promise<AgentRunOutcome> = () => Promise.resolve({ kind: "finished" });
+    let outcome: () => Promise<AgentRunOutcome> = () =>
+      Promise.resolve({ kind: "finished", output: "" });
     const dispatch = dispatchEvents({
       events: sqliteEventLog(db),
       tasks,
@@ -110,6 +111,7 @@ describe("dispatchEvents with the SQLite event table", () => {
       clock: { now: () => at },
       reportRun: (assignment, result) => runs.push([assignment, result]),
       reportSkip: (skip) => skipped.push(skip),
+      reportAbandoned: () => undefined,
       reportError: (error) => errors.push(error),
     });
     return {
@@ -132,7 +134,7 @@ describe("dispatchEvents with the SQLite event table", () => {
     expect(s.launched).toEqual([
       expect.objectContaining({ role: "executor", agentId: "executor-1", taskRequest: "依頼 t-1" }),
     ]);
-    expect(s.runs.map(([, outcome]) => outcome)).toEqual([{ kind: "finished" }]);
+    expect(s.runs.map(([, outcome]) => outcome)).toEqual([{ kind: "finished", output: "" }]);
   });
 
   it("does not start an agent again for an event already dispatched", async () => {

@@ -89,8 +89,13 @@ const dispatch = dispatchEvents({
     const why = skipped.kind === "task-taken" ? `task is ${skipped.state}` : skipped.kind;
     console.log(`event ${skipped.event.id} skipped: ${why}`);
   },
+  reportAbandoned: (task) => {
+    console.log(`task ${task.id} abandoned: ${task.claimedBy} ${task.runEnding}`);
+  },
   reportError,
 });
+// Runs still settling their task, so shutdown closes the database only after they wrote it.
+const settling = new Set<Promise<void>>();
 
 const deps = {
   tasks,
@@ -132,6 +137,12 @@ const dispatchTimer = setInterval(() => {
   if (ticking) return;
   ticking = true;
   dispatch()
+    .then((runs) => {
+      for (const run of runs) {
+        settling.add(run);
+        void run.finally(() => settling.delete(run));
+      }
+    })
     .catch(reportError)
     .finally(() => {
       ticking = false;
@@ -145,7 +156,7 @@ const shutdown = (): void => {
   clearInterval(dispatchTimer);
   // Closing a Node Unix server also unlinks its socket.
   void Promise.all([
-    agents.terminateAll(),
+    agents.terminateAll().then(() => Promise.allSettled([...settling])),
     server[Symbol.asyncDispose](),
     agentServer[Symbol.asyncDispose](),
   ])

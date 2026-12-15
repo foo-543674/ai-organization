@@ -15,7 +15,9 @@ import { sqliteContextAdditionRepository } from "./sqlite-context-addition-repos
 it("isolates additions by organization and enforces placement and location", async () => {
   const db = openDatabase(":memory:");
   try {
-    db.exec(`INSERT INTO tasks VALUES ('t','org','compare',0,'a',1,2,'done');
+    db.exec(`INSERT INTO tasks (id, organization_id, request, created_at, claimed_by, claimed_at,
+                                completed_at, artifact)
+               VALUES ('t','org','compare',0,'a',1,2,'done');
              INSERT INTO escalations VALUES ('q','org','t','a','which?',1,'A','fast',2);`);
     const additions = sqliteContextAdditionRepository(db);
     const item = {
@@ -62,7 +64,9 @@ it("preserves the original review block for owner entries written before migrati
   const db = new DatabaseSync(":memory:");
   try {
     db.exec(migrations.slice(0, 4).join("\n"));
-    db.exec(`INSERT INTO tasks VALUES ('t','org','compare',0,'a',1,2,'done');
+    db.exec(`INSERT INTO tasks (id, organization_id, request, created_at, claimed_by, claimed_at,
+                                completed_at, artifact)
+               VALUES ('t','org','compare',0,'a',1,2,'done');
              INSERT INTO escalations VALUES ('q','org','t','a','which?',1,'A','fast',1234);
              INSERT INTO context_additions VALUES ('c','org','q','t','universal-way-of-thinking',
                'awaiting-owner-review','owner.md','note','curator',2345);`);

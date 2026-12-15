@@ -39,6 +39,19 @@ export const workBoardTask = z.discriminatedUnion("state", [
     completedAt: z.iso.datetime(),
     artifact: z.string(),
   }),
+  z.object({
+    id: z.string(),
+    request: z.string(),
+    state: z.literal("abandoned"),
+    claimedBy: z.string(),
+    createdAt: z.iso.datetime(),
+    claimedAt: z.iso.datetime(),
+    abandonedAt: z.iso.datetime(),
+    /** How the agent's run ended without a result or a question for the owner. */
+    runEnding: z.enum(["ended-without-result", "failed", "timed-out", "not-started"]),
+    /** The end of the agent's output, secrets hidden (for "not-started", why it did not start). */
+    outputTail: z.string(),
+  }),
 ]);
 export type WorkBoardTask = z.infer<typeof workBoardTask>;
 
@@ -55,6 +68,7 @@ export const errorCode = z.enum([
   "not-claimed",
   "claimed-by-another-agent",
   "already-completed",
+  "abandoned",
   "already-answered",
   "decision-not-recorded",
   "payload-too-large",

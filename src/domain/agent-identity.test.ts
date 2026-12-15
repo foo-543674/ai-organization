@@ -23,7 +23,9 @@ for (const role of ROLE_IDS) {
             same &&
             (kind === "add-context"
               ? role === "context-curator" && trigger === "decision-recorded"
-              : role === "executor" && trigger === "unclaimed-task-exists");
+              : role === "executor" &&
+                (trigger === "unclaimed-task-exists" ||
+                  (trigger === "decision-recorded" && kind !== "claim")));
           expect(authorizeAgentOperation(identity, operation)).toEqual(
             allowed
               ? { ok: true, value: undefined }

@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { answerEscalation, raiseEscalation } from "./escalation.js";
+import type { AgentOutputTail } from "./agent-output-tail.js";
 import type { ArtifactText } from "./artifact-text.js";
 import type { DecisionJudgment } from "./decision-judgment.js";
 import type { DecisionReason } from "./decision-reason.js";
 import type { EscalationQuestion } from "./escalation-question.js";
 import type { AgentId, EscalationId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
-import { openTask, type ClaimedTask } from "./task.js";
+import { openTask, type AbandonedTask, type ClaimedTask } from "./task.js";
 
 const at = new Date(0);
 const agent = "a" as AgentId;
@@ -23,6 +24,13 @@ const completed = {
   state: "completed" as const,
   completedAt: at,
   artifact: "done" as ArtifactText,
+};
+const abandoned: AbandonedTask = {
+  ...claimed,
+  state: "abandoned",
+  abandonedAt: at,
+  runEnding: "timed-out",
+  outputTail: "" as AgentOutputTail,
 };
 const facts = {
   id: "q" as EscalationId,
@@ -62,6 +70,13 @@ describe("raiseEscalation", () => {
     expect(raiseEscalation(completed, agent, facts)).toEqual({
       ok: false,
       error: { kind: "already-completed" },
+    });
+  });
+
+  it("refuses an abandoned task", () => {
+    expect(raiseEscalation(abandoned, agent, facts)).toEqual({
+      ok: false,
+      error: { kind: "abandoned" },
     });
   });
 });

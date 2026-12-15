@@ -37,6 +37,16 @@ agentSuite("MVP loop", () => {
     const answered = answeredEscalation.parse(await response.json());
     expect(answered).toMatchObject({ ...answer, id: open.id });
 
+    // The executor that asked resumes the same task with the decision and completes it.
+    const resumed = await waitFor(async () => {
+      const task = (await fetchBoard()).find((item) => item.id === first);
+      return task?.state === "completed" ? task : undefined;
+    }, 20_000);
+    expect(resumed).toMatchObject({
+      claimedBy: open.raisedBy,
+      artifact: `test executor resumed with the owner's judgment: ${answer.judgment}`,
+    });
+
     const additions = await waitFor(async () => {
       const result = await ownerFetch(`${baseUrl}/api/context-additions`);
       const { contextAdditions } = contextAdditionsResponse.parse(await result.json());
@@ -66,4 +76,18 @@ agentSuite("MVP loop", () => {
     expect(completed.artifact).toMatch(/^fake executor decided from context without escalating/);
     expect(await list()).toMatchObject([{ id: open.id, taskId: first, state: "answered" }]);
   }, 70_000);
+
+  it("stops a task whose executor ended without a result or a question, showing its output", async () => {
+    const response = await post("requests", { text: "silent-probe: 何もせずに終わる" });
+    expect(response.status).toBe(201);
+    const taskId = submitRequestResponse.parse(await response.json()).taskId;
+    const abandoned = await waitFor(async () => {
+      const task = (await fetchBoard()).find((item) => item.id === taskId);
+      return task?.state === "abandoned" ? task : undefined;
+    }, 20_000);
+    expect(abandoned).toMatchObject({
+      runEnding: "ended-without-result",
+      outputTail: "test executor stopped without reporting",
+    });
+  }, 30_000);
 });

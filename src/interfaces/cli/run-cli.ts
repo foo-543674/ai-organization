@@ -1,6 +1,8 @@
 import { contextAddition } from "../../contract/context-additions.js";
 import { raiseEscalationResponse } from "../../contract/escalations.js";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, type FileHandle } from "node:fs/promises";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { errorResponse, workBoardTask, type WorkBoardTask } from "../../contract/work-board.js";
 
 export const EXIT_OK = 0;
@@ -266,4 +268,57 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
   return post(deps, socketPath, `${taskPath(command.taskId)}/report`, body, command.kind);
 };
 
-export const readUtf8File = (path: string): Promise<string> => readFile(path, "utf8");
+/** Upper bound for a text file; the server's own limits on the text are far below it. */
+export const TEXT_FILE_MAX_BYTES = 1024 * 1024;
+
+const ownUid = (): number | undefined => process.geteuid?.();
+
+/** HOME must be the run's private home: a real directory of this user with mode 0700. */
+const privateHome = async (home: string | undefined): Promise<string> => {
+  if (home === undefined || !isAbsolute(home)) throw new Error("HOME is not an absolute path");
+  const info = await lstat(home);
+  if (!info.isDirectory() || info.uid !== ownUid() || (info.mode & 0o777) !== 0o700) {
+    throw new Error("HOME is not a private directory of this user");
+  }
+  return resolve(home);
+};
+
+/** Reads at most `limit + 1` bytes, so a file that grows or reports no size cannot pass. */
+const readCapped = async (handle: FileHandle, limit: number): Promise<Buffer> => {
+  const buffer = Buffer.alloc(limit + 1);
+  let filled = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, null);
+    if (bytesRead === 0) return buffer.subarray(0, filled);
+    filled += bytesRead;
+    if (filled > limit) throw new Error(`larger than ${String(limit)} bytes`);
+  }
+};
+
+/**
+ * Reads a text file the agent wrote for aiorg. aiorg runs as the agent's own OS user and the
+ * server never opens agent-supplied paths, so the OS already keeps other agents' and the server's
+ * files out. On top of that, only a regular, non-hidden file of this user directly in the run's
+ * private home is read: files the agent may read but did not write for this purpose (its own
+ * processes' procfs entries with its token, the contexts, dotfiles of the agent CLI) are refused.
+ * The open does not follow a final symlink and does not block, so a FIFO cannot hang the run.
+ */
+export const readFileInHome =
+  (home: string | undefined) =>
+  async (path: string): Promise<string> => {
+    const dir = await privateHome(home);
+    const file = resolve(path);
+    if (dirname(file) !== dir || basename(file).startsWith(".")) {
+      throw new Error("only a non-hidden file directly in HOME can be read");
+    }
+    const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
+    const handle = await open(file, flags);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) throw new Error("not a regular file");
+      if (info.uid !== ownUid()) throw new Error("not a file of this user");
+      return (await readCapped(handle, TEXT_FILE_MAX_BYTES)).toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  };

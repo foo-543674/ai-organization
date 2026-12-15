@@ -29,7 +29,10 @@ export const authorizeAgentOperation = (
         trigger.kind === "decision-recorded" &&
         trigger.escalationId === operation.escalationId
       : role === "executor" &&
-        trigger.kind === "unclaimed-task-exists" &&
-        trigger.taskId === operation.taskId;
+        trigger.taskId === operation.taskId &&
+        // A run started for a new task may claim it; a run resuming the task after the owner's
+        // decision continues the claim it already holds, so it may only report or escalate.
+        (trigger.kind === "unclaimed-task-exists" ||
+          (trigger.kind === "decision-recorded" && operation.kind !== "claim"));
   return permitted ? ok(undefined) : err({ kind: "not-permitted" });
 };

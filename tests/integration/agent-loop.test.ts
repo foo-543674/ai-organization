@@ -44,7 +44,11 @@ agentSuite("agent loop through real processes", () => {
     });
     expect(response.status).toBe(200);
     expect(await find()).toMatchObject({ ...answer, state: "answered" });
-    expect((await fetchBoard()).find((t) => t.id === taskId)?.state).toBe("claimed");
+    const resumed = await waitFor(async () => {
+      const task = (await fetchBoard()).find((t) => t.id === taskId);
+      return task?.state === "completed" ? task : undefined;
+    }, 20_000);
+    expect(resumed).toMatchObject({ claimedBy: open.raisedBy });
   }, 60_000);
 
   let completed: Extract<WorkBoardTask, { state: "completed" }>;

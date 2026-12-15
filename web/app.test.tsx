@@ -155,6 +155,37 @@ describe("App", () => {
     expect(screen.getByText("集めた資料の一覧")).toBeDefined();
   });
 
+  it("shows an abandoned task with how its agent's run ended and the end of its output", async () => {
+    const abandoned: WorkBoardTask = {
+      ...claimed,
+      state: "abandoned",
+      abandonedAt: "2026-12-14T00:02:00.000Z",
+      runEnding: "ended-without-result",
+      outputTail: "コンテキストのファイルを読む許可がありませんでした",
+    };
+    render(<App api={fakeApi([abandoned]).api} />);
+    expect(
+      await screen.findByText(
+        "agent-a が成果の報告も判断の要求もせずに終わりました。この仕事は止まっています (続けるにはもう一度依頼してください)",
+      ),
+    ).toBeDefined();
+    const output = screen.getByRole("region", { name: "エージェントの出力の末尾" });
+    expect(output.textContent).toBe("コンテキストのファイルを読む許可がありませんでした");
+  });
+
+  it("shows no output section for an abandoned task whose agent printed nothing", async () => {
+    const abandoned: WorkBoardTask = {
+      ...claimed,
+      state: "abandoned",
+      abandonedAt: "2026-12-14T00:02:00.000Z",
+      runEnding: "timed-out",
+      outputTail: "",
+    };
+    render(<App api={fakeApi([abandoned]).api} />);
+    expect(await screen.findByText(/agent-a が時間切れで止められました/)).toBeDefined();
+    expect(screen.queryByRole("region", { name: "エージェントの出力の末尾" })).toBeNull();
+  });
+
   it("reloads the board on its own so progress appears without a page reload", async () => {
     let tasks: readonly WorkBoardTask[] = [];
     const api: ApiClient = {

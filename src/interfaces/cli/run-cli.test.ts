@@ -1,5 +1,101 @@
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { EXIT_OK, EXIT_REFUSED, EXIT_USAGE, runCli, type CliDeps } from "./run-cli.js";
+import {
+  EXIT_OK,
+  EXIT_REFUSED,
+  EXIT_USAGE,
+  readFileInHome,
+  runCli,
+  TEXT_FILE_MAX_BYTES,
+  type CliDeps,
+} from "./run-cli.js";
+
+describe("readFileInHome", () => {
+  // mkdtemp creates a 0700 directory of this user, like the run's home.
+  const withHome = async (use: (home: string) => Promise<void>) => {
+    const home = await mkdtemp(join(tmpdir(), "aiorg-home-"));
+    try {
+      await use(home);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  };
+
+  it("reads a file directly in the home with headings and tables as written", async () => {
+    await withHome(async (home) => {
+      const text = "# 見出し\n\n| a | b |\n|---|---|\n";
+      await writeFile(join(home, "artifact.md"), text);
+      expect(await readFileInHome(home)(join(home, "artifact.md"))).toBe(text);
+    });
+  });
+
+  it("reads a file of exactly the limit and refuses one byte more", async () => {
+    await withHome(async (home) => {
+      await writeFile(join(home, "max"), "x".repeat(TEXT_FILE_MAX_BYTES));
+      expect(await readFileInHome(home)(join(home, "max"))).toHaveLength(TEXT_FILE_MAX_BYTES);
+      await writeFile(join(home, "over"), "x".repeat(TEXT_FILE_MAX_BYTES + 1));
+      await expect(readFileInHome(home)(join(home, "over"))).rejects.toThrow("larger than");
+    });
+  });
+
+  it("refuses files outside the home: procfs, devices, the contexts, nested and hidden files", async () => {
+    await withHome(async (home) => {
+      await mkdir(join(home, "sub"));
+      await writeFile(join(home, "sub", "artifact.md"), "nested");
+      await writeFile(join(home, ".claude.json"), "{}");
+      const read = readFileInHome(home);
+      // A harmless procfs file stands for the process entries that hold the agent's token.
+      for (const path of [
+        "/proc/self/status",
+        "/dev/zero",
+        "/etc/hostname",
+        join(home, "sub", "artifact.md"),
+        join(home, ".claude.json"),
+        join(home, "sub", "..", "..", "artifact.md"),
+      ]) {
+        await expect(read(path), path).rejects.toThrow("only a non-hidden file directly in HOME");
+      }
+    });
+  });
+
+  it("refuses a symlink in the home and a directory in the home", async () => {
+    await withHome(async (home) => {
+      await symlink("/etc/hostname", join(home, "link.md"));
+      await mkdir(join(home, "dir.md"));
+      const read = readFileInHome(home);
+      await expect(read(join(home, "link.md"))).rejects.toThrow("ELOOP");
+      await expect(read(join(home, "dir.md"))).rejects.toThrow("not a regular file");
+    });
+  });
+
+  it("refuses when HOME is missing, relative, a symlink or not private", async () => {
+    await withHome(async (home) => {
+      await writeFile(join(home, "artifact.md"), "x");
+      const file = join(home, "artifact.md");
+      await expect(readFileInHome(undefined)(file)).rejects.toThrow("HOME is not an absolute");
+      await expect(readFileInHome("home")(file)).rejects.toThrow("HOME is not an absolute");
+      const alias = `${home}-alias`;
+      await symlink(home, alias);
+      try {
+        await expect(readFileInHome(alias)(join(alias, "artifact.md"))).rejects.toThrow(
+          "not a private directory",
+        );
+      } finally {
+        await rm(alias);
+      }
+      await chmod(home, 0o755);
+      await expect(readFileInHome(home)(file)).rejects.toThrow("not a private directory");
+    });
+  });
+
+  it("fails for a missing file in the home", async () => {
+    await withHome(async (home) => {
+      await expect(readFileInHome(home)(join(home, "artifact.md"))).rejects.toThrow("ENOENT");
+    });
+  });
+});
 
 interface Sent {
   readonly url: string;

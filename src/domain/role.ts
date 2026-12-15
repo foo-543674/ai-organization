@@ -10,7 +10,8 @@ export { ROLE_IDS, type RoleId } from "./role-id.js";
 export const ROLES_STARTING_ON: Readonly<Record<EventKind, readonly RoleId[]>> = {
   "unclaimed-task-exists": ["executor"],
   "escalation-raised": ["front-desk"],
-  "decision-recorded": ["context-curator"],
+  // The executor started on a decision is not a new agent: the one that asked resumes its task.
+  "decision-recorded": ["context-curator", "executor"],
 };
 
 /** Tells which roles an event of the given kind starts. */
