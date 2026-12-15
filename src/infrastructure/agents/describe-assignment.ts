@@ -11,6 +11,7 @@ export const describeAssignment = (
   const intro = [
     `You are acting as the "${assignment.role}" role of an AI organization.`,
     `Your agent id is ${assignment.agentId}. The task id is ${assignment.event.taskId}.`,
+    "The environment supplies the task id (AIORG_TASK_ID) to aiorg.",
     "Nobody reads your final text output. Only aiorg calls count.",
     "Use only the commands listed below and file reads for this task. Nothing else is needed or allowed.",
     "Context files are read-only. Only aiorg can write context. Never edit files and do not push.",
@@ -21,6 +22,21 @@ export const describeAssignment = (
       : [
           "Enclose every aiorg text argument (--question, --artifact, --text) in single quotes in the shell.",
           "For each single quote in the text, write `'\\''`. Example: `'This week'\\''s summary'`.",
+          // A real resumed executor's chained, multi-line report was denied; which part caused it
+          // is not known (ADR 0005 "観測して決めたこと"). The rules below keep every call to the
+          // simplest form and give a way out that does not repeat a denied form.
+          "Run each aiorg command alone in its own Bash call, in exactly the form of the examples below.",
+          "Never add redirections, pipes, &&, || or ; and never append another command (not even aiorg with --help).",
+          "Never pass ids or options the examples do not show (no --task, --task-id or --escalation). The environment supplies them.",
+          // NOTE: provisional. Claude Code's docs say commands over 10,000 characters always
+          // prompt (denied under dontAsk) in its read-only analysis; whether that applies to
+          // allow rules is unverified (ADR 0005).
+          "Keep each aiorg command under 9000 characters.",
+          "If a call is denied or aiorg prints its usage, fix the call to the form of the example and run the same aiorg command again.",
+          "If a call whose text spans multiple lines is denied twice, run it once more with the text on one line, separating the lines with ' / ', and say at the start of the text that line breaks were removed because the multi-line call was denied.",
+          "If aiorg prints `aiorg: refused (invalid-request)` or `aiorg: refused (payload-too-large)`, an argument is invalid (for example the text is empty or too long, or the layer is unknown). Read the message, fix that argument and run the command again.",
+          "If aiorg prints any other `aiorg: refused`, the server decided. Do not retry that command.",
+          "If aiorg cannot reach the server, run the same command once more. If it fails again, stop.",
         ]),
     "",
   ];
@@ -31,7 +47,7 @@ export const describeAssignment = (
         ...intro,
         `Organization context ($AIORG_CONTEXT_ORGANIZATION_DIR): ${contextDirs.organization}`,
         `Owner context ($AIORG_CONTEXT_OWNER_DIR): ${contextDirs.owner}`,
-        "1. Run `aiorg claim` first. If it fails, stop immediately.",
+        "1. Run `aiorg claim` first. If the server refuses it, stop immediately.",
         "2. Read the context first: read every *.md file in both directories before doing the work. Use file reads, not shell commands.",
         "3. If a recorded decision covers the request, follow it without escalating. Name the file and entry in your report.",
         "4. If only the owner can make a needed decision, ask what to choose and explain what the choice is for:",
@@ -78,7 +94,7 @@ export const describeAssignment = (
     case "decision-recorded":
       return [
         ...intro,
-        "Do not claim a task. The environment supplies the escalation id.",
+        "Do not claim a task. The environment supplies the escalation id (AIORG_ESCALATION_ID).",
         "Split the owner's reason into these layers:",
         "- one-off: only this task, kept in the app.",
         "- universal-way-of-thinking: universal ways of thinking and behaving, owner's repository, every organization.",
@@ -87,7 +103,7 @@ export const describeAssignment = (
         "For mixed reasons, write the general form to an owner layer and the specifics to purpose-context.",
         "Owner layers must never contain this organization's specifics.",
         "Write each --text in the language the owner wrote the judgment and reason in (Japanese if they wrote in Japanese).",
-        "Run `aiorg context add` for each part. Make at least one call. Examples:",
+        "Add each part with its own aiorg context add call. Make at least one call. Examples:",
         "`aiorg context add --layer purpose-context --text 'Weekly updates go in the project log.'`",
         "`aiorg context add --layer situational-way-of-thinking --text 'Summarize first for busy readers.'`",
         "Owner additions await the owner's review.",
