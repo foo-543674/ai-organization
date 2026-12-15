@@ -6,7 +6,11 @@
 
 ## DR-0008: ユーザーを切り替える結合テストを、ai-box の中の `./dev check push` では飛ばし CI だけで必ず走らせてよいか
 
-- 状態: open
+- 状態: answered
+- 裁定: **A** (2026-12-15、オーナー)。ai-box の中の `./dev check push` ではユーザーを切り替える結合テストを表示を出して飛ばし、CI では必ず走らせる形を受け入れる
+- 裁定の理由: オーナーは書いていない
+- 裁定の前提を確かめたこと (2026-12-15): 依頼の前提 (下) の通り、CI の `./dev check push` (run 49547272329、`23c3ca0` の `pull_request`、`gates` は成功) で、`tests/integration/` の 3 ファイル 12 件 (`verified agent identity` の 8 件を含む) が skip されずに通った (ログの「agent-user integration tests」の段)
+- 反映先: `docs/design/architecture.md`「本体の API の認証」、`.contexts/adr/0003-agent-identity-by-os-user.md` (観測の 1 つ目の項)、レビュー台帳の F-0002 (エスカレーションから裁定に沿った処置へ)。実装 (`scripts/checks/agent-users.sh`、`scripts/checks/push.sh`、`./dev`) は暫定で進めた A の形のまま変えていない
 - 問い: 本体の API の認証 (ADR 0003、ブランチ `feat/api-identity`) は、本体がコンテナの root として、起動ごとに別の uid (61000 から) へ切り替えてエージェントを起動する。このリポジトリを開発する AI が動く開発環境 (ai-box。オーナーの端末の開発環境で、Organization の箱ではない) の中の rootless Podman は uid を 1 つしか対応させていない (`./dev` のコンテナの `/proc/self/uid_map` が `0 1000 1`) ので、この開発環境の `./dev check push` の中では他の uid へ切り替えられない。そのため、`tests/integration/` の結合テスト (今の 1 周の `mvp-loop.test.ts` と `agent-loop.test.ts` を含む) は、ai-box の中の `./dev check push` (pre-push を含む) では飛ばし (目立つ表示を出す)、CI では飛ばさずに走らせる (`CI` が設定されていて環境が足りなければゲートを失敗させる) ようにした。docker では `./dev check push` と `./dev serve` をコンテナの root で動かすようにした。この形を受け入れてよいか
 - 止めた理由: 押す前のゲート (検証器) を、この開発環境では弱める変更になる (これまで手元の `./dev check push` で走っていた 1 周の結合テストが、ai-box の中では走らなくなる)。検証器の緩和は委任されていない (AGENTS.md「判断を求めるとき」)
 - 判断してほしい観点: 手元の pre-push で 1 周の結合テストが走らなくなる弱さ と、ai-box の入れ子の Podman に複数の uid を対応させるために ai-box の権限を広げる (下の B の理由) ことのどちらを重く見るか

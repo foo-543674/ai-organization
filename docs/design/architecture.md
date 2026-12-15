@@ -108,7 +108,7 @@
 - どのイベントにも、確かめた身元を記録する
 - 箱の起動時の点検で、あるエージェントのユーザーから他のエージェントの環境変数・本体の鍵を読もうとして断られることを確かめる (端末ごとに仕組みが効いていることを確かめる)
 - 実装で決めたこと (本体を箱の root で動かし起動役を兼ねる、uid の使い回し、`SO_PEERCRED` を Perl で読む、ホームの消し方、ソケットの権限、オーナーの口の鍵を Bearer の鍵のファイルにする、Context を読み取りだけで見せる、起動時の点検の入口 `bin/aiorg-check-isolation`) とその理由は ADR 0003「実装で決めたこと」
-- 本体を root で動かせない (setuid できない、使う uid が対応していない) 環境では、エージェントを設定すると起動時の点検で起動しない。エージェントを設定しなければ起動する。docker では、`./dev serve` はコンテナの root で動く。`./dev check push` は root で始まり、ユーザーの切り替えが要る結合テストだけを root で走らせ、他の段は `setpriv` で呼んだ人の uid に落として走らせる (rootless Podman はもともと名前空間の root で、呼んだ人に対応する)。uid が 1 つしか対応していない rootless Podman (このリポジトリを開発する AI が動く開発環境 ai-box の中等。入れ子の Podman に複数の uid を対応させるには外側のコンテナで `CAP_SYS_ADMIN` が要り、ai-box はそれを与えていない。オーナーの指摘、2026-12-15。この会話では確かめていない) では、`./dev check push` はユーザーの切り替えが要る結合テストを飛ばして目立つ表示を出し、CI (`CI` が設定されている) では飛ばさずに失敗させる (`scripts/checks/agent-users.sh`、`.contexts/decision-requests.md` DR-0008)
+- 本体を root で動かせない (setuid できない、使う uid が対応していない) 環境では、エージェントを設定すると起動時の点検で起動しない。エージェントを設定しなければ起動する。docker では、`./dev serve` はコンテナの root で動く。`./dev check push` は root で始まり、ユーザーの切り替えが要る結合テストだけを root で走らせ、他の段は `setpriv` で呼んだ人の uid に落として走らせる (rootless Podman はもともと名前空間の root で、呼んだ人に対応する)。uid が 1 つしか対応していない rootless Podman (このリポジトリを開発する AI が動く開発環境 ai-box の中等。入れ子の Podman に複数の uid を対応させるには外側のコンテナで `CAP_SYS_ADMIN` が要り、ai-box はそれを与えていない。オーナーの指摘、2026-12-15。この会話では確かめていない) では、`./dev check push` はユーザーの切り替えが要る結合テストを飛ばして目立つ表示を出し、CI (`CI` が設定されている) では飛ばさずに失敗させる (`scripts/checks/agent-users.sh`)。この形はオーナーが受け入れた (`.contexts/decision-requests.md` DR-0008、裁定 A、2026-12-15)
 
 ### 決まっていないこと
 
