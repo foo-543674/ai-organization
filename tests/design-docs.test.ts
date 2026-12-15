@@ -116,6 +116,11 @@ describe("docs/design/context-layers.yaml", () => {
   });
 });
 
+it("keeps HTTP context layer ids in sync with the domain", () => {
+  const layerIds = context.addContextBody.shape.layer.options;
+  expect([...layerIds].sort()).toEqual([...CONTEXT_LAYER_IDS].sort());
+});
+
 it("keeps HTTP text limits in sync with the domain", () => {
   expect(decisions.DECISION_JUDGMENT_MAX_LENGTH).toBe(DECISION_JUDGMENT_MAX_LENGTH);
   expect(decisions.DECISION_REASON_MAX_LENGTH).toBe(DECISION_REASON_MAX_LENGTH);
