@@ -127,7 +127,7 @@
 
 ### レビューゲート (commit / push は hook で止まる)
 
-`git commit` と `git push` は git hook (`.githooks/`) と Claude Code hook (`.claude/hooks/review-gate.sh`) で守られている。git hook は `./dev` の初回の実行で有効になる (`core.hooksPath` を `.githooks` にする。git は clone しただけでは hook を有効にしない)。止められたら次の順で対応し、**迂回しない**:
+`git commit` と `git push` は git hook (`.githooks/`) と Claude Code hook (`.claude/hooks/review-gate.sh`) で守られている。git hook は `./dev` の初回の実行で有効になる (`core.hooksPath` を `.githooks` にする。git は clone しただけでは hook を有効にしない)。ai-box の中では、ai-box の entrypoint が起動のたびに有効にする (起動の時点にあって `core.hooksPath` が未設定の clone だけ。ai-box の側の変更で、このリポジトリからは確かめていない。DR-0006)。止められたら次の順で対応し、**迂回しない**:
 
 1. 決定的ゲート (`./dev check commit` / `./dev check push`) の失敗は、その場で直して再実行する
 2. 「レビュー記録がない」で止まったら、レビュースキル (`.agents/skills/code-review/SKILL.md`) に従うレビュー主体 (Claude Code なら code-reviewer エージェント、Codex なら別セッション) に対象 diff (commit なら staged 分、push なら base との差分) をレビューさせる。指摘は台帳 (`scripts/review/ledger`) に記録され、台帳の状態を変えられるのはレビュー主体だけ。手書き・改変は禁止
@@ -147,10 +147,10 @@
 
 - **push の前の確認は、push する主体で分ける** (オーナーの決定。試行)。確認の目的は、仕事の端末から公開リポジトリへ業務の文脈が漏れるのを防ぐことで、マージの承認ではない
   - **ホストの AI** (オーナーの資格情報で動き、業務の文脈を持つ Claude Code・Codex 等) の push は、オーナーが差分を見てから行う。AI は作業ブランチに commit するところまで進め、push 待ちのブランチを判断依頼の一覧に並べる。`git push` は Claude Code の許可設定で確認が出る (ask) ようにしてある
-  - **ai-box の中のエージェント** (GitHub App の資格情報だけで動き、業務の文脈を持たない) の push は、オーナーの確認の代わりに pre-push の業務の語の検査 (`scripts/push/check-business-terms`) を通す (決定的ゲートとレビューゲートはこれまでどおり)。`.claude/settings.json` の `git push` の ask は箱の中の Claude Code にも効く。箱の中で確認なしに push させるかは、箱で Claude Code を起動するときの許可モードで決める。ai-box の App はまだこのリポジトリにインストールしていない
-  - 業務の語の検査: 業務の語の一覧そのものが業務の文脈なので、一覧はこのリポジトリに置かない。オーナーが一覧のファイルを ai-box の `seed/` (箱の中では `/seed` に読み取り専用で見える) に置き、ai-box の `secrets/.env` に `AIORG_BUSINESS_TERMS_FILE=/seed/<ファイル名>` を書く。検査は push される内容を大文字小文字を区別せずに一覧と照らし、一致したら語と場所を出して push を止める (何を見て何を見ないかはスクリプトの冒頭が正本)。箱の中 (`GH_APP_ID` があるか App の秘密鍵がマウントされている) で一覧が無い・読めないときも止める。ホストでは一覧を設定したときだけ走る。CI での検査は push の後なので代わりにならない。NOTE: 未検証。`/seed` のマウントと `GH_APP_ID` の受け渡しは ai-box (foo-skills 3.1.0) の `compose.yaml` を読んで確かめただけで、箱の中で push して止まることは確かめていない。確かめ方: App を入れた後、一覧に入れた語を含むコミットを箱の中で push し、pre-push が止まることを見る
-  - 残る穴: pre-push は `core.hooksPath` が `.githooks` のときだけ走る (`./dev` の初回の実行で設定される。clone しただけでは走らない)。また hook はチェックアウトしている木から読まれるので、この検査が入る前の木のブランチを push すると古い pre-push が走る。検査が見ないもの (圧縮・UTF-16 の中身、行をまたぐ語、gh で書く PR の本文やコメント等) は `scripts/push/check-business-terms` の冒頭にある。ai-box の側で閉じる案は `.contexts/decision-requests.md` DR-0006
-  - 箱の中のエージェントは、push の前に `./dev` を 1 度走らせて `git config core.hooksPath` が `.githooks` であることを確かめ、検査を含む `main` から切ったブランチだけを push する。PR の本文・コメントにも業務の語を書かない (検査の外)
+  - **ai-box の中のエージェント** (GitHub App の資格情報だけで動き、業務の文脈を持たない) の push は、オーナーの確認の代わりに pre-push の業務の語の検査 (`scripts/push/check-business-terms`) を通す (決定的ゲートとレビューゲートはこれまでどおり)。`.claude/settings.json` の `git push` の ask は箱の中の Claude Code にも効く。箱の中で確認なしに push させるかは、箱で Claude Code を起動するときの許可モードで決める。ai-box の App は 2026-12-15 にこのリポジトリへインストールされた (オーナーが入れた。インストールの後の確かめは `docs/remote-acceptance.md`「主体ごとに止まるもの」)
+  - 業務の語の検査: 業務の語の一覧そのものが業務の文脈なので、一覧はこのリポジトリに置かない。オーナーが一覧のファイルを ai-box の `seed/` (箱の中では `/seed` に読み取り専用で見える) に置き、ai-box の `secrets/.env` に `AIORG_BUSINESS_TERMS_FILE=/seed/<ファイル名>` を書く。検査は push される内容を大文字小文字を区別せずに一覧と照らし、一致したら語と場所を出して push を止める (何を見て何を見ないかはスクリプトの冒頭が正本)。箱の中 (`GH_APP_ID` があるか App の秘密鍵がマウントされている) で一覧が無い・読めないときも止める。ホストでは一覧を設定したときだけ走る。CI での検査は push の後なので代わりにならない。箱の中で検査が一覧を読んで語を検出することは、オーナー側の AI が確かめた (2026-12-15)。NOTE: 一部未検証。`GH_APP_ID` の受け渡しは ai-box (foo-skills 3.1.0) の `compose.yaml` を読んで確かめただけで、箱の中で push して pre-push が止まることは確かめていない。確かめ方: 一覧に入れた語を含むコミットを箱の中で push し、pre-push が止まることを見る
+  - 残る穴: hook はチェックアウトしている木から読まれるので、この検査が入る前の木のブランチを push すると古い pre-push が走る。検査が見ないもの (圧縮・UTF-16 の中身、行をまたぐ語、gh で書く PR の本文やコメント等) は `scripts/push/check-business-terms` の冒頭にある。pre-push は `core.hooksPath` が `.githooks` のときだけ走る。ai-box の entrypoint が起動のたびに設定するので、clone しただけで走らない穴は狭まった (`.contexts/decision-requests.md` DR-0006) が、起動の後に箱の中で clone したもの (次の起動まで未設定) と、`core.hooksPath` に別の値が入った clone には効かない。この 2 つは下の規則で補う。箱の中で pre-push が push を止めることは上の NOTE の通り未検証
+  - 箱の中のエージェントは、push の前に `git config core.hooksPath` が `.githooks` であることを確かめ (未設定なら `./dev` を 1 度走らせて設定する。別の値なら自分で変えずに push をやめ、判断依頼に積む)、検査を含む `main` から切ったブランチだけを push する。PR の本文・コメントにも業務の語を書かない (検査の外)
   - 箱の中のエージェントは、業務の語の一覧のファイルを開かない・読まない (一覧は箱の中で読める場所にある)。検査が出した語は、そのコミットを直すため以外に書き写さない (PR の本文・コメント、判断依頼、他のファイルに書かない)。これを守らせる仕組みはなく、保証は AI の規律だけ (オーナーの裁定 2026-12-15。何もしないよりはよいとして、仕組みの保証ではないことを承知で入れた)
   - 見直しのきっかけ: オーナーがホストの AI の push の差分確認を負担に感じたら、ホストの AI の push も機械の検査だけに寄せる
 - リモートは再レビューしない。push したら、レビュー台帳のスナップショット (`scripts/review/ledger snapshot`) を PR のコメントとして提出する。何をどの経路で確かめるかは `docs/remote-acceptance.md` が原典
