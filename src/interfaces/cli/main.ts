@@ -1,5 +1,5 @@
 import { request } from "node:http";
-import { readUtf8File, runCli } from "./run-cli.js";
+import { readFileInHome, runCli } from "./run-cli.js";
 
 // Entry of the `aiorg` command that agents call (bin/aiorg runs the built copy of this file).
 process.exitCode = await runCli({
@@ -35,7 +35,7 @@ process.exitCode = await runCli({
       req.on("error", reject);
       req.end(JSON.stringify(body));
     }),
-  readTextFile: readUtf8File,
+  readTextFile: readFileInHome(process.env["HOME"]),
   out: (line) => {
     process.stdout.write(`${line}\n`);
   },

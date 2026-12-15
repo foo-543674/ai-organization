@@ -78,6 +78,8 @@ Linux では `open` の代わりに `xdg-open`。別の端末で `box logs -f bo
 
 設定 (`config/box-claude-agents.example.json`) の両方の役の起動のコマンドには `--add-dir /box/contexts` が入っている。これが無いと、エージェントは作業ディレクトリの外にあるコンテキストを読めず、遂行役は何もせずに終わる (ADR 0004「観測して決めたこと」1)。設定を自分で写して使っているなら、同じ行を足す。
 
+遂行役の起動のコマンドには、`--tools` の `Write` と `--allowedTools` の `Edit(~/artifact.md)` も入っている。遂行役は成果をホームの `artifact.md` に書いて `aiorg report --artifact-file` で渡す。単引用の引数の中に `#` で始まる行 (Markdown の見出し) があると、許可で断られるからである (ADR 0005「観測して決めたこと」)。設定を自分で写しているなら、この 2 つも足す。
+
 ## 5. 1 周を回す
 
 1. 判断が要る依頼を出す (画面の入力欄からでも同じ)

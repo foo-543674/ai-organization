@@ -258,7 +258,7 @@ export const commandAgentLauncher = (
       // An agent that never reads stdin closes the pipe early; that is not a failure.
       child.stdin.on("error", () => undefined);
       child.stdin.end(
-        describeAssignment(assignment, `REQUEST-${randomUUID()}`, options.contextDirs),
+        describeAssignment(assignment, `REQUEST-${randomUUID()}`, options.contextDirs, home),
       );
     });
   };

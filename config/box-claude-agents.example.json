@@ -11,11 +11,12 @@
         "--add-dir",
         "/box/contexts",
         "--tools",
-        "Read,Grep,Glob,Bash",
+        "Read,Grep,Glob,Bash,Write",
         "--allowedTools",
         "Bash(aiorg claim)",
         "Bash(aiorg report *)",
-        "Bash(aiorg escalate *)"
+        "Bash(aiorg escalate *)",
+        "Edit(~/artifact.md)"
       ],
       "passEnv": ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"],
       "timeoutMs": 900000
