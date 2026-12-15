@@ -8,10 +8,10 @@ export type SubmitRequestBody = z.infer<typeof submitRequestBody>;
 export const submitRequestResponse = z.object({ taskId: z.string() });
 export type SubmitRequestResponse = z.infer<typeof submitRequestResponse>;
 
-export const claimTaskBody = z.object({ agentId: z.string() });
+export const claimTaskBody = z.object({});
 export type ClaimTaskBody = z.infer<typeof claimTaskBody>;
 
-export const reportTaskBody = z.object({ agentId: z.string(), artifact: z.string() });
+export const reportTaskBody = z.object({ artifact: z.string() });
 export type ReportTaskBody = z.infer<typeof reportTaskBody>;
 
 export const workBoardTask = z.discriminatedUnion("state", [
@@ -48,6 +48,7 @@ export type WorkBoardResponse = z.infer<typeof workBoardResponse>;
 export const errorCode = z.enum([
   "invalid-request",
   "forbidden",
+  "unauthorized",
   "not-found",
   "unsupported-media-type",
   "already-claimed",

@@ -44,6 +44,7 @@ export const answerEscalation =
     if (task === undefined) throw new Error("escalation has no task");
     const saved = await deps.escalations.recordAnswer(result.value, {
       id: deps.eventIds.issue(),
+      recordedBy: { kind: "owner" },
       kind: "decision-recorded",
       organizationId,
       taskId: task.id,

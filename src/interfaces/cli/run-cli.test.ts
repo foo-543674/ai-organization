@@ -22,16 +22,14 @@ const harness = (answer: () => Response | Promise<Response>, argv: string[], env
   const deps: CliDeps = {
     argv,
     env: {
-      AIORG_API_URL: "http://127.0.0.1:8787",
+      AIORG_API_SOCKET: "/run/test.sock",
       AIORG_TASK_ID: "t-1",
-      AIORG_AGENT_ID: "executor-1",
       ...env,
     },
-    fetch: async (input, init) => {
-      const url = input instanceof URL ? input.href : typeof input === "string" ? input : input.url;
-      const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    post: async (url, body) => {
       sent.push({ url, body });
-      return answer();
+      const response = await answer();
+      return { status: response.status, json: await response.json() };
     },
     readTextFile: (path) => Promise.resolve(`contents of ${path}`),
     out: (line) => out.push(line),
@@ -63,8 +61,8 @@ describe("aiorg CLI", () => {
     expect(await runCli(h.deps)).toBe(EXIT_OK);
     expect(h.sent).toEqual([
       {
-        url: "http://127.0.0.1:8787/api/escalations/q%3A1/context",
-        body: { agentId: "executor-1", layer: "one-off", text: addition.text },
+        url: "/api/escalations/q%3A1/context",
+        body: { layer: "one-off", text: addition.text },
       },
     ]);
     expect(h.out).toEqual(["c"]);
@@ -79,8 +77,8 @@ describe("aiorg CLI", () => {
     expect(await runCli(h.deps)).toBe(EXIT_REFUSED);
     expect(h.sent).toEqual([
       {
-        url: "http://127.0.0.1:8787/api/escalations/q/context",
-        body: { agentId: "executor-1", layer: "purpose-context", text: "rule" },
+        url: "/api/escalations/q/context",
+        body: { layer: "purpose-context", text: "rule" },
       },
     ]);
     expect(h.err).toEqual(["aiorg: refused (decision-not-recorded): open"]);
@@ -100,19 +98,17 @@ describe("aiorg CLI", () => {
     expect(await runCli(h.deps)).toBe(EXIT_OK);
     expect(h.sent).toEqual([
       {
-        url: "http://127.0.0.1:8787/api/tasks/t-1/escalations",
-        body: { agentId: "executor-1", question: "why?" },
+        url: "/api/tasks/t-1/escalations",
+        body: { question: "why?" },
       },
     ]);
     expect(h.out).toEqual(["q"]);
   });
 
-  it("claims the task named by the environment as the agent named by the environment", async () => {
+  it("claims the task named by the environment", async () => {
     const h = harness(() => json(200, claimedTask), ["claim"]);
     expect(await runCli(h.deps)).toBe(EXIT_OK);
-    expect(h.sent).toEqual([
-      { url: "http://127.0.0.1:8787/api/tasks/t-1/claim", body: { agentId: "executor-1" } },
-    ]);
+    expect(h.sent).toEqual([{ url: "/api/tasks/t-1/claim", body: {} }]);
     expect(h.out).toEqual(["t-1 claimed by executor-1"]);
   });
 
@@ -130,18 +126,16 @@ describe("aiorg CLI", () => {
     expect(await runCli(h.deps)).toBe(EXIT_OK);
     expect(h.sent).toEqual([
       {
-        url: "http://127.0.0.1:8787/api/tasks/t-9/report",
-        body: { agentId: "executor-1", artifact: "done" },
+        url: "/api/tasks/t-9/report",
+        body: { artifact: "done" },
       },
     ]);
   });
 
   it("accepts --name=value options", async () => {
-    const h = harness(() => json(200, claimedTask), ["claim", "--task=t-7", "--agent=executor-2"]);
+    const h = harness(() => json(200, claimedTask), ["claim", "--task=t-7"]);
     expect(await runCli(h.deps)).toBe(EXIT_OK);
-    expect(h.sent).toEqual([
-      { url: "http://127.0.0.1:8787/api/tasks/t-7/claim", body: { agentId: "executor-2" } },
-    ]);
+    expect(h.sent).toEqual([{ url: "/api/tasks/t-7/claim", body: {} }]);
   });
 
   it("reads the artifact from a file", async () => {
@@ -156,7 +150,7 @@ describe("aiorg CLI", () => {
       ["report", "--artifact-file", "out.md"],
     );
     expect(await runCli(h.deps)).toBe(EXIT_OK);
-    expect(h.sent[0]?.body).toEqual({ agentId: "executor-1", artifact: "contents of out.md" });
+    expect(h.sent[0]?.body).toEqual({ artifact: "contents of out.md" });
   });
 
   it("exits 1 with the server's message when the claim is refused", async () => {
@@ -181,7 +175,8 @@ describe("aiorg CLI", () => {
       [["report"], {}],
       [["report", "--artifact", "a", "--artifact-file", "b"], {}],
       [["claim"], { AIORG_TASK_ID: "" }],
-      [["claim"], { AIORG_API_URL: "" }],
+      [["claim"], { AIORG_API_SOCKET: "" }],
+      [["claim", "--agent=other"], {}],
       [["claim", "--unknown"], {}],
       [["claim", "--task"], {}],
       [["claim", "--task", "a", "--task", "b"], {}],

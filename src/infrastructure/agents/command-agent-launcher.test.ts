@@ -44,6 +44,7 @@ const assignment: AgentAssignment = {
   agentId: "executor-1" as AgentId,
   taskRequest: "資料を集めて" as RequestText,
   event: {
+    recordedBy: { kind: "owner" },
     id: "e-1" as EventId,
     organizationId: "org" as OrganizationId,
     occurredAt: new Date(0),
@@ -60,12 +61,17 @@ const agent = (script: string, overrides: Partial<AgentCommand> = {}): AgentComm
   ...overrides,
 });
 
+const pool = {
+  acquire: () => Promise.resolve({ uid: process.getuid?.() ?? 0, home: dir }),
+  release: () => Promise.resolve(),
+};
 const launcherWith = (command: AgentCommand) =>
   commandAgentLauncher({
     agents: { executor: command },
     contextDirs: { owner: "/owner", organization: "/org" },
     cliBinDir: "/opt/aiorg/bin",
-    apiUrl: "http://127.0.0.1:9999",
+    apiSocket: "/run/test.sock",
+    pool,
     hostEnv: {
       PATH: process.env["PATH"],
       SECRET_TOKEN: "do-not-leak",
@@ -89,7 +95,9 @@ describe("commandAgentLauncher", () => {
     expect(env).toContain("AIORG_CONTEXT_ORGANIZATION_DIR=/org");
     expect(env).toContain("AIORG_TASK_ID=t-1");
     expect(env).toContain("AIORG_AGENT_ID=executor-1");
-    expect(env).toContain("AIORG_API_URL=http://127.0.0.1:9999");
+    expect(env).toContain("AIORG_API_SOCKET=/run/test.sock");
+    expect(env).toContain("HOME=" + dir);
+    expect(env).toContain("TMPDIR=" + dir);
     expect(env).toMatch(/^PATH=\/opt\/aiorg\/bin:/m);
   });
 
@@ -99,7 +107,8 @@ describe("commandAgentLauncher", () => {
       agents: { "front-desk": command, "context-curator": command },
       contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: dir,
-      apiUrl: "http://localhost",
+      apiSocket: "/run/test.sock",
+      pool,
       hostEnv: {},
     });
     const event = { ...assignment.event, escalationId: "q" as EscalationId };
@@ -207,7 +216,8 @@ describe("commandAgentLauncher", () => {
       },
       contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: "/opt/aiorg/bin",
-      apiUrl: "http://127.0.0.1:9999",
+      apiSocket: "/run/test.sock",
+      pool,
       hostEnv: { PATH: process.env["PATH"], SHORT_TOKEN: "INNER", LONG_TOKEN: "OUTER-INNER-OUTER" },
     });
     expect(await launcher.launch(assignment)).toEqual({
@@ -235,7 +245,8 @@ describe("commandAgentLauncher", () => {
       agents: { executor: agent(script, { passEnv: ["PATH", "LONG_TOKEN"] }) },
       contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: "/opt/aiorg/bin",
-      apiUrl: "http://127.0.0.1:9999",
+      apiSocket: "/run/test.sock",
+      pool,
       hostEnv: { PATH: process.env["PATH"], LONG_TOKEN: secret },
     });
     const outcome = await launcher.launch(assignment);
@@ -278,7 +289,8 @@ describe("commandAgentLauncher", () => {
       agents: {},
       contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: "/opt/aiorg/bin",
-      apiUrl: "http://127.0.0.1:9999",
+      apiSocket: "/run/test.sock",
+      pool,
       hostEnv: {},
     });
     expect(await launcher.launch(assignment)).toEqual({ kind: "not-configured" });
@@ -288,7 +300,13 @@ describe("commandAgentLauncher", () => {
     const launcher = launcherWith(agent("sleep 10"));
     const run = launcher.launch(assignment);
     await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(launcher.identify(process.getuid?.() ?? 0)).toMatchObject({
+      agentId: assignment.agentId,
+      role: "executor",
+      trigger: { eventId: "e-1", taskId: "t-1" },
+    });
     await launcher.terminateAll();
+    expect(launcher.identify(process.getuid?.() ?? 0)).toBeUndefined();
     expect((await run).kind).toBe("exited-with-failure");
   });
 });

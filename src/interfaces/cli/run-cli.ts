@@ -10,19 +10,19 @@ export const EXIT_USAGE = 2;
 export interface CliDeps {
   readonly argv: readonly string[];
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly fetch: typeof fetch;
+  readonly post: (path: string, body: unknown) => Promise<{ status: number; json: unknown }>;
   readonly readTextFile: (path: string) => Promise<string>;
   readonly out: (line: string) => void;
   readonly err: (line: string) => void;
 }
 
 export const USAGE = [
-  "usage: aiorg claim  [--task <id>] [--agent <id>]",
-  "       aiorg escalate [--task <id>] [--agent <id>] --question <text>",
-  "       aiorg report [--task <id>] [--agent <id>] (--artifact <text> | --artifact-file <path>)",
+  "usage: aiorg claim  [--task <id>]",
+  "       aiorg escalate [--task <id>] --question <text>",
+  "       aiorg report [--task <id>] (--artifact <text> | --artifact-file <path>)",
   "       aiorg context add --layer <id> (--text <t> | --text-file <path>) [--escalation <id>]",
   "",
-  "Defaults come from AIORG_TASK_ID, AIORG_ESCALATION_ID, AIORG_AGENT_ID and AIORG_API_URL.",
+  "Defaults come from AIORG_TASK_ID, AIORG_ESCALATION_ID, and AIORG_API_SOCKET.",
 ].join("\n");
 
 type TextSource = { readonly text: string } | { readonly file: string };
@@ -31,21 +31,18 @@ type Command =
   | {
       readonly kind: "context";
       readonly escalationId: string;
-      readonly agentId: string;
       readonly layer: string;
       readonly source: TextSource;
     }
-  | { readonly kind: "claim"; readonly taskId: string; readonly agentId: string }
+  | { readonly kind: "claim"; readonly taskId: string }
   | {
       readonly kind: "escalate";
       readonly taskId: string;
-      readonly agentId: string;
       readonly question: string;
     }
   | {
       readonly kind: "report";
       readonly taskId: string;
-      readonly agentId: string;
       readonly source: TextSource;
     };
 
@@ -55,7 +52,6 @@ type Parsed =
 
 const OPTION_NAMES = [
   "task",
-  "agent",
   "artifact",
   "artifact-file",
   "question",
@@ -105,8 +101,6 @@ const parseCommand = (deps: CliDeps): Parsed => {
   const parsed = split.args;
   const { values, positionals } = parsed;
   const taskId = values.task ?? deps.env["AIORG_TASK_ID"];
-  const agentId = values.agent ?? deps.env["AIORG_AGENT_ID"];
-  if (agentId === undefined || agentId === "") return { ok: false, message: "agent id is missing" };
   const [name, action] = positionals;
   if (name === "context") {
     if (
@@ -126,7 +120,7 @@ const parseCommand = (deps: CliDeps): Parsed => {
     const { layer, text } = values;
     if (layer === undefined || layer === "") return { ok: false, message: "give --layer" };
     const file = values["text-file"];
-    const command = { kind: "context", agentId, escalationId, layer } as const;
+    const command = { kind: "context", escalationId, layer } as const;
     if (text !== undefined && file === undefined) {
       return { ok: true, command: { ...command, source: { text } } };
     }
@@ -154,18 +148,18 @@ const parseCommand = (deps: CliDeps): Parsed => {
     ) {
       return { ok: false, message: "give --question for escalate" };
     }
-    return { ok: true, command: { kind: "escalate", taskId, agentId, question } };
+    return { ok: true, command: { kind: "escalate", taskId, question } };
   }
   if (values.question !== undefined) return { ok: false, message: "--question requires escalate" };
-  if (name === "claim") return { ok: true, command: { kind: "claim", taskId, agentId } };
+  if (name === "claim") return { ok: true, command: { kind: "claim", taskId } };
   if (name !== "report") return { ok: false, message: `unknown command: ${name ?? ""}` };
   const text = values.artifact;
   const file = values["artifact-file"];
   if (text !== undefined && file === undefined) {
-    return { ok: true, command: { kind: "report", taskId, agentId, source: { text } } };
+    return { ok: true, command: { kind: "report", taskId, source: { text } } };
   }
   if (text === undefined && file !== undefined) {
-    return { ok: true, command: { kind: "report", taskId, agentId, source: { file } } };
+    return { ok: true, command: { kind: "report", taskId, source: { file } } };
   }
   return { ok: false, message: "give either --artifact or --artifact-file" };
 };
@@ -177,26 +171,22 @@ const describeTask = (task: WorkBoardTask): string =>
 
 const post = async (
   deps: CliDeps,
-  apiUrl: string,
+  socketPath: string,
   path: string,
   body: unknown,
   kind: Command["kind"],
 ): Promise<number> => {
-  let response: Response;
+  let response;
   try {
-    response = await deps.fetch(new URL(path, apiUrl), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    response = await deps.post(path, body);
   } catch (cause) {
     deps.err(
-      `aiorg: cannot reach ${apiUrl}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `aiorg: cannot reach ${socketPath}: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
     return EXIT_REFUSED;
   }
-  const json: unknown = await response.json().catch(() => undefined);
-  if (!response.ok) {
+  const { json } = response;
+  if (response.status < 200 || response.status >= 300) {
     const refused = errorResponse.safeParse(json);
     deps.err(
       refused.success
@@ -239,20 +229,20 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
     deps.err(`aiorg: ${parsed.message}\n${USAGE}`);
     return EXIT_USAGE;
   }
-  const apiUrl = deps.env["AIORG_API_URL"];
-  if (apiUrl === undefined || apiUrl === "") {
-    deps.err("aiorg: AIORG_API_URL is not set");
+  const socketPath = deps.env["AIORG_API_SOCKET"];
+  if (socketPath === undefined || socketPath === "") {
+    deps.err("aiorg: AIORG_API_SOCKET is not set");
     return EXIT_USAGE;
   }
   const { command } = parsed;
   const taskPath = (id: string) => `/api/tasks/${encodeURIComponent(id)}`;
   if (command.kind === "escalate") {
-    const body = { agentId: command.agentId, question: command.question };
-    return post(deps, apiUrl, `${taskPath(command.taskId)}/escalations`, body, command.kind);
+    const body = { question: command.question };
+    return post(deps, socketPath, `${taskPath(command.taskId)}/escalations`, body, command.kind);
   }
   if (command.kind === "claim") {
-    const body = { agentId: command.agentId };
-    return post(deps, apiUrl, `${taskPath(command.taskId)}/claim`, body, command.kind);
+    const body = {};
+    return post(deps, socketPath, `${taskPath(command.taskId)}/claim`, body, command.kind);
   }
   let text: string;
   if ("text" in command.source) {
@@ -269,11 +259,11 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
   }
   if (command.kind === "context") {
     const path = `/api/escalations/${encodeURIComponent(command.escalationId)}/context`;
-    const body = { agentId: command.agentId, layer: command.layer, text };
-    return post(deps, apiUrl, path, body, command.kind);
+    const body = { layer: command.layer, text };
+    return post(deps, socketPath, path, body, command.kind);
   }
-  const body = { agentId: command.agentId, artifact: text };
-  return post(deps, apiUrl, `${taskPath(command.taskId)}/report`, body, command.kind);
+  const body = { artifact: text };
+  return post(deps, socketPath, `${taskPath(command.taskId)}/report`, body, command.kind);
 };
 
 export const readUtf8File = (path: string): Promise<string> => readFile(path, "utf8");

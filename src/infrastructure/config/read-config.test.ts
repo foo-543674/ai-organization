@@ -3,9 +3,10 @@ import { DEFAULT_DISPATCH_INTERVAL_MS, DEFAULT_TIMEOUT_MS, parseConfig } from ".
 
 const defaults = { cwd: "/srv/app", cliBinDir: "/srv/app/bin" };
 
+const agentUsers = { firstUid: 61000, count: 8, homes: "/srv/app/agent-homes" };
 const contextDirs = {
-  organization: "/srv/app/data/contexts/organization",
-  owner: "/srv/app/data/contexts/owner",
+  organization: "/srv/app/contexts/organization",
+  owner: "/srv/app/contexts/owner",
 };
 
 describe("parseConfig", () => {
@@ -21,7 +22,13 @@ describe("parseConfig", () => {
   it("has no agents and the default interval when the file is empty", () => {
     expect(parseConfig({}, "/etc/aiorg", defaults)).toEqual({
       ok: true,
-      value: { agents: {}, contextDirs, cliBinDir: "/srv/app/bin", dispatchIntervalMs: 500 },
+      value: {
+        agents: {},
+        agentUsers,
+        contextDirs,
+        cliBinDir: "/srv/app/bin",
+        dispatchIntervalMs: 500,
+      },
     });
     expect(DEFAULT_DISPATCH_INTERVAL_MS).toBe(500);
   });
@@ -43,6 +50,7 @@ describe("parseConfig", () => {
             timeoutMs: DEFAULT_TIMEOUT_MS,
           },
         },
+        agentUsers,
         contextDirs,
         cliBinDir: "/etc/aiorg/bin",
         dispatchIntervalMs: 500,
@@ -66,5 +74,20 @@ describe("parseConfig", () => {
   it("rejects a timeout of zero", () => {
     const raw = { agents: { executor: { command: ["x"], timeoutMs: 0 } } };
     expect(parseConfig(raw, "/", defaults).ok).toBe(false);
+  });
+});
+
+it.each([{ firstUid: 0 }, { count: 1 }, { count: 2.5 }, { firstUid: 2147483647 }])(
+  "rejects invalid pool %j",
+  (users) => {
+    expect(parseConfig({ agentUsers: users }, "/", defaults).ok).toBe(false);
+  },
+);
+it("accepts the minimum pool and resolves homes relative to config", () => {
+  expect(
+    parseConfig({ agentUsers: { firstUid: 1, count: 2, homes: "users" } }, "/cfg", defaults),
+  ).toMatchObject({
+    ok: true,
+    value: { agentUsers: { firstUid: 1, count: 2, homes: "/cfg/users" } },
   });
 });

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { symlink, stat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -23,6 +23,8 @@ it("appends each entry to its layer and keeps provenance in the organization", a
       reason: "fast",
     });
     expect(org.location).toBe(join(organization, "purpose-context.md"));
+    expect((await stat(organization)).mode & 0o777).toBe(0o755);
+    expect((await stat(org.location)).mode & 0o777).toBe(0o644);
     const document = await readFile(org.location, "utf8");
     expect(document).toBe(org.appended);
     expect(document).toContain("## Decision q (2026-12-14T00:00:00.000Z)\n\n");
@@ -38,6 +40,12 @@ it("appends each entry to its layer and keeps provenance in the organization", a
     } as const;
     const first = await store.append(general);
     expect(first.location).toBe(join(owner, "universal-way-of-thinking.md"));
+    const external = join(root, "private");
+    await symlink(external, join(owner, "situational-way-of-thinking.md"));
+    await expect(
+      store.append({ ...general, layer: "situational-way-of-thinking" }),
+    ).rejects.toThrow();
+    await expect(stat(external)).rejects.toMatchObject({ code: "ENOENT" });
     const second = await store.append({ ...general, text: "third" as ContextText });
     const contents = await readFile(first.location, "utf8");
     expect(contents).toBe(first.appended + second.appended);

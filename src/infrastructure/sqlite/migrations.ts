@@ -98,4 +98,10 @@ export const migrations: readonly string[] = [
         FROM escalations WHERE id = context_additions.escalation_id) ||
        ')' || char(10, 10) || text || char(10, 10)
    WHERE placement = 'awaiting-owner-review';`,
+  `ALTER TABLE events ADD COLUMN recorded_by_kind TEXT NOT NULL DEFAULT 'unverified'
+     CHECK (recorded_by_kind IN ('owner','agent','unverified'));
+   ALTER TABLE events ADD COLUMN recorded_by_agent TEXT;
+   ALTER TABLE events ADD COLUMN recorded_by_role TEXT
+     CHECK ((recorded_by_kind = 'agent') = (recorded_by_agent IS NOT NULL)
+        AND (recorded_by_kind = 'agent') = (recorded_by_role IS NOT NULL));`,
 ];

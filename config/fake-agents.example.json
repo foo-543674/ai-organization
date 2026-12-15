@@ -1,4 +1,5 @@
 {
+  "agentUsers": { "firstUid": 61000, "count": 8, "homes": "../agent-homes" },
   "agents": {
     "executor": {
       "command": ["sh", "scripts/agents/fake-executor.sh"],
@@ -12,8 +13,8 @@
     }
   },
   "contexts": {
-    "organization": "../data/contexts/organization",
-    "owner": "../data/contexts/owner"
+    "organization": "../contexts/organization",
+    "owner": "../contexts/owner"
   },
   "dispatchIntervalMs": 500
 }

@@ -10,7 +10,6 @@ const layer = z.enum([
 ]);
 
 export const addContextBody = z.object({
-  agentId: z.string(),
   layer,
   text: z.string().trim().min(1).max(CONTEXT_TEXT_MAX_LENGTH),
 });

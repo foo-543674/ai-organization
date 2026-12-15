@@ -16,6 +16,17 @@ const agentCommandSchema = z.strictObject({
 });
 
 const configSchema = z.strictObject({
+  agentUsers: z
+    .strictObject({
+      firstUid: z.int().positive().default(61000),
+      count: z.int().min(2).default(8),
+      homes: z.string().min(1).optional(),
+    })
+    .refine(
+      ({ firstUid, count }) => firstUid + count <= 2 ** 31,
+      "Pool exceeds the signed uid range",
+    )
+    .prefault({}),
   contexts: z
     .strictObject({
       organization: z.string().min(1).optional(),
@@ -37,12 +48,17 @@ const configSchema = z.strictObject({
 /** How to start the agent for one role. Paths are absolute. */
 export interface AgentCommand {
   readonly argv: readonly [string, ...string[]];
-  readonly cwd: string;
+  readonly cwd?: string;
   readonly passEnv: readonly string[];
   readonly timeoutMs: number;
 }
 
 export interface AppConfig {
+  readonly agentUsers: {
+    readonly firstUid: number;
+    readonly count: number;
+    readonly homes: string;
+  };
   readonly contextDirs: { readonly organization: string; readonly owner: string };
   readonly agents: Readonly<Partial<Record<RoleId, AgentCommand>>>;
   readonly cliBinDir: string;
@@ -81,16 +97,21 @@ export const parseConfig = (
     if (program === undefined) continue;
     agents[role as RoleId] = {
       argv: [program, ...args],
-      cwd: agent.cwd === undefined ? defaults.cwd : at(agent.cwd),
+      ...(agent.cwd === undefined ? {} : { cwd: at(agent.cwd) }),
       passEnv: agent.passEnv ?? DEFAULT_PASS_ENV,
       timeoutMs: agent.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     };
   }
   const contextDir = (owner: "organization" | "owner"): string => {
     const path = parsed.data.contexts?.[owner];
-    return path === undefined ? resolve(defaults.cwd, "data", "contexts", owner) : at(path);
+    return path === undefined ? resolve(defaults.cwd, "contexts", owner) : at(path);
   };
+  const users = parsed.data.agentUsers;
   return ok({
+    agentUsers: {
+      ...users,
+      homes: users.homes === undefined ? resolve(defaults.cwd, "agent-homes") : at(users.homes),
+    },
     agents,
     contextDirs: { organization: contextDir("organization"), owner: contextDir("owner") },
     cliBinDir: parsed.data.cliBinDir === undefined ? defaults.cliBinDir : at(parsed.data.cliBinDir),

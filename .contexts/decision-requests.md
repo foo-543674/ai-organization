@@ -4,6 +4,27 @@
 
 返事は、依頼ごとに「選んだ案と理由」を書いてもらえれば足りる。理由はコンテキストの更新に使う。
 
+## DR-0008: ユーザーを切り替える結合テストを、ai-box の中の `./dev check push` では飛ばし CI だけで必ず走らせてよいか
+
+- 状態: answered
+- 裁定: **A** (2026-12-15、オーナー)。ai-box の中の `./dev check push` ではユーザーを切り替える結合テストを表示を出して飛ばし、CI では必ず走らせる形を受け入れる
+- 裁定の理由: オーナーは書いていない
+- 裁定の前提を確かめたこと (2026-12-15): 依頼の前提 (下) の通り、CI の `./dev check push` (run 49547272329、`23c3ca0` の `pull_request`、`gates` は成功) で、`tests/integration/` の 3 ファイル 12 件 (`verified agent identity` の 8 件を含む) が skip されずに通った (ログの「agent-user integration tests」の段)
+- 反映先: `docs/design/architecture.md`「本体の API の認証」、`.contexts/adr/0003-agent-identity-by-os-user.md` (観測の 1 つ目の項)、レビュー台帳の F-0002 (エスカレーションから裁定に沿った処置へ)。実装 (`scripts/checks/agent-users.sh`、`scripts/checks/push.sh`、`./dev`) は暫定で進めた A の形のまま変えていない
+- 問い: 本体の API の認証 (ADR 0003、ブランチ `feat/api-identity`) は、本体がコンテナの root として、起動ごとに別の uid (61000 から) へ切り替えてエージェントを起動する。このリポジトリを開発する AI が動く開発環境 (ai-box。オーナーの端末の開発環境で、Organization の箱ではない) の中の rootless Podman は uid を 1 つしか対応させていない (`./dev` のコンテナの `/proc/self/uid_map` が `0 1000 1`) ので、この開発環境の `./dev check push` の中では他の uid へ切り替えられない。そのため、`tests/integration/` の結合テスト (今の 1 周の `mvp-loop.test.ts` と `agent-loop.test.ts` を含む) は、ai-box の中の `./dev check push` (pre-push を含む) では飛ばし (目立つ表示を出す)、CI では飛ばさずに走らせる (`CI` が設定されていて環境が足りなければゲートを失敗させる) ようにした。docker では `./dev check push` と `./dev serve` をコンテナの root で動かすようにした。この形を受け入れてよいか
+- 止めた理由: 押す前のゲート (検証器) を、この開発環境では弱める変更になる (これまで手元の `./dev check push` で走っていた 1 周の結合テストが、ai-box の中では走らなくなる)。検証器の緩和は委任されていない (AGENTS.md「判断を求めるとき」)
+- 判断してほしい観点: 手元の pre-push で 1 周の結合テストが走らなくなる弱さ と、ai-box の入れ子の Podman に複数の uid を対応させるために ai-box の権限を広げる (下の B の理由) ことのどちらを重く見るか
+- 選択肢:
+  - A. **CI だけで必ず走らせる形を受け入れる** (推奨)
+  - B. 受け入れず、ai-box の入れ子の rootless Podman に複数の uid を対応させ、ai-box の `./dev check push` でも結合テストを走らせる。それまでこのブランチはマージしない
+  - C. 結合テストのうち、ユーザーを切り替えない部分 (1 つの uid で動く範囲) だけを手元で走らせる形に分ける (エージェントを 1 つの uid で動かす開発用の形を作ることになり、決定 1 の外の動かし方が増える)
+- 推奨: A。理由: CI は docker のコンテナの root で全ての uid を使えるので、結合テスト (決定 1〜7 の確かめを含む) は CI で skip されずに走り、走らない環境では CI が失敗する。手元で飛ばすときは表示が出るので、走らなかったことは見える。B は、入れ子の rootless Podman に複数の uid を対応させるには newuidmap が外側のコンテナ (ai-box) で `CAP_SYS_ADMIN` を要し、ai-box はそれを与えていない。与えると ai-box (AI を閉じ込める開発環境) が弱くなる (オーナーの指摘、2026-12-15)。C は認証の無い動かし方を作ることになり、ADR 0003 の要件 (仕組みで守る) とぶつかる
+- 暫定で進めた内容: A の形で実装した (`scripts/checks/agent-users.sh`、`scripts/checks/push.sh` の `# DO NOT REMOVE OR WEAKEN:` の段、`./dev` の root の切り替え)。このブランチの結合テストは、ai-box の中では一度も走っていない。最初に走るのは CI
+- 差し替えの費用: B を選ぶなら、ai-box の入れ子の Podman に複数の uid を対応させた後、`scripts/checks/push.sh` の飛ばす分岐を消すだけ (このリポジトリの側は 1 時間以内。ai-box の側の変更と権限の広がりは別)。C は 1 日以上
+- 裁定を待っているもの: ブランチ `feat/api-identity` の受け入れ (基準ファイル `scripts/checks/push.sh` と `./dev` を変えているので、オーナーの承認が要る)
+- この依頼に含めないこと: Organization の箱 (`docs/design/architecture.md`「実行の形」、ADR 0002) で本体を root で動かすことは ADR 0003「実装で決めたこと」の 1 で決めてあり、箱の実行用イメージでどう root で起こすか (起動の形) は、そのイメージを作るスライス (`docs/plan/mvp-loop-skeleton.md` の仮を本物に替える順序の 2 の前提) で決める (`docs/design/architecture.md`「決まっていないこと」の「箱の実行用イメージ」)。ai-box は変えない。以前の版のこの依頼は、ai-box と Organization の箱を取り違えて「ai-box で本体を root で動かせるようにするか」も問うていた
+- 依頼の前提: CI の `./dev check push` (docker、`--user 0:0`) で `verified agent identity` の結合テストが skip されずに通ること。通らなければこの依頼の前提が崩れるので、直してから出し直す
+
 ## DR-0007: 箱の中のエージェントがオーナーの操作 (判断の記録) を呼べるリスクを、本体の API の認証ができるまで残してよいか
 
 - 状態: answered

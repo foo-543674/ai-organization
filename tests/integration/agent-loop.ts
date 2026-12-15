@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll } from "vitest";
+import { afterAll, beforeAll, describe } from "vitest";
 import { workBoardResponse, type WorkBoardTask } from "../../src/contract/work-board.js";
 
 // End to end through real processes: the built server, its dispatcher, a fake executor agent
@@ -10,16 +12,32 @@ import { workBoardResponse, type WorkBoardTask } from "../../src/contract/work-b
 // The fake agent differs from a real one (claude -p, codex exec -) only in the configured command.
 
 const repoRoot = resolve(import.meta.dirname, "../..");
-export let workDir: string;
+export let workDir = "";
 let buildDir: string;
 let server: ChildProcess | undefined;
 let serverOutput = "";
 export let baseUrl: string;
 export let cliPath: string;
 
-export const run = (command: string, args: readonly string[], env?: NodeJS.ProcessEnv) =>
+export let socketPath: string;
+export let dbPath: string;
+export let keyFile: string;
+export let rendezvous: string;
+
+export const run = (
+  command: string,
+  args: readonly string[],
+  env?: NodeJS.ProcessEnv,
+  uid?: number,
+) =>
   new Promise<{ code: number | null; output: string }>((done, fail) => {
-    const child = spawn(command, args, { cwd: repoRoot, env: env ?? process.env, shell: false });
+    const child = spawn(command, args, {
+      cwd: repoRoot,
+      env: env ?? process.env,
+      ...(uid === undefined ? {} : { uid, gid: uid }),
+      shell: false,
+      timeout: 120_000,
+    });
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
@@ -44,8 +62,14 @@ const freePort = () =>
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
+export const ownerFetch = async (url: string, init?: RequestInit) => {
+  const headers = new Headers(init?.headers);
+  headers.set("authorization", `Bearer ${(await readFile(keyFile, "utf8")).trim()}`);
+  return fetch(url, { ...init, headers });
+};
+
 export const fetchBoard = async (): Promise<readonly WorkBoardTask[]> =>
-  workBoardResponse.parse(await (await fetch(`${baseUrl}/api/work-board`)).json()).tasks;
+  workBoardResponse.parse(await (await ownerFetch(`${baseUrl}/api/work-board`)).json()).tasks;
 
 export const waitFor = async <T>(
   probe: () => Promise<T | undefined>,
@@ -60,10 +84,25 @@ export const waitFor = async <T>(
   }
 };
 
-beforeAll(async () => {
+// All three suites share the same numeric UIDs. A Linux abstract socket releases the lock
+// automatically if a test process exits unexpectedly.
+const poolLock = createServer();
+const start = async (identity: boolean) => {
+  await waitFor(async () => {
+    poolLock.listen("\0aiorg-test-61000");
+    await once(poolLock, "listening");
+    return true;
+  }, 300_000);
   // The build must sit inside the repository so that it resolves node_modules and "type": "module".
   mkdirSync(join(repoRoot, ".cache"), { recursive: true });
   workDir = mkdtempSync(join(repoRoot, ".cache", "agent-loop-"));
+  chmodSync(workDir, 0o755);
+  rendezvous = join(workDir, "rendezvous");
+  mkdirSync(rendezvous);
+  chmodSync(rendezvous, 0o1777);
+  socketPath = join(workDir, "run", "agent.sock");
+  dbPath = join(workDir, "data", "aiorg.sqlite");
+  keyFile = join(workDir, "data", "owner.key");
   buildDir = join(workDir, "server");
   const tsc = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
   const build = await run(process.execPath, [
@@ -82,25 +121,23 @@ beforeAll(async () => {
   writeFileSync(cliPath, `#!/bin/sh\nexec "${process.execPath}" "${cliEntry}" "$@"\n`);
   chmodSync(cliPath, 0o755);
 
+  const agent = (role: string) => {
+    const fake = join(repoRoot, "scripts", "agents", `fake-${role}.sh`);
+    const probe = join(import.meta.dirname, "agents", `${role}.sh`);
+    return {
+      command: identity || role === "executor" ? ["sh", probe, fake] : ["sh", fake],
+      cwd: workDir,
+      passEnv: ["PATH"],
+      timeoutMs: 180_000,
+    };
+  };
   const configPath = join(workDir, "config.json");
   writeFileSync(
     configPath,
     JSON.stringify({
       contexts: { owner: "owner", organization: "organization" },
-      agents: {
-        "context-curator": {
-          command: ["sh", join(repoRoot, "scripts", "agents", "fake-context-curator.sh")],
-          cwd: workDir,
-          passEnv: ["PATH"],
-          timeoutMs: 30_000,
-        },
-        executor: {
-          command: ["sh", join(repoRoot, "scripts", "agents", "fake-executor.sh")],
-          cwd: workDir,
-          passEnv: ["PATH"],
-          timeoutMs: 30_000,
-        },
-      },
+      agentUsers: { firstUid: 61000, count: 4, homes: join(workDir, "homes") },
+      agents: { "context-curator": agent("context-curator"), executor: agent("executor") },
       cliBinDir: binDir,
       dispatchIntervalMs: 100,
     }),
@@ -115,21 +152,41 @@ beforeAll(async () => {
       PATH: process.env["PATH"],
       HOST: "127.0.0.1",
       PORT: String(port),
-      AIORG_DB_PATH: join(workDir, "data", "aiorg.sqlite"),
+      AIORG_DB_PATH: dbPath,
+      AIORG_AGENT_SOCKET: socketPath,
       AIORG_CONFIG: configPath,
     },
   });
   server.stdout?.on("data", (chunk: Buffer) => (serverOutput += chunk.toString()));
   server.stderr?.on("data", (chunk: Buffer) => (serverOutput += chunk.toString()));
-  await waitFor(async () => (await fetch(`${baseUrl}/api/work-board`)).ok || undefined, 20_000);
-}, 180_000);
+  const board = `${baseUrl}/api/work-board`;
+  await waitFor(async () => (await ownerFetch(board)).ok || undefined, 30_000);
+};
 
-afterAll(async () => {
-  if (server?.exitCode === null) {
-    const running = server;
-    const exited = new Promise((done) => running.once("close", done));
-    running.kill("SIGTERM");
-    await exited;
+export const waitForFinish = (agentId: string) => {
+  const message = ` ${agentId} on task `;
+  return waitFor(() => Promise.resolve(serverOutput.includes(message) || undefined), 30_000);
+};
+
+const stop = async () => {
+  try {
+    if (server?.exitCode === null) {
+      writeFileSync(join(rendezvous, "release-all"), "");
+      const running = server;
+      const exited = new Promise((done) => running.once("close", done));
+      running.kill("SIGTERM");
+      await exited;
+    }
+    if (workDir) rmSync(workDir, { recursive: true, force: true });
+  } finally {
+    if (poolLock.listening) await poolLock[Symbol.asyncDispose]();
   }
-  rmSync(workDir, { recursive: true, force: true });
-}, 30_000);
+};
+
+export const agentSuite = (name: string, tests: () => void, identity = false) => {
+  describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")(name, () => {
+    beforeAll(() => start(identity), 480_000);
+    afterAll(stop, 30_000);
+    tests();
+  });
+};

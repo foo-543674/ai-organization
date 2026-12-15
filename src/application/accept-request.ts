@@ -34,6 +34,7 @@ export const acceptRequest =
     });
     await deps.tasks.open(task, {
       id: deps.eventIds.issue(),
+      recordedBy: { kind: "owner" },
       organizationId: input.organizationId,
       occurredAt: now,
       kind: "unclaimed-task-exists",

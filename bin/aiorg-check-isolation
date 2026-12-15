@@ -1,0 +1,6 @@
+#!/bin/sh
+# Run before starting the server, with exclusive use of the configured agent UIDs.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+exec node "$root/dist/server/check-agent-isolation.js" "$@"
