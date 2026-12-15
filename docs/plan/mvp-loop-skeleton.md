@@ -22,8 +22,8 @@
 
 各行は、差し替えても他の段の入出力の形が変わらないように作ってある。
 
-1. 本体の API の認証 (`.contexts/decision-requests.md` DR-0007、answered。方式は `docs/design/architecture.md`「本体の API の認証」と `.contexts/adr/0003-agent-identity-by-os-user.md` で決めた。ブランチ `feat/api-identity` で実装した。箱で本体を root で動かすことは DR-0008)。2 の前提
-2. 遂行役とコンテキスト管理役を本物のエージェント (設定の `command` を `claude -p` 等に替える) にする。箱の実行用イメージ (`docs/design/architecture.md`「決まっていないこと」) が前提
+1. 本体の API の認証 (`.contexts/decision-requests.md` DR-0007、answered。方式は `docs/design/architecture.md`「本体の API の認証」と `.contexts/adr/0003-agent-identity-by-os-user.md` で決めた。ブランチ `feat/api-identity` で実装した)。2 の前提
+2. 遂行役とコンテキスト管理役を本物のエージェント (設定の `command` を `claude -p` 等に替える) にする。箱の実行用イメージ (`docs/design/architecture.md`「決まっていないこと」) が前提で、そのイメージで本体を箱の root で起こす (ADR 0003「実装で決めたこと」の 1)。箱は Organization ごとのコンテナで、このリポジトリを開発する AI が動く開発環境 (ai-box) ではない
 3. コンテキストの置き場所を、手元のディレクトリから組織とオーナーのコンテキストのリポジトリ (clone と commit) に替える。`src/application/context-store.ts` のポートの実装を替える。オーナーのリポジトリへの push は、オーナーが差分を確かめた後だけにする経路を作る (`docs/design/architecture.md`「GitHub App のトークンの範囲と、オーナーのリポジトリへの push」)
 4. コンテキスト管理役が「書き足した知識が効いたか」を確かめる (feature の段 5 の 2 行目)。合図 (どのイベントで起動するか) を `docs/design/roles.yaml` に足す
 5. 判断を待つ Task の再開 (`docs/design/architecture.md`「判断を待つ Task の再開」)
