@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import type { AgentAssignment, AgentRunOutcome } from "../../application/agent-launcher.js";
 import { dispatchEvents, type EventSkipped } from "../../application/dispatch-events.js";
 import type { TaskRepository } from "../../application/task-repository.js";
@@ -29,6 +29,7 @@ const announce = (repo: TaskRepository, id: string, minute: number) => {
   return repo.open(opened, {
     id: `e-${id}` as EventId,
     organizationId: org,
+    recordedBy: { kind: "owner" as const },
     occurredAt: opened.createdAt,
     kind: "unclaimed-task-exists",
     taskId: opened.id,
@@ -48,13 +49,27 @@ const tempDbPath = (): string => {
 };
 
 describe("sqliteEventLog", () => {
+  it("excludes unverified recorders from new task announcements", () => {
+    type Announcement = Parameters<TaskRepository["open"]>[1];
+    expectTypeOf<Announcement["recordedBy"]["kind"]>().toEqualTypeOf<"owner" | "agent">();
+  });
+
   it("hands out events oldest first, each once, then nothing", async () => {
     const db = openDatabase(":memory:");
     const repo = sqliteTaskRepository(db);
     await announce(repo, "t-2", 2);
     await announce(repo, "t-1", 1);
     const log = sqliteEventLog(db);
-    expect((await log.takeNextUndispatched(at))?.taskId).toBe("t-1");
+    expect(() => {
+      db.exec("UPDATE events SET recorded_by_kind='agent'");
+    }).toThrow();
+    expect(() => {
+      db.exec("UPDATE events SET recorded_by_role='executor'");
+    }).toThrow();
+    expect(await log.takeNextUndispatched(at)).toMatchObject({
+      taskId: "t-1",
+      recordedBy: { kind: "owner" },
+    });
     expect((await log.takeNextUndispatched(at))?.taskId).toBe("t-2");
     expect(await log.takeNextUndispatched(at)).toBeUndefined();
   });
@@ -173,13 +188,16 @@ describe("migrations", () => {
     old.exec("CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT");
     old.exec(migrations.slice(0, 2).join("\n"));
     old.exec("INSERT INTO schema_version VALUES (2)");
-    await announce(sqliteTaskRepository(old), "t-1", 1);
-    await announce(sqliteTaskRepository(old), "t-2", 2);
+    old.exec(`INSERT INTO tasks (id,organization_id,request,created_at) VALUES ('t-1','org','first',1),('t-2','org','second',2);
+    INSERT INTO events SELECT 'e-' || id,organization_id,'unclaimed-task-exists',id,created_at,NULL FROM tasks`);
     old.exec("UPDATE events SET dispatched_at = 0 WHERE task_id = 't-1'");
     old.close();
     const db = openDatabase(path);
     const events = sqliteEventLog(db);
-    expect((await events.takeNextUndispatched(at))?.taskId).toBe("t-2");
+    expect(await events.takeNextUndispatched(at)).toMatchObject({
+      taskId: "t-2",
+      recordedBy: { kind: "unverified" },
+    });
     expect(await events.takeNextUndispatched(at)).toBeUndefined();
     db.close();
   });

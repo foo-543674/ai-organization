@@ -1,3 +1,7 @@
+import { timingSafeEqual } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { Socket } from "node:net";
+import type { AgentIdentity } from "../../domain/agent-identity.js";
 import { addContext, type AddContextDeps } from "../../application/add-context.js";
 import { showContextAdditions } from "../../application/show-context-additions.js";
 import { addContextBody, type ContextAdditionsResponse } from "../../contract/context-additions.js";
@@ -25,12 +29,7 @@ import {
   type WorkBoardResponse,
 } from "../../contract/work-board.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
-import {
-  parseAgentId,
-  parseEscalationId,
-  parseTaskId,
-  type OrganizationId,
-} from "../../domain/ids.js";
+import { parseEscalationId, parseTaskId, type OrganizationId } from "../../domain/ids.js";
 import { unreachable } from "../../domain/result.js";
 import { sendError, sendJson } from "./json-response.js";
 import { readJsonBody, type BodyReadFailure } from "./read-json-body.js";
@@ -79,40 +78,46 @@ const sendBodyFailure = (res: ServerResponse, failure: BodyReadFailure): void =>
   }
 };
 
-/** Maps HTTP requests of the owner's entry point and of agents to use cases. */
-export const createRequestListener = (deps: RequestListenerDeps): Listener => {
-  const accept = acceptRequest(deps);
+const handle = (
+  deps: RequestListenerDeps,
+  route: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+): Listener => {
+  return (req, res) => {
+    route(req, res).catch((error: unknown) => {
+      deps.reportError(error);
+      if (!res.headersSent) sendError(res, 500, "internal-error", "Internal error");
+      else res.end();
+    });
+  };
+};
+
+const forbidden = (res: ServerResponse): void => {
+  sendError(res, 403, "forbidden", "Operation not permitted");
+};
+
+type Identify = (uid: number) => AgentIdentity | undefined;
+type Peer = (socket: Socket) => Promise<{ readonly uid: number } | undefined>;
+
+export const createAgentListener = (
+  deps: RequestListenerDeps,
+  peer: Peer,
+  identify: Identify,
+  snapshot: () => Identify,
+): Server => {
+  const connections = new WeakMap<
+    Socket,
+    Promise<{ uid: number; identity: AgentIdentity } | undefined>
+  >();
+  const resolveIdentity = async (socket: Socket) => {
+    const bound = await connections.get(socket);
+    if (!bound) return undefined;
+    const current = identify(bound.uid);
+    return current?.agentId === bound.identity.agentId ? current : undefined;
+  };
   const claim = claimTaskForAgent(deps);
   const report = reportTaskResult(deps);
   const raise = raiseEscalation(deps);
-  const answer = answerEscalation(deps);
-  const list = showEscalations(deps);
   const add = addContext(deps);
-  const additions = showContextAdditions(deps);
-  const board = showWorkBoard(deps);
-
-  const respondToSubmit = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const raw = await readJsonBody(req);
-    if (!raw.ok) {
-      sendBodyFailure(res, raw.error);
-      return;
-    }
-    const body = submitRequestBody.safeParse(raw.value);
-    if (!body.success) {
-      sendError(res, 400, "invalid-request", "Body must be { text }");
-      return;
-    }
-    const result = await accept({ organizationId: deps.organizationId, text: body.data.text });
-    if (!result.ok) {
-      const message =
-        result.error.reason === "empty" ? "Request text is empty" : "Request text is too long";
-      sendError(res, 400, "invalid-request", message);
-      return;
-    }
-    const response: SubmitRequestResponse = { taskId: result.value.taskId };
-    sendJson(res, 201, response);
-  };
-
   const respondToClaim = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -129,21 +134,28 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       return;
     }
     const body = claimTaskBody.safeParse(raw.value);
-    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
-    if (!agentId?.ok) {
-      sendError(res, 400, "invalid-request", "Body must be { agentId } with a valid id");
+    if (!body.success) {
+      sendError(res, 400, "invalid-request", "Body must be an object");
+      return;
+    }
+    const identity = await resolveIdentity(req.socket);
+    if (!identity) {
+      forbidden(res);
       return;
     }
     const result = await claim({
       organizationId: deps.organizationId,
       taskId: taskId.value,
-      agentId: agentId.value,
+      identity,
     });
     if (result.ok) {
       sendJson(res, 200, toWorkBoardTask(result.value));
       return;
     }
     switch (result.error.kind) {
+      case "not-permitted":
+        forbidden(res);
+        return;
       case "not-found":
         sendError(res, 404, "not-found", "Task not found");
         return;
@@ -171,21 +183,20 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       return;
     }
     const body = reportTaskBody.safeParse(raw.value);
-    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
     const artifact = body.success ? parseArtifactText(body.data.artifact) : undefined;
-    if (!agentId?.ok || !artifact?.ok) {
-      sendError(
-        res,
-        400,
-        "invalid-request",
-        "Body must be { agentId, artifact } with valid values",
-      );
+    if (!artifact?.ok) {
+      sendError(res, 400, "invalid-request", "Body must be { artifact } with valid values");
+      return;
+    }
+    const identity = await resolveIdentity(req.socket);
+    if (!identity) {
+      forbidden(res);
       return;
     }
     const result = await report({
       organizationId: deps.organizationId,
       taskId: taskId.value,
-      agentId: agentId.value,
+      identity,
       artifact: artifact.value,
     });
     if (result.ok) {
@@ -193,6 +204,9 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       return;
     }
     switch (result.error.kind) {
+      case "not-permitted":
+        forbidden(res);
+        return;
       case "not-found":
         sendError(res, 404, "not-found", "Task not found");
         return;
@@ -226,15 +240,19 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       return;
     }
     const body = raiseEscalationBody.safeParse(raw.value);
-    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
-    if (!body.success || !agentId?.ok) {
-      sendError(res, 400, "invalid-request", "Body must be { agentId, question } with a valid id");
+    if (!body.success) {
+      sendError(res, 400, "invalid-request", "Body must be { question }");
+      return;
+    }
+    const identity = await resolveIdentity(req.socket);
+    if (!identity) {
+      forbidden(res);
       return;
     }
     const result = await raise({
       organizationId: deps.organizationId,
       taskId: taskId.value,
-      agentId: agentId.value,
+      identity,
       question: body.data.question,
     });
     if (result.ok) {
@@ -243,6 +261,9 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       return;
     }
     switch (result.error.kind) {
+      case "not-permitted":
+        forbidden(res);
+        return;
       case "invalid-escalation-question":
         sendError(res, 400, "invalid-request", "Question is empty or too long");
         return;
@@ -279,22 +300,29 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       return;
     }
     const body = addContextBody.safeParse(raw.value);
-    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
-    if (!body.success || !agentId?.ok) {
-      sendError(res, 400, "invalid-request", "Body must contain a valid agentId, layer and text");
+    if (!body.success) {
+      sendError(res, 400, "invalid-request", "Body must contain a valid layer and text");
+      return;
+    }
+    const identity = await resolveIdentity(req.socket);
+    if (!identity) {
+      forbidden(res);
       return;
     }
     const result = await add({
       ...body.data,
       organizationId: deps.organizationId,
       escalationId: id.value,
-      agentId: agentId.value,
+      identity,
     });
     if (result.ok) {
       sendJson(res, 201, toContextAddition(result.value));
       return;
     }
     switch (result.error.kind) {
+      case "not-permitted":
+        forbidden(res);
+        return;
       case "not-found":
         sendError(res, 404, "not-found", "Escalation not found");
         return;
@@ -308,6 +336,79 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       default:
         unreachable(result.error);
     }
+  };
+
+  const route = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const contextMatch = CONTEXT_PATH.exec(path);
+    if (req.method === "POST" && contextMatch?.[1] !== undefined) {
+      await respondToContext(req, res, contextMatch[1]);
+      return;
+    }
+    const raiseMatch = RAISE_PATH.exec(path);
+    if (req.method === "POST" && raiseMatch?.[1] !== undefined) {
+      await respondToRaise(req, res, raiseMatch[1]);
+      return;
+    }
+    const claimMatch = CLAIM_PATH.exec(path);
+    if (req.method === "POST" && claimMatch?.[1] !== undefined) {
+      await respondToClaim(req, res, claimMatch[1]);
+      return;
+    }
+    const reportMatch = REPORT_PATH.exec(path);
+    if (req.method === "POST" && reportMatch?.[1] !== undefined) {
+      await respondToReport(req, res, reportMatch[1]);
+      return;
+    }
+
+    sendError(res, 404, "not-found", "Not found");
+  };
+  const server = createServer(handle(deps, route));
+  server.on("connection", (socket) => {
+    // Capture active runs before the asynchronous credential lookup.
+    const atConnect = snapshot();
+    connections.set(
+      socket,
+      peer(socket)
+        .then((credentials) => {
+          if (!credentials || credentials.uid <= 0) return undefined;
+          const { uid } = credentials;
+          const identity = atConnect(uid);
+          return identity ? { uid, identity } : undefined;
+        })
+        .catch(() => undefined),
+    );
+  });
+  return server;
+};
+
+export const createOwnerListener = (deps: RequestListenerDeps, key: string): Listener => {
+  const expected = Buffer.from("Bearer " + key);
+  const accept = acceptRequest(deps);
+  const answer = answerEscalation(deps);
+  const list = showEscalations(deps);
+  const additions = showContextAdditions(deps);
+  const board = showWorkBoard(deps);
+  const respondToSubmit = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = submitRequestBody.safeParse(raw.value);
+    if (!body.success) {
+      sendError(res, 400, "invalid-request", "Body must be { text }");
+      return;
+    }
+    const result = await accept({ organizationId: deps.organizationId, text: body.data.text });
+    if (!result.ok) {
+      const message =
+        result.error.reason === "empty" ? "Request text is empty" : "Request text is too long";
+      sendError(res, 400, "invalid-request", message);
+      return;
+    }
+    const response: SubmitRequestResponse = { taskId: result.value.taskId };
+    sendJson(res, 201, response);
   };
 
   const respondToDecision = async (
@@ -367,11 +468,18 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       sendError(res, 403, "forbidden", "Cross-origin requests are not allowed");
       return;
     }
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (path.startsWith("/api/")) {
+      const supplied = Buffer.from(req.headers.authorization ?? "");
+      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+        sendError(res, 401, "unauthorized", "Owner credential required");
+        return;
+      }
+    }
     if (req.method === "POST" && !isJson(req.headers["content-type"])) {
       sendError(res, 415, "unsupported-media-type", "Content-Type must be application/json");
       return;
     }
-    const path = new URL(req.url ?? "/", "http://localhost").pathname;
 
     if (req.method === "GET" && path === "/api/work-board") {
       const tasks = await board({ organizationId: deps.organizationId });
@@ -395,31 +503,13 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       sendJson(res, 200, body);
       return;
     }
-    const contextMatch = CONTEXT_PATH.exec(path);
-    if (req.method === "POST" && contextMatch?.[1] !== undefined) {
-      await respondToContext(req, res, contextMatch[1]);
-      return;
-    }
-    const raiseMatch = RAISE_PATH.exec(path);
-    if (req.method === "POST" && raiseMatch?.[1] !== undefined) {
-      await respondToRaise(req, res, raiseMatch[1]);
-      return;
-    }
+
     const decisionMatch = DECISION_PATH.exec(path);
     if (req.method === "POST" && decisionMatch?.[1] !== undefined) {
       await respondToDecision(req, res, decisionMatch[1]);
       return;
     }
-    const claimMatch = CLAIM_PATH.exec(path);
-    if (req.method === "POST" && claimMatch?.[1] !== undefined) {
-      await respondToClaim(req, res, claimMatch[1]);
-      return;
-    }
-    const reportMatch = REPORT_PATH.exec(path);
-    if (req.method === "POST" && reportMatch?.[1] !== undefined) {
-      await respondToReport(req, res, reportMatch[1]);
-      return;
-    }
+
     if (!path.startsWith("/api/") && (req.method === "GET" || req.method === "HEAD")) {
       await serveStatic(res, deps.webRoot, path);
       return;
@@ -427,11 +517,5 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
     sendError(res, 404, "not-found", "Not found");
   };
 
-  return (req, res) => {
-    route(req, res).catch((error: unknown) => {
-      deps.reportError(error);
-      if (!res.headersSent) sendError(res, 500, "internal-error", "Internal error");
-      else res.end();
-    });
-  };
+  return handle(deps, route);
 };

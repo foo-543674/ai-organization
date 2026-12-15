@@ -9,6 +9,9 @@
 #   ./dev serve                 run the built server, published on 127.0.0.1:8787
 #   ./dev image                 ensure the dev image exists and print its reference
 #
+# Docker starts check push as root to probe and test agent users. Other checks run as the caller.
+# serve runs as root. The server user (root) owns data/, contexts/, agent-homes/ and run/.
+#
 # Environment:
 #   AIORG_CONTAINER_ENGINE  docker | podman (default: podman if found, else docker)
 #   AIORG_PUBLISH           extra ports to publish on 127.0.0.1, space separated
@@ -29,7 +32,7 @@ root=$(cd "$(dirname "$0")" && pwd -P)
 
 # --- usage -----------------------------------------------------------------------------------
 if [ "$#" -eq 0 ]; then
-  sed -n '2,20p' "$root/dev" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$root/dev" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 
@@ -47,16 +50,19 @@ fi
 # --- commands mapped to scripts ---------------------------------------------------------------
 publish=${AIORG_PUBLISH:-}
 extra_env=""
+root_command=no
 case $1 in
   check)
     [ "$#" -eq 2 ] || die "usage: ./dev check commit|push"
     case $2 in
-      commit | push) ;;
+      commit) ;;
+      push) root_command=push ;;
       *) die "usage: ./dev check commit|push" ;;
     esac
     set -- sh scripts/checks/"$2".sh
     ;;
   serve)
+    root_command=serve
     shift
     publish="8787 $publish"
     extra_env="HOST=0.0.0.0 PORT=8787"
@@ -159,15 +165,22 @@ run_in_image() {
   set -- "$@" --rm -i -v "$root:/work" -w "$wd" -e HOME=/tmp/home
   if [ -t 0 ] && [ -t 1 ]; then set -- "$@" -t; fi
   if [ "$engine" = docker ]; then
-    # Rootful docker: run as the caller so created files belong to the caller.
-    set -- "$@" --user "$(id -u):$(id -g)"
+    # Only the server and its push-gate tests switch UIDs. Install dependencies as the caller.
+    if [ "$root_command" != no ] && [ "${RUN_MODE:-run}" = exec ]; then
+      set -- "$@" --user 0:0
+      if [ "$root_command" = push ]; then
+        set -- "$@" -e "AIORG_CALLER=$(id -u):$(id -g)"
+      fi
+    else
+      set -- "$@" --user "$(id -u):$(id -g)"
+    fi
   fi
   # Rootless podman maps container root to the caller, so no --user there.
   for name in CI TERM; do
     if eval "[ -n \"\${$name+x}\" ]"; then set -- "$@" -e "$name"; fi
   done
   for name in $(env | sed -n 's/^\(AIORG_[A-Za-z0-9_]*\)=.*/\1/p'); do
-    [ "$name" = AIORG_IN_DEV_IMAGE ] && continue
+    case $name in AIORG_IN_DEV_IMAGE | AIORG_CALLER) continue ;; esac
     set -- "$@" -e "$name"
   done
   for kv in $extra_env; do set -- "$@" -e "$kv"; done

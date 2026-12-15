@@ -1,10 +1,17 @@
-import type { EscalationId, OrganizationId, TaskId } from "./ids.js";
+import type { RoleId } from "./role-id.js";
+import type { AgentId, EscalationId, OrganizationId, TaskId } from "./ids.js";
+export type VerifiedRecorder =
+  | { readonly kind: "owner" }
+  | { readonly kind: "agent"; readonly agentId: AgentId; readonly role: RoleId };
+
+export type RecordedBy = VerifiedRecorder | { readonly kind: "unverified" };
 
 declare const brand: unique symbol;
 
 export type EventId = string & { readonly [brand]: "EventId" };
 
 interface EventFacts {
+  readonly recordedBy: RecordedBy;
   readonly id: EventId;
   readonly organizationId: OrganizationId;
   readonly taskId: TaskId;
@@ -26,3 +33,7 @@ export type OrganizationEvent = EventFacts &
 export type EventKind = OrganizationEvent["kind"];
 
 export type EventOf<K extends EventKind> = Extract<OrganizationEvent, { kind: K }>;
+
+export type NewEventOf<K extends EventKind> = EventOf<K> & {
+  readonly recordedBy: VerifiedRecorder;
+};

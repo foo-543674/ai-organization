@@ -1,3 +1,4 @@
+import { recorderColumns } from "./sqlite-event-log.js";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   AnswerRejected,
@@ -14,7 +15,7 @@ import {
 } from "../../domain/escalation.js";
 import type { EscalationQuestion } from "../../domain/escalation-question.js";
 import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
-import type { EventOf } from "../../domain/organization-event.js";
+import type { NewEventOf } from "../../domain/organization-event.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import { inTransaction } from "./in-transaction.js";
 import { readTaskRow } from "./sqlite-task-repository.js";
@@ -86,12 +87,12 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
     "SELECT * FROM escalations WHERE organization_id = ? ORDER BY raised_at, rowid",
   );
   const insertEvent = db.prepare(
-    `INSERT INTO events (id, organization_id, task_id, escalation_id, kind, occurred_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO events (id, organization_id, task_id, escalation_id, kind, occurred_at, recorded_by_kind, recorded_by_agent, recorded_by_role)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const announce = (
     item: Escalation,
-    event: EventOf<"escalation-raised" | "decision-recorded">,
+    event: NewEventOf<"escalation-raised" | "decision-recorded">,
   ): void => {
     if (
       item.id !== event.escalationId ||
@@ -107,6 +108,7 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
       item.id,
       event.kind,
       event.occurredAt.getTime(),
+      ...recorderColumns(event.recordedBy),
     );
   };
 

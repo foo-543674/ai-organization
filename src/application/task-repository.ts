@@ -1,5 +1,5 @@
 import type { OrganizationId, TaskId } from "../domain/ids.js";
-import type { EventOf } from "../domain/organization-event.js";
+import type { NewEventOf } from "../domain/organization-event.js";
 import type { Result } from "../domain/result.js";
 import type {
   ClaimedTask,
@@ -16,7 +16,7 @@ export interface TaskRepository {
    * Stores a new task together with the event that announces it, atomically: either both are
    * recorded or neither is, so no task is left without a signal for the roles that act on it.
    */
-  open(task: UnclaimedTask, announcement: EventOf<"unclaimed-task-exists">): Promise<void>;
+  open(task: UnclaimedTask, announcement: NewEventOf<"unclaimed-task-exists">): Promise<void>;
   find(organizationId: OrganizationId, taskId: TaskId): Promise<Task | undefined>;
   /**
    * Persists a claim only if nobody claimed the task in the meantime. Atomic across processes:

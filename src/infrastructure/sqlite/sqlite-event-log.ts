@@ -1,7 +1,26 @@
+import { ROLE_IDS } from "../../domain/role.js";
+import type { AgentId } from "../../domain/ids.js";
+import type { VerifiedRecorder, RecordedBy } from "../../domain/organization-event.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { EventLog } from "../../application/event-log.js";
 import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId, OrganizationEvent } from "../../domain/organization-event.js";
+
+export const recorderColumns = (actor: VerifiedRecorder) => {
+  return actor.kind === "agent"
+    ? ([actor.kind, actor.agentId, actor.role] as const)
+    : ([actor.kind, null, null] as const);
+};
+
+const readRecorder = (row: Record<string, unknown>): RecordedBy => {
+  const kind = row["recorded_by_kind"];
+  if (kind === "owner" || kind === "unverified") return { kind };
+  const role = ROLE_IDS.find((value) => value === row["recorded_by_role"]);
+  const agentId = row["recorded_by_agent"];
+  if (kind === "agent" && role !== undefined && typeof agentId === "string")
+    return { kind, role, agentId: agentId as AgentId };
+  throw new Error("Invalid event recorder");
+};
 
 interface EventRow {
   readonly id: string;
@@ -20,8 +39,9 @@ const isEventRow = (row: Record<string, unknown>): row is Record<string, unknown
   typeof row["task_id"] === "string" &&
   typeof row["occurred_at"] === "number";
 
-const toEvent = (row: EventRow): OrganizationEvent => {
+const toEvent = (row: EventRow & Record<string, unknown>): OrganizationEvent => {
   const facts = {
+    recordedBy: readRecorder(row),
     id: row.id as EventId,
     organizationId: row.organization_id as OrganizationId,
     occurredAt: new Date(row.occurred_at),

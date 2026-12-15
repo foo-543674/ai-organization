@@ -1,5 +1,10 @@
+import {
+  authorizeAgentOperation,
+  type AgentIdentity,
+  type NotPermitted,
+} from "../domain/agent-identity.js";
 import type { Clock } from "../domain/clock.js";
-import type { AgentId, OrganizationId, TaskId } from "../domain/ids.js";
+import type { OrganizationId, TaskId } from "../domain/ids.js";
 import { err, type Result } from "../domain/result.js";
 import { claimTask, type ClaimedTask } from "../domain/task.js";
 import type { ClaimRejected, TaskRepository } from "./task-repository.js";
@@ -19,11 +24,16 @@ export const claimTaskForAgent =
   async (input: {
     readonly organizationId: OrganizationId;
     readonly taskId: TaskId;
-    readonly agentId: AgentId;
-  }): Promise<Result<ClaimedTask, ClaimRejected>> => {
+    readonly identity: AgentIdentity;
+  }): Promise<Result<ClaimedTask, ClaimRejected | NotPermitted>> => {
+    const permission = authorizeAgentOperation(input.identity, {
+      kind: "claim",
+      taskId: input.taskId,
+    });
+    if (!permission.ok) return permission;
     const task = await deps.tasks.find(input.organizationId, input.taskId);
     if (task === undefined) return err({ kind: "not-found" });
-    const claimed = claimTask(task, input.agentId, deps.clock.now());
+    const claimed = claimTask(task, input.identity.agentId, deps.clock.now());
     if (!claimed.ok) return claimed;
     return deps.tasks.recordClaim(claimed.value);
   };

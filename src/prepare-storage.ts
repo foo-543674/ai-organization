@@ -1,0 +1,42 @@
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkAgentIsolation } from "./infrastructure/agents/check-agent-isolation.js";
+import { ownerKey, privateDirectory } from "./infrastructure/config/owner-key.js";
+import { readConfig } from "./infrastructure/config/read-config.js";
+import { prepareContextDirectory } from "./infrastructure/context/file-context-store.js";
+import { openDatabase } from "./infrastructure/sqlite/open-database.js";
+
+// Both entry points must probe the actual files, including on the first startup.
+export const prepareStorage = async (mode: "serve" | "check") => {
+  const config = readConfig(process.env["AIORG_CONFIG"], {
+    cwd: process.cwd(),
+    cliBinDir: fileURLToPath(new URL("../../bin", import.meta.url)),
+  });
+  if (!config.ok) {
+    console.error(`AIORG_CONFIG is invalid: ${config.error.reason}`);
+    process.exit(1);
+  }
+  const dbPath = resolve(process.env["AIORG_DB_PATH"] ?? "data/aiorg.sqlite");
+  const dataDir = dirname(dbPath);
+  const keyFile = resolve(process.env["AIORG_OWNER_KEY_FILE"] ?? join(dataDir, "owner.key"));
+  privateDirectory(dataDir);
+  const key = ownerKey(keyFile);
+  const contexts = Object.values(config.value.contextDirs);
+  for (const dir of contexts) {
+    if (dir === dataDir || dir.startsWith(dataDir + "/"))
+      throw new Error("Context must be outside the database directory");
+    await prepareContextDirectory(dir);
+  }
+  const db = openDatabase(dbPath);
+  if (mode === "check" || Object.keys(config.value.agents).length > 0) {
+    const paths = { dbPath, keyFile, contexts };
+    const result = await checkAgentIsolation(config.value.agentUsers, paths);
+    if (!result.ok) {
+      db.close();
+      console.error("Agent isolation check failed", result.error);
+      process.exit(1);
+    }
+    if (mode === "check") console.log(result.value);
+  }
+  return { config, db, key, dataDir };
+};

@@ -1,3 +1,8 @@
+import {
+  authorizeAgentOperation,
+  type AgentIdentity,
+  type NotPermitted,
+} from "../domain/agent-identity.js";
 import type { Clock } from "../domain/clock.js";
 import {
   placeContextAddition,
@@ -6,7 +11,7 @@ import {
 } from "../domain/context-addition.js";
 import { parseContextLayerId, type InvalidContextLayer } from "../domain/context-layer.js";
 import { parseContextText, type InvalidContextText } from "../domain/context-text.js";
-import type { AgentId, EscalationId, OrganizationId } from "../domain/ids.js";
+import type { EscalationId, OrganizationId } from "../domain/ids.js";
 import { err, ok, type Result } from "../domain/result.js";
 import type {
   ContextAdditionIdIssuer,
@@ -33,10 +38,15 @@ export const addContext =
   async (input: {
     readonly organizationId: OrganizationId;
     readonly escalationId: EscalationId;
-    readonly agentId: AgentId;
+    readonly identity: AgentIdentity;
     readonly layer: string;
     readonly text: string;
-  }): Promise<Result<ContextAddition, Refusal>> => {
+  }): Promise<Result<ContextAddition, Refusal | NotPermitted>> => {
+    const permission = authorizeAgentOperation(input.identity, {
+      kind: "add-context",
+      escalationId: input.escalationId,
+    });
+    if (!permission.ok) return permission;
     const layer = parseContextLayerId(input.layer);
     if (!layer.ok) return layer;
     const text = parseContextText(input.text);
@@ -47,7 +57,7 @@ export const addContext =
     const result = placeContextAddition(escalation, {
       id: deps.additionIds.issue(),
       addedAt: deps.clock.now(),
-      addedBy: input.agentId,
+      addedBy: input.identity.agentId,
       layer: layer.value,
       text: text.value,
     });

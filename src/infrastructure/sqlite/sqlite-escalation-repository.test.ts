@@ -50,10 +50,16 @@ const raised = {
   organizationId: org,
   taskId: task.id,
   escalationId: open.id,
+  recordedBy: { kind: "agent", agentId: agent, role: "executor" } as const,
   occurredAt: at,
   kind: "escalation-raised" as const,
 };
-const recorded = { ...raised, kind: "decision-recorded" as const, id: "recorded" as EventId };
+const recorded = {
+  ...raised,
+  recordedBy: { kind: "owner" } as const,
+  kind: "decision-recorded" as const,
+  id: "recorded" as EventId,
+};
 
 const setup = async () => {
   const db = openDatabase(":memory:");
@@ -64,6 +70,7 @@ const setup = async () => {
     id: "new" as EventId,
     organizationId: org,
     taskId: task.id,
+    recordedBy: { kind: "owner" as const },
     occurredAt: at,
     kind: "unclaimed-task-exists",
   });

@@ -6,7 +6,7 @@ import type {
   OpenEscalation,
 } from "../domain/escalation.js";
 import type { EscalationId, OrganizationId } from "../domain/ids.js";
-import type { EventOf } from "../domain/organization-event.js";
+import type { NewEventOf } from "../domain/organization-event.js";
 import type { Result } from "../domain/result.js";
 
 export interface EscalationIdIssuer {
@@ -24,12 +24,12 @@ export type AnswerRejected = AlreadyAnswered | NotFound;
 export interface EscalationRepository {
   raise(
     escalation: OpenEscalation,
-    announcement: EventOf<"escalation-raised">,
+    announcement: NewEventOf<"escalation-raised">,
   ): Promise<Result<OpenEscalation, RaiseRejected>>;
   find(organizationId: OrganizationId, id: EscalationId): Promise<Escalation | undefined>;
   recordAnswer(
     answered: AnsweredEscalation,
-    announcement: EventOf<"decision-recorded">,
+    announcement: NewEventOf<"decision-recorded">,
   ): Promise<Result<AnsweredEscalation, AnswerRejected>>;
   list(organizationId: OrganizationId): Promise<readonly Escalation[]>;
 }

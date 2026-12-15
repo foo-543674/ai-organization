@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const raiseEscalationBody = z.object({ agentId: z.string(), question: z.string() });
+export const raiseEscalationBody = z.object({ question: z.string() });
 export const raiseEscalationResponse = z.object({ escalationId: z.string() });
 export type RaiseEscalationResponse = z.infer<typeof raiseEscalationResponse>;
 

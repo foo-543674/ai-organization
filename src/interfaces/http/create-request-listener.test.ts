@@ -1,3 +1,6 @@
+import type { AgentIdentity } from "../../domain/agent-identity.js";
+import type { AgentId } from "../../domain/ids.js";
+import { Agent } from "node:http";
 import { contextAdditionsResponse } from "../../contract/context-additions.js";
 import { fileContextStore } from "../../infrastructure/context/file-context-store.js";
 import { randomContextAdditionIdIssuer } from "../../infrastructure/ids/random-id-issuers.js";
@@ -15,8 +18,30 @@ import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "../../infrastructure/sqlite/open-database.js";
 import { sqliteTaskRepository } from "../../infrastructure/sqlite/sqlite-task-repository.js";
-import { createRequestListener } from "./create-request-listener.js";
+import { createOwnerListener, createAgentListener } from "./create-request-listener.js";
 import { BODY_LIMIT_BYTES } from "./read-json-body.js";
+let agentServer: Server;
+let socketPath: string;
+const executor = (name = "agent-a", target = "t-1"): AgentIdentity => ({
+  role: "executor",
+  agentId: name as AgentId,
+  trigger: { kind: "unclaimed-task-exists", eventId: "e" as EventId, taskId: target as TaskId },
+});
+const curator: AgentIdentity = {
+  role: "context-curator",
+  agentId: "c" as AgentId,
+  trigger: {
+    kind: "decision-recorded",
+    eventId: "d" as EventId,
+    taskId: "t-1" as TaskId,
+    escalationId: "q-1" as EscalationId,
+  },
+};
+let identity: AgentIdentity | undefined;
+let peerUid: number;
+let onLookup: () => void;
+
+const auth = { authorization: "Bearer secret" };
 
 let server: Server;
 let baseUrl: string;
@@ -34,33 +59,49 @@ beforeEach(async () => {
   let question = 0;
   let next = 0;
   allowedHosts = [];
-  server = createServer(
-    createRequestListener({
-      contextStore: fileContextStore({
-        organization: join(root, "organization"),
-        owner: join(root, "owner"),
-      }),
-      additions: sqliteContextAdditionRepository(db),
-      additionIds: randomContextAdditionIdIssuer,
-      tasks: sqliteTaskRepository(db),
-      escalations: sqliteEscalationRepository(db),
-      escalationIds: { issue: () => `q-${String(++question)}` as EscalationId },
-      ids: {
-        issue: () => {
-          next += 1;
-          return `t-${String(next)}` as TaskId;
-        },
-      },
-      eventIds: {
-        issue: () => `e-${String(++event)}` as EventId,
-      },
-      clock: { now: () => new Date("2026-12-14T00:00:00Z") },
-      organizationId: "org" as OrganizationId,
-      allowedHosts,
-      webRoot,
-      reportError: () => undefined,
+  const deps = {
+    contextStore: fileContextStore({
+      organization: join(root, "organization"),
+      owner: join(root, "owner"),
     }),
+    additions: sqliteContextAdditionRepository(db),
+    additionIds: randomContextAdditionIdIssuer,
+    tasks: sqliteTaskRepository(db),
+    escalations: sqliteEscalationRepository(db),
+    escalationIds: { issue: () => `q-${String(++question)}` as EscalationId },
+    ids: {
+      issue: () => {
+        next += 1;
+        return `t-${String(next)}` as TaskId;
+      },
+    },
+    eventIds: {
+      issue: () => `e-${String(++event)}` as EventId,
+    },
+    clock: { now: () => new Date("2026-12-14T00:00:00Z") },
+    organizationId: "org" as OrganizationId,
+    allowedHosts,
+    webRoot,
+    reportError: () => undefined,
+  };
+  server = createServer(createOwnerListener(deps, "secret"));
+  socketPath = join(root, "agent.sock");
+  identity = executor();
+  peerUid = 61000;
+  onLookup = () => undefined;
+  agentServer = createAgentListener(
+    deps,
+    () => {
+      onLookup();
+      return Promise.resolve({ uid: peerUid });
+    },
+    () => identity,
+    () => {
+      const captured = identity;
+      return () => captured;
+    },
   );
+  await new Promise<void>((resolve) => agentServer.listen(socketPath, resolve));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   allowedHosts.push(`127.0.0.1:${String(port)}`);
@@ -69,6 +110,11 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await new Promise<void>((resolve) =>
+    agentServer.close(() => {
+      resolve();
+    }),
+  );
+  await new Promise<void>((resolve) =>
     server.close(() => {
       resolve();
     }),
@@ -76,13 +122,78 @@ afterEach(async () => {
   rmSync(join(webRoot, ".."), { recursive: true, force: true });
 });
 
-const post = (path: string, body: unknown) =>
+const ownerPost = (path: string, body: unknown) =>
   fetch(`${baseUrl}${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { ...auth, "content-type": "application/json" },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
 
+const agentPost = (path: string, body: unknown, agent: Agent | false = false): Promise<Response> =>
+  new Promise((resolve, reject) => {
+    const req = request(
+      { path, socketPath, method: "POST", agent, headers: { "content-type": "application/json" } },
+      (res) => {
+        let text = "";
+        res.on("data", (chunk: Buffer) => {
+          text += chunk.toString();
+        });
+        res.on("end", () => {
+          resolve(new Response(text, { status: res.statusCode ?? 500 }));
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    req.end(JSON.stringify(body));
+  });
+const post = (
+  path: string,
+  body: unknown,
+  actor = path.endsWith("/context") ? curator : executor(),
+) => {
+  if (path === "/api/requests" || path.endsWith("/decision")) return ownerPost(path, body);
+  identity = actor;
+  return agentPost(path, body);
+};
+
+it("requires the owner credential and separates the listeners", async () => {
+  for (const authorization of ["", "Bearer wrong!", "Bearer short"]) {
+    const res = await fetch(baseUrl + "/api/work-board", { headers: { authorization } });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ error: { code: "unauthorized" } });
+  }
+  expect((await ownerPost("/api/tasks/t-1/claim", {})).status).toBe(404);
+  expect((await agentPost("/api/requests", {})).status).toBe(404);
+});
+it("rejects an unknown run and out-of-scope targets", async () => {
+  identity = undefined;
+  expect((await agentPost("/api/tasks/t-1/claim", {})).status).toBe(403);
+  identity = executor();
+  expect((await agentPost("/api/tasks/t-2/claim", {})).status).toBe(403);
+});
+it("rejects root even when a resolver would accept it", async () => {
+  peerUid = 0;
+  expect((await agentPost("/api/tasks/t-1/claim", {})).status).toBe(403);
+});
+it("binds the connection before the peer lookup completes", async () => {
+  onLookup = () => {
+    identity = executor("new");
+  };
+  expect((await agentPost("/api/tasks/t-1/claim", {})).status).toBe(403);
+});
+it("ignores forged ids and rejects a reassigned uid on keep-alive", async () => {
+  await ownerPost("/api/requests", { text: "test" });
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  try {
+    const claim = await agentPost("/api/tasks/t-1/claim", { agentId: "other" }, agent);
+    expect(await claim.json()).toMatchObject({ claimedBy: "agent-a" });
+    identity = executor("other");
+    expect((await agentPost("/api/tasks/t-1/report", { artifact: "x" }, agent)).status).toBe(403);
+  } finally {
+    agent.destroy();
+  }
+});
 // fetch normalizes "..", so a raw request is needed to send a traversal path as-is.
 const rawGet = (path: string): Promise<{ status: number; body: string }> =>
   new Promise((resolve, reject) => {
@@ -104,7 +215,9 @@ describe("owner entry point over HTTP", () => {
     expect(created.status).toBe(201);
     expect(await created.json()).toEqual({ taskId: "t-1" });
 
-    const board = workBoardResponse.parse(await (await fetch(`${baseUrl}/api/work-board`)).json());
+    const board = workBoardResponse.parse(
+      await (await fetch(`${baseUrl}/api/work-board`, { headers: auth })).json(),
+    );
     expect(board.tasks).toEqual([
       {
         id: "t-1",
@@ -117,29 +230,32 @@ describe("owner entry point over HTTP", () => {
 
   it("shows which agent is working on a claimed task", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    const claimed = await post("/api/tasks/t-1/claim", { agentId: "agent-a" });
+    const claimed = await post("/api/tasks/t-1/claim", {});
     expect(claimed.status).toBe(200);
-    const board = workBoardResponse.parse(await (await fetch(`${baseUrl}/api/work-board`)).json());
+    const board = workBoardResponse.parse(
+      await (await fetch(`${baseUrl}/api/work-board`, { headers: auth })).json(),
+    );
     expect(board.tasks[0]).toMatchObject({ state: "claimed", claimedBy: "agent-a" });
   });
 
   it("answers 409 when a second agent claims the same task", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    await post("/api/tasks/t-1/claim", { agentId: "agent-a" });
-    const second = await post("/api/tasks/t-1/claim", { agentId: "agent-b" });
+    await post("/api/tasks/t-1/claim", {});
+    const second = await post("/api/tasks/t-1/claim", {}, executor("agent-b"));
     expect(second.status).toBe(409);
     expect(await second.json()).toMatchObject({ error: { code: "already-claimed" } });
   });
 
   it("shows the artifact once the claiming agent reports the result", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    await post("/api/tasks/t-1/claim", { agentId: "agent-a" });
+    await post("/api/tasks/t-1/claim", {});
     const reported = await post("/api/tasks/t-1/report", {
-      agentId: "agent-a",
       artifact: "集めた資料の一覧",
     });
     expect(reported.status).toBe(200);
-    const board = workBoardResponse.parse(await (await fetch(`${baseUrl}/api/work-board`)).json());
+    const board = workBoardResponse.parse(
+      await (await fetch(`${baseUrl}/api/work-board`, { headers: auth })).json(),
+    );
     expect(board.tasks[0]).toMatchObject({
       state: "completed",
       claimedBy: "agent-a",
@@ -150,39 +266,43 @@ describe("owner entry point over HTTP", () => {
 
   it("answers 409 not-claimed when reporting a task nobody claimed", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    const response = await post("/api/tasks/t-1/report", { agentId: "agent-a", artifact: "x" });
+    const response = await post("/api/tasks/t-1/report", { artifact: "x" });
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: { code: "not-claimed" } });
   });
 
   it("answers 409 when another agent reports the result of a claimed task", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    await post("/api/tasks/t-1/claim", { agentId: "agent-a" });
-    const response = await post("/api/tasks/t-1/report", { agentId: "agent-b", artifact: "x" });
+    await post("/api/tasks/t-1/claim", {});
+    const response = await post("/api/tasks/t-1/report", { artifact: "x" }, executor("agent-b"));
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: { code: "claimed-by-another-agent" } });
   });
 
   it("answers 409 when the result is reported twice", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    await post("/api/tasks/t-1/claim", { agentId: "agent-a" });
-    await post("/api/tasks/t-1/report", { agentId: "agent-a", artifact: "x" });
-    const again = await post("/api/tasks/t-1/report", { agentId: "agent-a", artifact: "y" });
+    await post("/api/tasks/t-1/claim", {});
+    await post("/api/tasks/t-1/report", { artifact: "x" });
+    const again = await post("/api/tasks/t-1/report", { artifact: "y" });
     expect(again.status).toBe(409);
     expect(await again.json()).toMatchObject({ error: { code: "already-completed" } });
   });
 
   it("answers 400 for an empty artifact and 404 for an unknown task", async () => {
     await post("/api/requests", { text: "資料を集めて" });
-    await post("/api/tasks/t-1/claim", { agentId: "agent-a" });
-    const empty = await post("/api/tasks/t-1/report", { agentId: "agent-a", artifact: "  " });
+    await post("/api/tasks/t-1/claim", {});
+    const empty = await post("/api/tasks/t-1/report", { artifact: "  " });
     expect(empty.status).toBe(400);
-    const missing = await post("/api/tasks/missing/report", { agentId: "agent-a", artifact: "x" });
+    const missing = await post(
+      "/api/tasks/missing/report",
+      { artifact: "x" },
+      executor("a", "missing"),
+    );
     expect(missing.status).toBe(404);
   });
 
   it("answers 404 when claiming an unknown task", async () => {
-    const response = await post("/api/tasks/missing/claim", { agentId: "agent-a" });
+    const response = await post("/api/tasks/missing/claim", {}, executor("a", "missing"));
     expect(response.status).toBe(404);
   });
 
@@ -213,14 +333,14 @@ describe("owner entry point over HTTP", () => {
   });
 
   it("answers 404 rather than 500 for a malformed escape in the task id", async () => {
-    const response = await post("/api/tasks/%E0%A4%A/claim", { agentId: "agent-a" });
+    const response = await post("/api/tasks/%E0%A4%A/claim", {});
     expect(response.status).toBe(404);
   });
 
   it("refuses a POST that is not JSON, so browsers cannot send it without a preflight", async () => {
     const response = await fetch(`${baseUrl}/api/requests`, {
       method: "POST",
-      headers: { "content-type": "text/plain" },
+      headers: { ...auth, "content-type": "text/plain" },
       body: JSON.stringify({ text: "外から" }),
     });
     expect(response.status).toBe(415);
@@ -229,7 +349,7 @@ describe("owner entry point over HTTP", () => {
   it("refuses requests from another origin", async () => {
     const response = await fetch(`${baseUrl}/api/requests`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: "http://evil.example" },
+      headers: { ...auth, "content-type": "application/json", origin: "http://evil.example" },
       body: JSON.stringify({ text: "外から" }),
     });
     expect(response.status).toBe(403);
@@ -262,28 +382,25 @@ describe("owner entry point over HTTP", () => {
 describe("escalations over HTTP", () => {
   const path = "/api/tasks/t-1/escalations";
   const decision = "/api/escalations/q-1/decision";
-  const body = { agentId: "a", question: " which? " };
+  const body = { question: " which? " };
   const answer = { judgment: "A", reason: "fast" };
   const list = async () =>
-    escalationsResponse.parse(await (await fetch(`${baseUrl}/api/escalations`)).json()).escalations;
+    escalationsResponse.parse(
+      await (await fetch(`${baseUrl}/api/escalations`, { headers: auth })).json(),
+    ).escalations;
 
   it("only accepts valid additions after a decision and keeps task context local", async () => {
     const url = "/api/escalations/q-1/context";
-    const entry = { agentId: "c", layer: "one-off", text: " note " };
+    const entry = { layer: "one-off", text: " note " };
     expect((await post(url, entry)).status).toBe(404);
     await post("/api/requests", { text: "compare\noptions" });
-    await post("/api/tasks/t-1/claim", { agentId: "a" });
+    await post("/api/tasks/t-1/claim", {});
     await post(path, { ...body, question: "which\r\none?" });
     const refused = await post(url, entry);
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ error: { code: "decision-not-recorded" } });
     await post(decision, { judgment: "pick\nA", reason: "very\rfast" });
-    for (const invalid of [
-      { layer: "../x" },
-      { text: " " },
-      { text: "x".repeat(20_001) },
-      { agentId: "/" },
-    ]) {
+    for (const invalid of [{ layer: "../x" }, { text: " " }, { text: "x".repeat(20_001) }]) {
       expect((await post(url, { ...entry, ...invalid })).status).toBe(400);
     }
     const saved = await post(url, entry);
@@ -298,7 +415,7 @@ describe("escalations over HTTP", () => {
     for (const layer of ["purpose-context", "situational-way-of-thinking"]) {
       expect((await post(url, { ...entry, layer })).status).toBe(201);
     }
-    const result = await fetch(`${baseUrl}/api/context-additions`);
+    const result = await fetch(`${baseUrl}/api/context-additions`, { headers: auth });
     const rows = contextAdditionsResponse.parse(await result.json()).contextAdditions;
     const appended = "## 2026-12-14T00:00:00.000Z\n\nnote\n\n";
     expect(rows).toMatchObject([
@@ -326,9 +443,9 @@ describe("escalations over HTTP", () => {
       const result = await post(path, body);
       expect(result.status).toBe(409);
       expect(await result.json()).toMatchObject({ error: { code } });
-      if (code === "not-claimed") await post("/api/tasks/t-1/claim", { agentId: "b" });
+      if (code === "not-claimed") await post("/api/tasks/t-1/claim", {}, executor("b"));
       if (code === "claimed-by-another-agent") {
-        await post("/api/tasks/t-1/report", { agentId: "b", artifact: "done" });
+        await post("/api/tasks/t-1/report", { artifact: "done" }, executor("b"));
       }
     }
     expect(await list()).toEqual([]);
@@ -337,7 +454,7 @@ describe("escalations over HTTP", () => {
   it("lists open questions first and records the owner's answer once", async () => {
     expect((await post(decision, answer)).status).toBe(404);
     await post("/api/requests", { text: "compare" });
-    await post("/api/tasks/t-1/claim", { agentId: "a" });
+    await post("/api/tasks/t-1/claim", {});
     expect((await post(path, { ...body, question: " " })).status).toBe(400);
     const result = await post(path, body);
     expect(result.status).toBe(201);
@@ -349,7 +466,7 @@ describe("escalations over HTTP", () => {
     expect(response.status).toBe(200);
     const rows = await list();
     expect(rows).toMatchObject([
-      { id: "q-2", state: "open", taskRequest: "compare", question: "which?", raisedBy: "a" },
+      { id: "q-2", state: "open", taskRequest: "compare", question: "which?", raisedBy: "agent-a" },
       { id: "q-1", state: "answered", ...answer },
     ]);
     expect(await response.json()).toEqual(rows[1]);

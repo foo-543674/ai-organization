@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { AgentIdentity } from "../../domain/agent-identity.js";
 import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { claimTaskForAgent } from "../../application/claim-task.js";
@@ -24,15 +25,22 @@ const announce = (repo: TaskRepository, opened: UnclaimedTask) =>
   repo.open(opened, {
     id: `e-${opened.id}` as EventId,
     organizationId: opened.organizationId,
+    recordedBy: { kind: "owner" as const },
     occurredAt: opened.createdAt,
     kind: "unclaimed-task-exists",
     taskId: opened.id,
   });
+/** The identity of an executor started for the task (authorization lets it act only on it). */
+const executorOn = (id: string, agentId: AgentId): AgentIdentity => ({
+  role: "executor",
+  agentId,
+  trigger: { kind: "unclaimed-task-exists", eventId: `e-${id}` as EventId, taskId: id as TaskId },
+});
 const claimOn = (repo: TaskRepository, id: string, agentId: AgentId, organizationId = org) =>
   claimTaskForAgent({ tasks: repo, clock: { now: () => at } })({
     organizationId,
     taskId: id as TaskId,
-    agentId,
+    identity: executorOn(id, agentId),
   });
 
 const tempDirs: string[] = [];
@@ -151,6 +159,7 @@ describe("sqliteTaskRepository", () => {
       repo.open(second, {
         id: "e-t-1" as EventId,
         organizationId: org,
+        recordedBy: { kind: "owner" as const },
         occurredAt: second.createdAt,
         kind: "unclaimed-task-exists",
         taskId: second.id,
@@ -166,7 +175,7 @@ const reportOn = (repo: TaskRepository, agentId: AgentId) =>
   reportTaskResult({ tasks: repo, clock: { now: () => done } })({
     organizationId: org,
     taskId: "t-1" as TaskId,
-    agentId,
+    identity: executorOn("t-1", agentId),
     artifact,
   });
 

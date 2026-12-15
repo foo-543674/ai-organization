@@ -1,8 +1,9 @@
+import { recorderColumns } from "./sqlite-event-log.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { TaskRepository } from "../../application/task-repository.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
-import type { EventOf } from "../../domain/organization-event.js";
+import type { NewEventOf } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
@@ -86,7 +87,7 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
     "INSERT INTO tasks (id, organization_id, request, created_at) VALUES (?, ?, ?, ?)",
   );
   const insertEvent = db.prepare(
-    "INSERT INTO events (id, organization_id, kind, task_id, occurred_at) VALUES (?, ?, ?, ?, ?)",
+    "INSERT INTO events (id, organization_id, kind, task_id, occurred_at, recorded_by_kind, recorded_by_agent, recorded_by_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   );
   const claim = db.prepare(
     "UPDATE tasks SET claimed_by = ?, claimed_at = ? " +
@@ -104,7 +105,7 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
     readTaskRow(findById.get(organizationId, taskId));
 
   return {
-    open: (task: UnclaimedTask, announcement: EventOf<"unclaimed-task-exists">): Promise<void> =>
+    open: (task: UnclaimedTask, announcement: NewEventOf<"unclaimed-task-exists">): Promise<void> =>
       runAsPromise(() => {
         inTransaction(db, () => {
           insert.run(task.id, task.organizationId, task.request, task.createdAt.getTime());
@@ -114,6 +115,7 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
             announcement.kind,
             announcement.taskId,
             announcement.occurredAt.getTime(),
+            ...recorderColumns(announcement.recordedBy),
           );
         });
       }),

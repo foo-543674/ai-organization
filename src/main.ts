@@ -1,13 +1,18 @@
+import { lstatSync } from "node:fs";
+import { chmod, mkdir, unlink } from "node:fs/promises";
+import { once } from "node:events";
+import { dirname, resolve } from "node:path";
+import { agentUserPool } from "./infrastructure/agents/agent-user-pool.js";
+import { prepareStorage } from "./prepare-storage.js";
+import { readPeerCredentials } from "./infrastructure/peer-credentials/read-peer-credentials.js";
 import { fileContextStore } from "./infrastructure/context/file-context-store.js";
 import { sqliteContextAdditionRepository } from "./infrastructure/sqlite/sqlite-context-addition-repository.js";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+
 import { dispatchEvents } from "./application/dispatch-events.js";
 import { parseOrganizationId } from "./domain/ids.js";
 import { commandAgentLauncher } from "./infrastructure/agents/command-agent-launcher.js";
 import { systemClock } from "./infrastructure/clock/system-clock.js";
-import { readConfig } from "./infrastructure/config/read-config.js";
 import {
   randomAgentIdIssuer,
   randomContextAdditionIdIssuer,
@@ -15,35 +20,40 @@ import {
   randomEventIdIssuer,
   randomTaskIdIssuer,
 } from "./infrastructure/ids/random-id-issuers.js";
-import { openDatabase } from "./infrastructure/sqlite/open-database.js";
 import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./infrastructure/sqlite/sqlite-event-log.js";
 import { sqliteTaskRepository } from "./infrastructure/sqlite/sqlite-task-repository.js";
-import { createRequestListener } from "./interfaces/http/create-request-listener.js";
+import {
+  createOwnerListener,
+  createAgentListener,
+} from "./interfaces/http/create-request-listener.js";
 
 // Composition root: reads the environment and the config file, and wires infrastructure into
 // the use cases. NOTE: provisional — one organization per process (one box per Organization,
 // ADR 0002).
 const host = process.env["HOST"] ?? "127.0.0.1";
 const port = Number(process.env["PORT"] ?? "8787");
-const dbPath = process.env["AIORG_DB_PATH"] ?? "data/aiorg.sqlite";
 const organization = parseOrganizationId(process.env["AIORG_ORGANIZATION_ID"] ?? "default");
 if (!organization.ok) {
   console.error("AIORG_ORGANIZATION_ID is not a valid id");
   process.exit(1);
 }
-const config = readConfig(process.env["AIORG_CONFIG"], {
-  cwd: process.cwd(),
-  // dist/server/main.js -> <app root>/bin
-  cliBinDir: fileURLToPath(new URL("../../bin", import.meta.url)),
-});
-if (!config.ok) {
-  console.error(`AIORG_CONFIG is invalid: ${config.error.reason}`);
-  process.exit(1);
+const { config, db, key, dataDir } = await prepareStorage("serve");
+const apiSocket = resolve(process.env["AIORG_AGENT_SOCKET"] ?? "run/agent.sock");
+const runDir = dirname(apiSocket);
+if (runDir === dataDir || config.value.agentUsers.homes === dataDir)
+  throw new Error("Database directory must be private");
+const created = await mkdir(runDir, { recursive: true, mode: 0o755 });
+const info = lstatSync(runDir);
+if (!info.isDirectory() || info.uid !== process.geteuid?.() || (info.mode & 0o022) !== 0)
+  throw new Error("Unsafe socket directory");
+if (created !== undefined || runDir === resolve("run")) await chmod(runDir, 0o755);
+const stale = lstatSync(apiSocket, { throwIfNoEntry: false });
+if (stale) {
+  if (!stale.isSocket()) throw new Error("Agent socket path is occupied");
+  await unlink(apiSocket);
 }
-const agentApiUrl = process.env["AIORG_AGENT_API_URL"] ?? `http://127.0.0.1:${String(port)}`;
 
-const db = openDatabase(dbPath);
 const escalations = sqliteEscalationRepository(db);
 const tasks = sqliteTaskRepository(db);
 const reportError = (error: unknown): void => {
@@ -54,7 +64,12 @@ const agents = commandAgentLauncher({
   agents: config.value.agents,
   contextDirs: config.value.contextDirs,
   cliBinDir: config.value.cliBinDir,
-  apiUrl: agentApiUrl,
+  apiSocket,
+  pool: agentUserPool(config.value.agentUsers, {
+    quarantine: (uid, error) => {
+      console.error("Quarantined agent uid", uid, error);
+    },
+  }),
   hostEnv: process.env,
 });
 const dispatch = dispatchEvents({
@@ -77,27 +92,38 @@ const dispatch = dispatchEvents({
   reportError,
 });
 
-const server = createServer(
-  createRequestListener({
-    tasks,
-    escalations,
-    contextStore: fileContextStore(config.value.contextDirs),
-    additions: sqliteContextAdditionRepository(db),
-    additionIds: randomContextAdditionIdIssuer,
-    escalationIds: randomEscalationIdIssuer,
-    ids: randomTaskIdIssuer,
-    eventIds: randomEventIdIssuer,
-    clock: systemClock,
-    organizationId: organization.value,
-    allowedHosts: [
-      `127.0.0.1:${String(port)}`,
-      `localhost:${String(port)}`,
-      ...(process.env["AIORG_ALLOWED_HOSTS"]?.split(",").filter((host) => host !== "") ?? []),
-    ],
-    webRoot: resolve("dist/web"),
-    reportError,
-  }),
+const deps = {
+  tasks,
+  escalations,
+  contextStore: fileContextStore(config.value.contextDirs),
+  additions: sqliteContextAdditionRepository(db),
+  additionIds: randomContextAdditionIdIssuer,
+  escalationIds: randomEscalationIdIssuer,
+  ids: randomTaskIdIssuer,
+  eventIds: randomEventIdIssuer,
+  clock: systemClock,
+  organizationId: organization.value,
+  allowedHosts: [
+    `127.0.0.1:${String(port)}`,
+    `localhost:${String(port)}`,
+    ...(process.env["AIORG_ALLOWED_HOSTS"]?.split(",").filter((host) => host !== "") ?? []),
+  ],
+  webRoot: resolve("dist/web"),
+  reportError,
+};
+const server = createServer(createOwnerListener(deps, key));
+const agentServer = createAgentListener(
+  deps,
+  readPeerCredentials,
+  (uid) => agents.identify(uid),
+  () => agents.snapshot(),
 );
+agentServer.listen(apiSocket);
+await once(agentServer, "listening");
+await chmod(apiSocket, 0o666);
+server.listen(port, host);
+await once(server, "listening");
+console.log(`ai-organization listening on http://${host}:${String(port)}`);
 
 // The dispatcher polls the event table. Ticks never overlap; agent runs continue in the
 // background and are stopped on shutdown.
@@ -112,21 +138,24 @@ const dispatchTimer = setInterval(() => {
     });
 }, config.value.dispatchIntervalMs);
 
-server.listen(port, host, () => {
-  console.log(`ai-organization listening on http://${host}:${String(port)}`);
-});
-
 let shuttingDown = false;
 const shutdown = (): void => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(dispatchTimer);
-  void agents.terminateAll().finally(() => {
-    server.close(() => {
+  // Closing a Node Unix server also unlinks its socket.
+  void Promise.all([
+    agents.terminateAll(),
+    server[Symbol.asyncDispose](),
+    agentServer[Symbol.asyncDispose](),
+  ])
+    .then(() => {
       db.close();
-      process.exit(0);
+    })
+    .catch((error: unknown) => {
+      reportError(error);
+      process.exitCode = 1;
     });
-  });
 };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

@@ -1,3 +1,5 @@
+import type { AgentIdentity } from "../../domain/agent-identity.js";
+import type { AgentUser, AgentUserPool } from "./agent-user-pool.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { delimiter } from "node:path";
@@ -18,14 +20,16 @@ export interface CommandAgentLauncherOptions {
   readonly agents: Readonly<Partial<Record<RoleId, AgentCommand>>>;
   /** Directory holding the `aiorg` command; put first on the agent's PATH. */
   readonly cliBinDir: string;
-  /** Base URL of this server's HTTP API, as the agent reaches it. */
-  readonly apiUrl: string;
+  readonly apiSocket: string;
+  readonly pool: AgentUserPool;
   /** The server's environment. Only names an agent's `passEnv` lists are copied from it. */
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
 }
 
 /** Starts agents and stops the ones still running. */
 export interface CommandAgentLauncher extends AgentLauncher {
+  snapshot(): (uid: number) => AgentIdentity | undefined;
+  identify(uid: number): AgentIdentity | undefined;
   /** Sends SIGTERM to every running agent and waits until they exit (SIGKILL after a grace). */
   terminateAll(): Promise<void>;
 }
@@ -63,8 +67,7 @@ const groupExists = (child: ChildProcess): boolean => {
 const stopGroup = (child: ChildProcess): (() => void) => {
   signalGroup(child, "SIGTERM");
   const kill = setTimeout(() => {
-    if (!groupExists(child)) return;
-    signalGroup(child, "SIGKILL");
+    if (groupExists(child)) signalGroup(child, "SIGKILL");
     child.stdout?.destroy();
     child.stderr?.destroy();
   }, KILL_GRACE_MS);
@@ -155,6 +158,7 @@ const environmentFor = (
   const env: Record<string, string> = {};
   for (const name of agent.passEnv) {
     if (
+      name === "AIORG_API_URL" ||
       name === "AIORG_ESCALATION_ID" ||
       name === "AIORG_CONTEXT_ORGANIZATION_DIR" ||
       name === "AIORG_CONTEXT_OWNER_DIR"
@@ -167,7 +171,7 @@ const environmentFor = (
   env["PATH"] = [options.cliBinDir, env["PATH"] ?? FALLBACK_PATH].join(delimiter);
   env["AIORG_CONTEXT_ORGANIZATION_DIR"] = options.contextDirs.organization;
   env["AIORG_CONTEXT_OWNER_DIR"] = options.contextDirs.owner;
-  env["AIORG_API_URL"] = options.apiUrl;
+  env["AIORG_API_SOCKET"] = options.apiSocket;
   env["AIORG_ROLE"] = assignment.role;
   env["AIORG_AGENT_ID"] = assignment.agentId;
   env["AIORG_EVENT_ID"] = assignment.event.id;
@@ -188,14 +192,21 @@ export const commandAgentLauncher = (
 ): CommandAgentLauncher => {
   const running = new Set<ChildProcess>();
 
-  const launch = (assignment: AgentAssignment): Promise<AgentRunOutcome> => {
-    const agent = options.agents[assignment.role];
-    if (agent === undefined) return Promise.resolve({ kind: "not-configured" });
+  const identities = new Map<number, AgentIdentity>();
+  const runs = new Set<Promise<AgentRunOutcome>>();
+  let stopping = false;
+  const start = (
+    assignment: AgentAssignment,
+    agent: AgentCommand,
+    { uid, home }: AgentUser,
+  ): Promise<AgentRunOutcome> => {
     const [program, ...args] = agent.argv;
     return new Promise<AgentRunOutcome>((resolve) => {
       const child = spawn(program, args, {
-        cwd: agent.cwd,
-        env: environmentFor(agent, assignment, options),
+        uid,
+        gid: uid,
+        cwd: agent.cwd ?? home,
+        env: { ...environmentFor(agent, assignment, options), HOME: home, TMPDIR: home },
         shell: false,
         // Own process group, so a timeout or shutdown can stop the agent's subprocesses too.
         // NOTE: if the server itself is killed with SIGKILL, running agents are not stopped.
@@ -218,6 +229,7 @@ export const commandAgentLauncher = (
       let leaderExit: number | null = null;
       const timer = setTimeout(() => {
         timedOut = true;
+        identities.delete(uid);
         cancelKills.push(stopGroup(child));
       }, agent.timeoutMs);
       child.on("error", (error) => {
@@ -228,6 +240,7 @@ export const commandAgentLauncher = (
       // The run ends when the agent (the group leader) exits; whatever it left behind in its
       // group is stopped so the pipes close and "close" follows.
       child.on("exit", (exitCode) => {
+        identities.delete(uid);
         leaderExit = exitCode;
         cancelKills.push(stopGroup(child));
       });
@@ -250,18 +263,45 @@ export const commandAgentLauncher = (
     });
   };
 
-  const terminateAll = async (): Promise<void> => {
-    const exits = [...running].map(
-      (child) =>
-        new Promise<void>((resolve) => {
-          child.once("close", () => {
-            resolve();
-          });
-          stopGroup(child);
-        }),
-    );
-    await Promise.all(exits);
+  const run = async (assignment: AgentAssignment): Promise<AgentRunOutcome> => {
+    const agent = options.agents[assignment.role];
+    if (!agent) return { kind: "not-configured" };
+    const user = await options.pool.acquire();
+    try {
+      if (stopping) return { kind: "failed-to-start", reason: "Launcher stopped" };
+      const { agentId, role, event } = assignment;
+      const facts = { taskId: event.taskId, eventId: event.id };
+      const trigger =
+        event.kind === "unclaimed-task-exists"
+          ? { ...facts, kind: event.kind }
+          : { ...facts, kind: event.kind, escalationId: event.escalationId };
+      identities.set(user.uid, { agentId, role, trigger });
+      return await start(assignment, agent, user);
+    } finally {
+      identities.delete(user.uid);
+      await options.pool.release(user.uid);
+    }
   };
-
-  return { launch, terminateAll };
+  const launch = (assignment: AgentAssignment) => {
+    const pending = run(assignment).finally(() => {
+      runs.delete(pending);
+    });
+    runs.add(pending);
+    return pending;
+  };
+  const terminateAll = async (): Promise<void> => {
+    stopping = true;
+    identities.clear();
+    for (const child of running) stopGroup(child);
+    await Promise.allSettled([...runs]);
+  };
+  return {
+    launch,
+    terminateAll,
+    identify: (uid) => identities.get(uid),
+    snapshot: () => {
+      const active = new Map(identities);
+      return (uid) => active.get(uid);
+    },
+  };
 };

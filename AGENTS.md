@@ -309,6 +309,7 @@ subject / body / trailer すべて英語のみ。
 | ビルド                                                                                      | `./dev pnpm run build`                                                                                           |
 | サーバーを起動 (ビルド済みのものを 127.0.0.1:8787 で)                                       | `./dev serve`                                                                                                    |
 | 仮のエージェントで 1 周を動かす (ビルド済みのサーバーと配り役)                              | `AIORG_CONFIG=config/fake-agents.example.json ./dev serve`                                                       |
+| 画面を開く (オーナーの口は鍵を求める。ADR 0003)                                             | `http://127.0.0.1:8787/#key=<data/owner.key の中身>` をブラウザで開く                                            |
 | 依存を足す                                                                                  | `./dev pnpm add <pkg>` (開発用は `-D`)                                                                           |
 | 依存の監査                                                                                  | `./dev pnpm audit --audit-level high`                                                                            |
 | レビュー台帳                                                                                | `scripts/review/ledger <subcommand>` (ホストの git と POSIX シェルで動く。使い方は `scripts/review/ledger help`) |

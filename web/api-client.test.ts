@@ -47,3 +47,17 @@ describe("createApiClient", () => {
     expect(await api.submitRequest("")).toEqual({ ok: false, message: "空です" });
   });
 });
+
+it.each(["secret", undefined])("sends bearer credentials only when supplied (%s)", async (key) => {
+  const seen: Headers[] = [];
+  const api = createApiClient((_, init) => {
+    seen.push(new Headers(init?.headers));
+    return Promise.resolve(new Response("{}"));
+  }, key);
+  await api.fetchWorkBoard();
+  await api.submitRequest("test");
+  expect(seen.map((h) => h.get("authorization"))).toEqual(
+    key ? ["Bearer secret", "Bearer secret"] : [null, null],
+  );
+  expect(seen[1]?.get("content-type")).toBe("application/json");
+});

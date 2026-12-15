@@ -8,34 +8,65 @@ step() {
 
 here=$(dirname "$0")
 
+as_caller() {
+  if [ -n "${AIORG_CALLER:-}" ] && [ "$(id -u)" = 0 ]; then
+    setpriv --reuid="${AIORG_CALLER%:*}" --regid="${AIORG_CALLER#*:}" --clear-groups "$@"
+  else
+    "$@"
+  fi
+}
+
 # DO NOT REMOVE OR WEAKEN: the push gate includes everything the commit gate checks.
-sh "$here/commit.sh"
+as_caller sh "$here/commit.sh"
+
+# DO NOT REMOVE OR WEAKEN: CI must never skip agent-user integration tests.
+AIORG_AGENT_USERS=$(sh "$here/agent-users.sh")
+case $AIORG_AGENT_USERS in
+  available) ;;
+  unavailable)
+    if [ -n "${CI:-}" ]; then
+      echo "CI requires root with CAP_SETUID, CAP_SETGID, CAP_KILL and uids 61000-61003 mapped" >&2
+      exit 1
+    fi
+    printf '\n*** SKIPPED: agent-user integration tests (need root with CAP_SETUID/SETGID and uids 61000-61003 mapped); CI runs them ***\n\n' >&2
+    ;;
+  *) echo "Invalid agent-user availability result" >&2; exit 1 ;;
+esac
+export AIORG_AGENT_USERS
 
 # DO NOT REMOVE OR WEAKEN: tests, architecture tests and the build are the push gate (AGENTS.md).
 step "tests (vitest)"
-pnpm exec vitest run
+as_caller pnpm exec vitest run --exclude 'tests/integration/**'
+
+step "agent-user integration tests (vitest)"
+as_caller mkdir -p .cache
+if [ "$AIORG_AGENT_USERS" = available ]; then
+  pnpm exec vitest run tests/integration --no-cache --no-fs-module-cache
+else
+  as_caller pnpm exec vitest run tests/integration
+fi
 
 step "architecture tests (dependency-cruiser)"
-pnpm exec depcruise src web --config .dependency-cruiser.cjs
+as_caller pnpm exec depcruise src web --config .dependency-cruiser.cjs
 
 step "build (server)"
-pnpm exec tsc -p tsconfig.build.json
+as_caller pnpm exec tsc -p tsconfig.build.json
 
 step "build (web)"
-pnpm exec vite build
+as_caller pnpm exec vite build
 
 step "shell lint (shellcheck)"
-shellcheck dev .githooks/pre-commit .githooks/pre-push .claude/hooks/review-gate.sh \
+as_caller shellcheck dev .githooks/pre-commit .githooks/pre-push .claude/hooks/review-gate.sh \
   scripts/checks/*.sh scripts/review/ledger scripts/review/tests/*.sh scripts/push/check-business-terms \
   scripts/acceptance/*.sh scripts/acceptance/tests/*.sh \
-  bin/aiorg scripts/agents/*.sh
+  bin/aiorg bin/aiorg-check-isolation scripts/agents/*.sh tests/integration/agents/*.sh
 
 # DO NOT REMOVE OR WEAKEN: these tests prove the review gate and the remote verifier still
 # refuse unreviewed or unverified changes (docs/review-contract.md, docs/remote-acceptance.md).
 step "review gate tests"
-sh scripts/review/tests/run.sh
+as_caller sh scripts/review/tests/run.sh
 
 step "remote acceptance verifier tests"
-sh scripts/acceptance/tests/run.sh
+as_caller sh scripts/acceptance/tests/run.sh
 
 printf '\npush gate: OK\n'
