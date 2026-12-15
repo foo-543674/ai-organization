@@ -2,11 +2,13 @@
 # Runs from the DEFAULT branch only (workflow_run / issue_comment / workflow_dispatch) and never
 # checks out or executes code from the pull request, so a PR cannot change its own verdict.
 # Current configuration: warn only. The verdict is a commit status, not a required check.
+# Triggers: ci completed (pull_request), a review submitted or dismissed (acceptance-on-review,
+# pull_request_review), a snapshot comment, or a manual dispatch.
 name: acceptance
 
 on:
   workflow_run:
-    workflows: [ci]
+    workflows: [ci, acceptance-on-review]
     types: [completed]
   issue_comment:
     types: [created, edited]
@@ -30,7 +32,8 @@ concurrency:
 jobs:
   verdict:
     if: >-
-      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'workflow_run' &&
+        (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review')) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request) ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -48,13 +51,20 @@ jobs:
           RUN_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           COMMENT_PR: ${{ github.event.issue.number }}
           INPUT_PR: ${{ github.event.inputs.pr }}
+        # The same path for ci (pull_request) and acceptance-on-review (pull_request_review): the
+        # PR number from the triggering run; the head SHA is read later from the API (collect.sh),
+        # not from the event, so the verdict is for the PR's current HEAD either way.
         run: |
           case "$EVENT" in
             workflow_run) pr="$RUN_PR" ;;
             issue_comment) pr="$COMMENT_PR" ;;
             *) pr="$INPUT_PR" ;;
           esac
-          case "$pr" in ''|*[!0-9]*) echo "no pull request number"; exit 1 ;; esac
+          case "$pr" in ''|*[!0-9]*)
+            echo "no pull request number in the triggering event; the previous verdict stays."
+            echo "Issue it again with workflow_dispatch (pr=<number>) or a snapshot comment."
+            exit 1 ;;
+          esac
           echo "number=$pr" >> "$GITHUB_OUTPUT"
 
       - name: Collect inputs

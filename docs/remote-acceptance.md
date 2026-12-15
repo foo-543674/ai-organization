@@ -45,11 +45,11 @@ PR を受け入れてよいかを、リモート (GitHub) でどの経路で確�
 ## 検証の経路
 
 - PR のコードを実行する CI (`.github/workflows/ci.yml`、`pull_request`) と、証跡を検証して結果を出す処理 (`.github/workflows/acceptance.yml`) を分ける。
-- `acceptance.yml` は `workflow_run` (CI の完了)・`issue_comment` (スナップショットの提出)・`workflow_dispatch` で動く。どれも既定ブランチの workflow と検証器で動き、PR のコードを checkout も実行もしない。PR が検証器を書き換えても、その PR の判定には効かない。
+- `acceptance.yml` は `workflow_run` (CI の完了と、レビューの提出・取り消し)・`issue_comment` (スナップショットの提出)・`workflow_dispatch` で動く。どれも既定ブランチの workflow と検証器で動き、PR のコードを checkout も実行もしない。PR が検証器を書き換えても、その PR の判定には効かない。
 - CI の結果として信頼するのは、既定ブランチの `.github/workflows/ci.yml` から作られた run の `gates` ジョブだけ。workflow のパス・イベント・対象の HEAD SHA・ジョブの結論 (`success`) を照合する。
 - 判定の結果はコミットステータス `aiorg/acceptance` と、その説明 (どの条件に落ちたか、なぜか、何をすれば通るか) で出す。判定処理それ自身が壊れたとき (入力が取れない、スクリプトのエラー) は、受け入れ条件の不合格ではなく「検証経路の故障」として区別して出す。
 - 判定の結果は「機械的な検証」と「人間の承認・受け入れ保証」と「人間の判断待ち」を別の項目として出す。
-- 承認 (レビューの approve) を変えたときは、`workflow_dispatch` か PR へのコメントで判定を出し直す (`pull_request_review` は PR 側の workflow で動くため使わない)。
+- レビューの提出・取り消し (approve・変更の要求・dismiss) では判定が走り直す。`pull_request_review` の workflow は PR 側の版が動くので、判定そのものはそこで行わない。`.github/workflows/acceptance-on-review.yml` は何も checkout せず権限も持たない (`permissions: {}`) で終わるだけで、その完了を `workflow_run` で受けた既定ブランチの `acceptance.yml` が、レビューを API から読み直して判定する。PR がこの小さな workflow を書き換えても、判定は既定ブランチの処理と API の値で決まるので、偽の判定は出せない。PR にできるのは、判定を余分に走らせることと、この workflow を消す・変える・壊すことで走り直しを止め、前の判定を残すこと (approve の後の変更の要求・dismiss でも、前の success が残りうる) だけ。走り直さないのは、PR がこの workflow を消した・変えたとき、PR 番号が取れなかったとき (下の NOTE)、マージコンフリクトがあるとき (NOTE: 未検証。公式文書は `pull_request` についてはコンフリクトがあると動かないと書くが、`pull_request_review` については書いていない) で、そのときは `workflow_dispatch` か PR へのコメントで出し直す。NOTE: 未検証。`pull_request_review` で動いた run の `workflow_run.pull_requests` に PR が入ることは、GitHub の公式文書に書かれておらず (REST API の workflow run の `pull_requests` は型だけ)、`pull_request` の run で入ることだけを観測している。入らないと `acceptance.yml` は「no pull request number」で失敗し、前の判定が残る。確かめ方: マージの後、PR に approve か変更の要求を出し、`acceptance` の run が `workflow_run` で動いて `aiorg/acceptance` が出し直されることを見る。
 
 ## 証跡の対応付け (スナップショット)
 

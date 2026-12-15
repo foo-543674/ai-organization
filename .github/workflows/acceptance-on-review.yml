@@ -1,0 +1,21 @@
+# Signals acceptance.yml that a review was submitted or dismissed (docs/remote-acceptance.md
+# "検証の経路"). This workflow runs in the pull request's context, so it does nothing but finish:
+# no checkout, no permissions, no use of event values. acceptance.yml runs from the default branch
+# on its completion (workflow_run) and reads the reviews from the GitHub API itself, so a PR that
+# edits this file cannot forge a verdict. It can only trigger extra runs, or stop the re-run by
+# removing or breaking this file, which leaves the previous verdict in place.
+name: acceptance-on-review
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Hand over to acceptance.yml
+        run: echo "A review changed; acceptance.yml issues the verdict again from the default branch."
