@@ -14,6 +14,7 @@ HEAD=1111111111111111111111111111111111111111
 NEW_HEAD=2222222222222222222222222222222222222222
 BASE=3333333333333333333333333333333333333333
 NEW_BASE=4444444444444444444444444444444444444444
+LATER_BASE=8888888888888888888888888888888888888888
 CONTRACT=5555555555555555555555555555555555555555
 DIFF=6666666666666666666666666666666666666666
 TAB=$(printf '\t')
@@ -42,7 +43,7 @@ make_case() {
   dir="$work/case$n"
   mkdir -p "$dir/in"
   jq -n --arg h "$HEAD" --arg b "$BASE" \
-    '{number: 7, head_sha: $h, base_sha: $b, base_ref: "main", author: "owner"}' >"$dir/in/pr.json"
+    '{number: 7, head_sha: $h, base_sha: $b, merge_base_sha: $b, base_ref: "main", author: "owner"}' >"$dir/in/pr.json"
   jq -n --arg h "$HEAD" '[{run_id: 10, workflow_path: ".github/workflows/ci.yml", event: "pull_request",
     head_sha: $h, status: "completed", conclusion: "success",
     jobs: [{name: "gates", status: "completed", conclusion: "success"}]}]' >"$dir/in/runs.json"
@@ -53,6 +54,7 @@ make_case() {
   printf '# 判断依頼\n\n## DR-0001: pending\n\n- 状態: open\n\n## DR-0002: done\n\n- 状態: answered\n' >"$dir/in/decision-requests.md"
   snap_head=$HEAD
   snap_base=$BASE
+  snap_merge_base=$BASE
   snap_contract=$CONTRACT
   snap_decisions=-
   snap_findings=$(finding_line F-0001 important rejected "spec allows it" -)
@@ -68,7 +70,7 @@ write_snapshot() {
   } >"$body"
   {
     printf '<!-- aiorg-review-snapshot v1 -->\n'
-    printf 'repo: owner/ai-organization\nhead: %s\nbase: %s\nmerge_base: %s\n' "$snap_head" "$snap_base" "$snap_base"
+    printf 'repo: owner/ai-organization\nhead: %s\nbase: %s\nmerge_base: %s\n' "$snap_head" "$snap_base" "$snap_merge_base"
     printf 'range: merge_base..head\ncontract: %s\ndiff_hash: %s\ndecisions: %s\n' "$snap_contract" "$DIFF" "$snap_decisions"
     printf 'content_hash: %s\n' "$(git hash-object --stdin <"$body")"
     cat "$body"
@@ -251,12 +253,53 @@ make_case "case 8: inputs unreadable => verification path broken (not a failure)
 rm "$dir/in/runs.json"
 run_case 2 "検証経路の故障"
 
-make_case "case 9a: base advanced after the snapshot => failure"
+make_case "case 9a: only the base advanced after the snapshot (same HEAD and diff) => success"
 write_snapshot
 jq --arg b "$NEW_BASE" '.base_sha = $b' "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
-run_case 1 "現在の base"
+run_case 0 "条件を満たしています"
 
-make_case "case 9b: review contract changed after the snapshot => failure"
+make_case "case 9b: the PR took in the base and was reviewed on its new HEAD => success"
+# The merge-base moved too; the base advanced once more after that review.
+snap_head=$NEW_HEAD
+snap_base=$NEW_BASE
+snap_merge_base=$NEW_BASE
+write_snapshot
+jq --arg h "$NEW_HEAD" --arg b "$LATER_BASE" --arg m "$NEW_BASE" '.head_sha = $h | .base_sha = $b | .merge_base_sha = $m' \
+  "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
+jq --arg h "$NEW_HEAD" '.[0].head_sha = $h' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 0 "条件を満たしています"
+
+make_case "case 9c: the PR took in the base but the snapshot is for the HEAD before that => failure"
+write_snapshot
+jq --arg h "$NEW_HEAD" --arg b "$NEW_BASE" '.head_sha = $h | .base_sha = $b | .merge_base_sha = $b' \
+  "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
+jq --arg h "$NEW_HEAD" '.[0].head_sha = $h' "$dir/in/runs.json" >"$dir/runs" && mv "$dir/runs" "$dir/in/runs.json"
+run_case 1 "PR の HEAD"
+
+make_case "case 9d: reviewed against another base (merge_base differs from the PR's) => failure"
+# e.g. ledger snapshot --base <a stacked branch> while the PR targets main.
+snap_base=$NEW_BASE
+snap_merge_base=$NEW_BASE
+write_snapshot
+run_case 1 "PR の merge-base"
+
+make_case "case 9e: only the base advanced, but the snapshot reviewed a different merge base => failure"
+snap_merge_base=$LATER_BASE
+write_snapshot
+jq --arg b "$NEW_BASE" '.base_sha = $b' "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
+run_case 1 "PR の merge-base"
+
+make_case "case 1d: snapshot without a merge_base line => broken snapshot, failure"
+write_snapshot
+grep -v '^merge_base: ' "$dir/in/snapshot.txt" >"$dir/edited" && mv "$dir/edited" "$dir/in/snapshot.txt"
+run_case 1 "スナップショットが壊れています"
+
+make_case "case 8b: pr.json without merge_base_sha => verification path broken"
+write_snapshot
+jq 'del(.merge_base_sha)' "$dir/in/pr.json" >"$dir/pr" && mv "$dir/pr" "$dir/in/pr.json"
+run_case 2 "検証経路の故障"
+
+make_case "case 9: review contract changed after the snapshot => failure"
 snap_contract=7777777777777777777777777777777777777777
 write_snapshot
 run_case 1 "レビュー契約の版"

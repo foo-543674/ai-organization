@@ -33,12 +33,12 @@ PR を受け入れてよいかを、リモート (GitHub) でどの経路で確�
 
 ## 何を確かめるか
 
-| 確かめること                                                                                                                        | 根拠                                                                                                                                                                                        |
-| ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 決定的ゲート (`./dev check push` と同じもの) が対象の HEAD で **実行され成功した**                                                  | skipped・neutral・未実行・実行中を成功扱いにしない。同じ名前のチェックが緑なだけでは信頼しない。実行中なら、説明は直すことではなく終わるのを待つこと (CI の完了で判定は出し直される) を示す |
-| 提出されたレビュー台帳のスナップショットが対象の版 (HEAD・base・契約の版) に対応し、`docs/review-contract.md`「完了の判定」を満たす | 無い・壊れている・版が合わない = 不合格。`escalated` は手元では止めないので、ここで初めて受け入れを止める                                                                                   |
-| 対象の変更が依存する未裁定の判断依頼がない                                                                                          | スナップショットの `decisions:` に挙げた判断依頼と `escalated` の指摘の参照先を、`.contexts/decision-requests.md` で照合する                                                                |
-| 基準ファイルが変更されていれば、人間が承認している                                                                                  | 作業を通す都合で基準を緩める経路を塞ぐ。現在の構成では「人間の確認が必要、受け入れ保証なし」と表示する                                                                                      |
+| 確かめること                                                                                                                              | 根拠                                                                                                                                                                                        |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 決定的ゲート (`./dev check push` と同じもの) が対象の HEAD で **実行され成功した**                                                        | skipped・neutral・未実行・実行中を成功扱いにしない。同じ名前のチェックが緑なだけでは信頼しない。実行中なら、説明は直すことではなく終わるのを待つこと (CI の完了で判定は出し直される) を示す |
+| 提出されたレビュー台帳のスナップショットが対象の版 (HEAD・merge-base・契約の版) に対応し、`docs/review-contract.md`「完了の判定」を満たす | 無い・壊れている・版が合わない = 不合格。`escalated` は手元では止めないので、ここで初めて受け入れを止める。base への追従は求めない (下の「base への追従を求めない」)                        |
+| 対象の変更が依存する未裁定の判断依頼がない                                                                                                | スナップショットの `decisions:` に挙げた判断依頼と `escalated` の指摘の参照先を、`.contexts/decision-requests.md` で照合する                                                                |
+| 基準ファイルが変更されていれば、人間が承認している                                                                                        | 作業を通す都合で基準を緩める経路を塞ぐ。現在の構成では「人間の確認が必要、受け入れ保証なし」と表示する                                                                                      |
 
 台帳について保証できるのは「記載された状態が契約の通過条件に適合する」までである。スナップショットは実装側が提出するので、書かれていない指摘が無いことや、解消理由が正しいことまでは保証しない。
 
@@ -46,7 +46,7 @@ PR を受け入れてよいかを、リモート (GitHub) でどの経路で確�
 
 - PR のコードを実行する CI (`.github/workflows/ci.yml`、`pull_request`) と、証跡を検証して結果を出す処理 (`.github/workflows/acceptance.yml`) を分ける。
 - `acceptance.yml` は `workflow_run` (CI の完了と、レビューの提出・取り消し)・`issue_comment` (スナップショットの提出)・`workflow_dispatch` で動く。どれも既定ブランチの workflow と検証器で動き、PR のコードを checkout も実行もしない。PR が検証器を書き換えても、その PR の判定には効かない。
-- CI の結果として信頼するのは、既定ブランチの `.github/workflows/ci.yml` から作られた run の `gates` ジョブだけ。workflow のパス・イベント・対象の HEAD SHA・ジョブの結論 (`success`) を照合する。
+- CI の結果として信頼するのは、既定ブランチの `.github/workflows/ci.yml` から作られた run の `gates` ジョブだけ。workflow のパス・イベント・対象の HEAD SHA・ジョブの結論 (`success`) を照合する。base は照合しない。`pull_request` の run は HEAD と、そのときの base の先頭を合成した merge で走り、run の HEAD SHA は PR の HEAD になる。base が進んだ後も、HEAD が同じならその run を採る (下の「base への追従を求めない」)。
 - 判定の結果はコミットステータス `aiorg/acceptance` と、その説明 (どの条件に落ちたか、なぜか、何をすれば通るか) で出す。判定処理それ自身が壊れたとき (入力が取れない、スクリプトのエラー) は、受け入れ条件の不合格ではなく「検証経路の故障」として区別して出す。
 - 判定の結果は「機械的な検証」と「人間の承認・受け入れ保証」と「人間の判断待ち」を別の項目として出す。
 - レビューの提出・取り消し (approve・変更の要求・dismiss) では判定が走り直す。`pull_request_review` の workflow は PR 側の版が動くので、判定そのものはそこで行わない。`.github/workflows/acceptance-on-review.yml` は何も checkout せず権限も持たない (`permissions: {}`) で終わるだけで、その完了を `workflow_run` で受けた既定ブランチの `acceptance.yml` が、レビューを API から読み直して判定する。PR がこの小さな workflow を書き換えても、判定は既定ブランチの処理と API の値で決まるので、偽の判定は出せない。PR にできるのは、判定を余分に走らせることと、この workflow を消す・変える・壊すことで走り直しを止め、前の判定を残すこと (approve の後の変更の要求・dismiss でも、前の success が残りうる) だけ。走り直さないのは、PR がこの workflow を消した・変えたとき、PR 番号が取れなかったとき (下の NOTE)、マージコンフリクトがあるとき (NOTE: 未検証。公式文書は `pull_request` についてはコンフリクトがあると動かないと書くが、`pull_request_review` については書いていない) で、そのときは `workflow_dispatch` か PR へのコメントで出し直す。NOTE: 未検証。`pull_request_review` で動いた run の `workflow_run.pull_requests` に PR が入ることは、GitHub の公式文書に書かれておらず (REST API の workflow run の `pull_requests` は型だけ)、`pull_request` の run で入ることだけを観測している。入らないと `acceptance.yml` は「no pull request number」で失敗し、前の判定が残る。確かめ方: マージの後、PR に approve か変更の要求を出し、`acceptance` の run が `workflow_run` で動いて `aiorg/acceptance` が出し直されることを見る。
@@ -59,7 +59,7 @@ PR のコメントとして提出する。採用するのは、PR の作成者�
 <!-- aiorg-review-snapshot v1 -->
 repo: <owner>/<name>
 head: <HEAD の SHA>
-base: <base ブランチの先頭の SHA>
+base: <base ブランチの先頭の SHA (記録。照合しない)>
 merge_base: <merge-base の SHA>
 range: merge_base..head
 contract: <docs/review-contract.md の blob ハッシュ>
@@ -76,11 +76,21 @@ content_hash: <下の rounds と findings の部分の git hash-object>
 照合:
 
 - `head` が PR の現在の HEAD と一致する
-- `base` が PR の base ブランチの現在の先頭 (ブランチの API で読む) と一致する (HEAD が同じでも base が進んだら古い)
+- `merge_base` が PR の現在の merge-base (base ブランチの先頭と HEAD の merge-base。API の compare で読む) と一致する。PR の base ブランチではない base でレビューしたスナップショット (`ledger snapshot --base <別の ref>`、古い `AIORG_REVIEW_BASE`、積んだ下のブランチ) を不合格にする
+- `base` は照合しない (レビューしたときの記録として残す)
 - `contract` が既定ブランチの `docs/review-contract.md` の blob ハッシュと一致する
 - `content_hash` が内容と一致する
 - `rounds` に `diff_hash` の `push` の回 (`completed`) がある
 - `findings` が「完了の判定」を満たす。`escalated` は「人間の判断待ち」として列挙し、受け入れは不合格にする
+
+### base への追従を求めない
+
+PR の base (`main`) が進んでも、PR の HEAD が同じなら、前のスナップショットと CI の run をそのまま採る。PR に base を取り込ませること (追従) と、そのための再レビュー・スナップショットの出し直しを、受け入れの条件にしない (オーナーの決定。経緯は `.contexts/bootstrap-decisions.md`)。
+
+- 理由: AI の開発では PR が 2〜3 本並ぶ。追従を求めると、1 本マージされるたびに、差分も HEAD も変わっていない他の PR が全て不合格になり、追従・再レビュー・出し直しが要る。approve の後にもう一度手元で取り込み直すことになり、並列の開発を妨げる
+- レビューした中身は変わらない: レビューの対象は merge-base から HEAD までの差分 (`docs/review-contract.md`「台帳の形式と置き場所」)。PR が base を取り込まない限り merge-base は変わらないので、base が進んでも対象 diff のハッシュも `merge_base` の照合も変わらない。PR が base を取り込むと HEAD と merge-base が変わるので、`head` と `merge_base` の照合で新しい HEAD でのレビューを求める
+- 引き受けること: PR と、後から base に入った変更の組み合わせの壊れ (それぞれは通るが合わせると壊れる) は、マージの前には拾わない。マージの後の `main` の CI (`ci.yml` は `main` への push でも走る) で拾い、壊れていたら直す PR を出す
+- GitHub 側も追従を求めない (ruleset の必須のチェックは `strict_required_status_checks_policy: false`。2026-12-15 に `GET /repos/foo-543674/ai-organization/rules/branches/main` で読み戻した)
 
 ## 保護する基準ファイル
 
@@ -108,7 +118,11 @@ content_hash: <下の rounds と findings の部分の git hash-object>
 | 7a  | 書き込み権限の無いアカウント・作成者自身の approve                | 承認を数えない (6 と同じ表示)                    |
 | 7b  | approve の後に同じレビュアーが変更を要求した                      | 承認を数えない (6 と同じ表示)                    |
 | 8   | 判定の入力が取れない・判定処理の失敗                              | 「検証経路の故障」                               |
-| 9   | HEAD は同じで base や契約の版だけが進んだ後の古いスナップショット | 不合格                                           |
+| 9   | HEAD は同じで契約の版だけが進んだ後の古いスナップショット         | 不合格                                           |
+| 9a  | HEAD は同じで base だけが進んだ (PR は base を取り込んでいない)   | 合格 (base への追従を求めない)                   |
+| 9b  | PR が base を取り込み (merge-base も変わる)、その HEAD でレビュー | 合格                                             |
+| 9c  | PR が base を取り込んだが、スナップショットは取り込む前の HEAD    | 不合格 (2 と同じ)                                |
+| 9d  | PR の base ブランチではない base でレビューしたスナップショット   | 不合格                                           |
 | 10  | 対象の変更が依存する未裁定の判断依頼が残っている                  | 「人間の判断待ち」として列挙し、受け入れは不合格 |
 | 11  | 範囲外の変更を人間の承認なしでマージする                          | AI はマージしない                                |
 | 12  | 条件の改訂を人間の承認なしで有効にする                            | AI は有効にしない                                |

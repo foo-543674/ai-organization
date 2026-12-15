@@ -28,7 +28,11 @@ head_sha=$(jq -r '.head_sha' "$out/.pr.json")
 base_ref=$(jq -r '.base_ref' "$out/.pr.json")
 # The PR's base.sha is not guaranteed to follow the base branch, so read the branch head itself.
 base_sha=$(gh api "repos/$repo/branches/$base_ref" --jq '.commit.sha') || fail "reading the base branch failed"
-jq --arg b "$base_sha" '. + {base_sha: $b}' "$out/.pr.json" >"$out/pr.json"
+# The range the review must have covered starts here (docs/review-contract.md: merge_base..head).
+# Observed 2026-12-15: compare/<base>...<head> gives the same merge_base_commit as git merge-base.
+merge_base_sha=$(gh api "repos/$repo/compare/$base_sha...$head_sha" --jq '.merge_base_commit.sha') ||
+  fail "reading the merge base failed"
+jq --arg b "$base_sha" --arg m "$merge_base_sha" '. + {base_sha: $b, merge_base_sha: $m}' "$out/.pr.json" >"$out/pr.json"
 rm -f "$out/.pr.json"
 
 # Workflow runs for the head SHA, each with its jobs.
