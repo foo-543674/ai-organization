@@ -1,9 +1,10 @@
+import type { ContextAdditionIdIssuer } from "../../application/context-addition-repository.js";
 import { randomUUID } from "node:crypto";
 import type { AgentIdIssuer } from "../../application/agent-launcher.js";
 import type { EscalationIdIssuer } from "../../application/escalation-repository.js";
 import type { EventIdIssuer } from "../../application/event-log.js";
 import type { TaskIdIssuer } from "../../application/task-repository.js";
-import type { AgentId, EscalationId, TaskId } from "../../domain/ids.js";
+import type { AgentId, ContextAdditionId, EscalationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 
 /** Issues random UUIDs, which satisfy the TaskId format. */
@@ -19,4 +20,8 @@ export const randomAgentIdIssuer: AgentIdIssuer = {
 
 export const randomEscalationIdIssuer: EscalationIdIssuer = {
   issue: () => randomUUID() as EscalationId,
+};
+
+export const randomContextAdditionIdIssuer: ContextAdditionIdIssuer = {
+  issue: () => randomUUID() as ContextAdditionId,
 };

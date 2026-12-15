@@ -4,7 +4,13 @@ export const raiseEscalationBody = z.object({ agentId: z.string(), question: z.s
 export const raiseEscalationResponse = z.object({ escalationId: z.string() });
 export type RaiseEscalationResponse = z.infer<typeof raiseEscalationResponse>;
 
-export const decisionBody = z.object({ judgment: z.string(), reason: z.string() });
+export const DECISION_JUDGMENT_MAX_LENGTH = 4000;
+export const DECISION_REASON_MAX_LENGTH = 4000;
+
+export const decisionBody = z.object({
+  judgment: z.string().trim().min(1).max(DECISION_JUDGMENT_MAX_LENGTH),
+  reason: z.string().trim().min(1).max(DECISION_REASON_MAX_LENGTH),
+});
 export type DecisionBody = z.infer<typeof decisionBody>;
 
 const facts = {

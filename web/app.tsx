@@ -1,3 +1,5 @@
+import type { ContextAddition } from "../src/contract/context-additions";
+import { ContextAdditionList } from "./context-addition-list";
 import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
 import type { Escalation } from "../src/contract/escalations";
 import { EscalationList } from "./escalation-list";
@@ -26,6 +28,7 @@ export const App = ({
   readonly api: ApiClient;
   readonly refreshMs?: number;
 }) => {
+  const [context, setContext] = useState<ApiResult<readonly ContextAddition[]> | null>(null);
   const [board, setBoard] = useState<Board>({ status: "loading" });
   const [items, setItems] = useState<readonly Escalation[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -41,7 +44,15 @@ export const App = ({
   useEffect(() => {
     let active = true;
     let loading = false;
+    let loadingContext = false;
     const load = () => {
+      if (!loadingContext) {
+        loadingContext = true;
+        void api.fetchContextAdditions().then((result) => {
+          loadingContext = false;
+          if (active) setContext(result);
+        });
+      }
       if (!loading) {
         loading = true;
         const started = revision.current;
@@ -115,6 +126,10 @@ export const App = ({
       {loadError !== null && <p role="alert">{loadError}</p>}
       {items === null && loadError === null && <p>読み込み中…</p>}
       {items !== null && <EscalationList items={items} answer={answer} />}
+      <h2>コンテキストの書き足し</h2>
+      {context === null && <p>読み込み中…</p>}
+      {context?.ok === false && <p role="alert">{context.message}</p>}
+      {context?.ok && <ContextAdditionList items={context.value} />}
       <h2>誰が何を進めているか</h2>
       {board.status === "loading" && <p>読み込み中…</p>}
       {board.status === "failed" && <p role="alert">{board.message}</p>}

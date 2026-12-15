@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { createApiClient } from "./api-client";
 
 describe("createApiClient", () => {
+  it("reads context additions and rejects incomplete entries", async () => {
+    const api = createApiClient((url) => {
+      expect(url).toBe("/api/context-additions");
+      return Promise.resolve(new Response(JSON.stringify({ contextAdditions: [{}] })));
+    });
+    expect(await api.fetchContextAdditions()).toEqual({
+      ok: false,
+      message: "サーバーの応答の形が想定と違います",
+    });
+  });
+
   it("posts both decision fields and rejects a malformed answer", async () => {
     const answer = { judgment: "A", reason: "fast" };
     const sent: unknown[] = [];

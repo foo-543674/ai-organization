@@ -1,3 +1,9 @@
+import { CONTEXT_TEXT_MAX_LENGTH } from "../src/domain/context-text.js";
+import { DECISION_JUDGMENT_MAX_LENGTH } from "../src/domain/decision-judgment.js";
+import { DECISION_REASON_MAX_LENGTH } from "../src/domain/decision-reason.js";
+import * as decisions from "../src/contract/escalations.js";
+import * as context from "../src/contract/context-additions.js";
+import { CONTEXT_LAYER_IDS, LAYER_OWNERS, WRITE_GATES } from "../src/domain/context-layer.js";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -88,6 +94,14 @@ describe("docs/design/context-layers.yaml", () => {
   const doc = layersDoc.parse(load("docs/design/context-layers.yaml"));
   const ownerIds = doc.owners.map((owner) => owner.id);
 
+  it("matches the domain layers, owners and write gates", () => {
+    expect(doc.layers.map(({ id }) => id).sort()).toEqual([...CONTEXT_LAYER_IDS].sort());
+    const owners = Object.fromEntries(doc.layers.map(({ id, owner }) => [id, owner]));
+    const gates = Object.fromEntries(doc.write_policy.map(({ target, gate }) => [target, gate]));
+    expect(owners).toEqual(LAYER_OWNERS);
+    expect(gates).toEqual(WRITE_GATES);
+  });
+
   it("has unique owner and layer ids", () => {
     expect(duplicates(ownerIds)).toEqual([]);
     expect(duplicates(doc.layers.map((layer) => layer.id))).toEqual([]);
@@ -100,4 +114,10 @@ describe("docs/design/context-layers.yaml", () => {
   it("defines write policies only for defined owners", () => {
     expect(doc.write_policy.filter((policy) => !ownerIds.includes(policy.target))).toEqual([]);
   });
+});
+
+it("keeps HTTP text limits in sync with the domain", () => {
+  expect(decisions.DECISION_JUDGMENT_MAX_LENGTH).toBe(DECISION_JUDGMENT_MAX_LENGTH);
+  expect(decisions.DECISION_REASON_MAX_LENGTH).toBe(DECISION_REASON_MAX_LENGTH);
+  expect(context.CONTEXT_TEXT_MAX_LENGTH).toBe(CONTEXT_TEXT_MAX_LENGTH);
 });

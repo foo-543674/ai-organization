@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { ID_MAX_LENGTH, parseAgentId, parseEscalationId, parseTaskId } from "./ids.js";
+import {
+  ID_MAX_LENGTH,
+  parseAgentId,
+  parseContextAdditionId,
+  parseEscalationId,
+  parseTaskId,
+} from "./ids.js";
 
 describe("id parsing", () => {
+  it("recognizes context addition ids and rejects invalid characters", () => {
+    expect(parseContextAdditionId(" c-1 ")).toEqual({ ok: true, value: "c-1" });
+    expect(parseContextAdditionId("a/b").ok).toBe(false);
+  });
+
   it("validates escalation ids and trims whitespace", () => {
     expect(parseEscalationId(" q-1 ")).toEqual({ ok: true, value: "q-1" });
     expect(parseEscalationId(" ").ok).toBe(false);

@@ -1,3 +1,7 @@
+import { addContext, type AddContextDeps } from "../../application/add-context.js";
+import { showContextAdditions } from "../../application/show-context-additions.js";
+import { addContextBody, type ContextAdditionsResponse } from "../../contract/context-additions.js";
+import { toContextAddition } from "./to-context-addition.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AcceptRequestDeps } from "../../application/accept-request.js";
 import { acceptRequest } from "../../application/accept-request.js";
@@ -34,7 +38,8 @@ import { serveStatic } from "./serve-static.js";
 import { toEscalation } from "./to-escalation.js";
 import { toWorkBoardTask } from "./to-work-board-task.js";
 
-export interface RequestListenerDeps extends AcceptRequestDeps, RaiseEscalationDeps {
+export interface RequestListenerDeps
+  extends AcceptRequestDeps, RaiseEscalationDeps, AddContextDeps {
   readonly organizationId: OrganizationId;
   /** Host header values the server answers to, e.g. "127.0.0.1:8787" (DNS rebinding guard). */
   readonly allowedHosts: readonly string[];
@@ -45,6 +50,7 @@ export interface RequestListenerDeps extends AcceptRequestDeps, RaiseEscalationD
 type Listener = (req: IncomingMessage, res: ServerResponse) => void;
 
 const RAISE_PATH = /^\/api\/tasks\/([^/]+)\/escalations$/;
+const CONTEXT_PATH = /^\/api\/escalations\/([^/]+)\/context$/;
 const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
@@ -81,6 +87,8 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
   const raise = raiseEscalation(deps);
   const answer = answerEscalation(deps);
   const list = showEscalations(deps);
+  const add = addContext(deps);
+  const additions = showContextAdditions(deps);
   const board = showWorkBoard(deps);
 
   const respondToSubmit = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -255,6 +263,53 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
     }
   };
 
+  const respondToContext = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawId: string,
+  ): Promise<void> => {
+    const id = parseEscalationId(safeDecode(rawId) ?? "");
+    if (!id.ok) {
+      sendError(res, 404, "not-found", "Escalation not found");
+      return;
+    }
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = addContextBody.safeParse(raw.value);
+    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
+    if (!body.success || !agentId?.ok) {
+      sendError(res, 400, "invalid-request", "Body must contain a valid agentId, layer and text");
+      return;
+    }
+    const result = await add({
+      ...body.data,
+      organizationId: deps.organizationId,
+      escalationId: id.value,
+      agentId: agentId.value,
+    });
+    if (result.ok) {
+      sendJson(res, 201, toContextAddition(result.value));
+      return;
+    }
+    switch (result.error.kind) {
+      case "not-found":
+        sendError(res, 404, "not-found", "Escalation not found");
+        return;
+      case "decision-not-recorded":
+        sendError(res, 409, "decision-not-recorded", "Record a decision before adding context");
+        return;
+      case "invalid-context-layer":
+      case "invalid-context-text":
+        sendError(res, 400, "invalid-request", "Invalid context layer or text");
+        return;
+      default:
+        unreachable(result.error);
+    }
+  };
+
   const respondToDecision = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -287,7 +342,7 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
     switch (result.error.kind) {
       case "invalid-decision-judgment":
       case "invalid-decision-reason":
-        sendError(res, 400, "invalid-request", "Judgment and reason must be 1 to 4000 characters");
+        sendError(res, 400, "invalid-request", "Invalid judgment or reason");
         return;
       case "not-found":
         sendError(res, 404, "not-found", "Escalation not found");
@@ -332,6 +387,17 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
       const items = await list({ organizationId: deps.organizationId });
       const body: EscalationsResponse = { escalations: items.map(toEscalation) };
       sendJson(res, 200, body);
+      return;
+    }
+    if (req.method === "GET" && path === "/api/context-additions") {
+      const items = await additions({ organizationId: deps.organizationId });
+      const body: ContextAdditionsResponse = { contextAdditions: items.map(toContextAddition) };
+      sendJson(res, 200, body);
+      return;
+    }
+    const contextMatch = CONTEXT_PATH.exec(path);
+    if (req.method === "POST" && contextMatch?.[1] !== undefined) {
+      await respondToContext(req, res, contextMatch[1]);
       return;
     }
     const raiseMatch = RAISE_PATH.exec(path);

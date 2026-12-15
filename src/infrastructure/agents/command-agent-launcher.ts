@@ -14,6 +14,7 @@ const OUTPUT_TAIL_BYTES = 64 * 1024;
 const KILL_GRACE_MS = 5000;
 
 export interface CommandAgentLauncherOptions {
+  readonly contextDirs: { readonly organization: string; readonly owner: string };
   readonly agents: Readonly<Partial<Record<RoleId, AgentCommand>>>;
   /** Directory holding the `aiorg` command; put first on the agent's PATH. */
   readonly cliBinDir: string;
@@ -153,11 +154,19 @@ const environmentFor = (
 ): Record<string, string> => {
   const env: Record<string, string> = {};
   for (const name of agent.passEnv) {
-    if (name === "AIORG_ESCALATION_ID") continue;
+    if (
+      name === "AIORG_ESCALATION_ID" ||
+      name === "AIORG_CONTEXT_ORGANIZATION_DIR" ||
+      name === "AIORG_CONTEXT_OWNER_DIR"
+    ) {
+      continue;
+    }
     const value = options.hostEnv[name];
     if (value !== undefined) env[name] = value;
   }
   env["PATH"] = [options.cliBinDir, env["PATH"] ?? FALLBACK_PATH].join(delimiter);
+  env["AIORG_CONTEXT_ORGANIZATION_DIR"] = options.contextDirs.organization;
+  env["AIORG_CONTEXT_OWNER_DIR"] = options.contextDirs.owner;
   env["AIORG_API_URL"] = options.apiUrl;
   env["AIORG_ROLE"] = assignment.role;
   env["AIORG_AGENT_ID"] = assignment.agentId;
@@ -235,7 +244,9 @@ export const commandAgentLauncher = (
       });
       // An agent that never reads stdin closes the pipe early; that is not a failure.
       child.stdin.on("error", () => undefined);
-      child.stdin.end(describeAssignment(assignment, `REQUEST-${randomUUID()}`));
+      child.stdin.end(
+        describeAssignment(assignment, `REQUEST-${randomUUID()}`, options.contextDirs),
+      );
     });
   };
 

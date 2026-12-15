@@ -3,11 +3,25 @@ import { DEFAULT_DISPATCH_INTERVAL_MS, DEFAULT_TIMEOUT_MS, parseConfig } from ".
 
 const defaults = { cwd: "/srv/app", cliBinDir: "/srv/app/bin" };
 
+const contextDirs = {
+  organization: "/srv/app/data/contexts/organization",
+  owner: "/srv/app/data/contexts/owner",
+};
+
 describe("parseConfig", () => {
+  it("resolves each context directory independently", () => {
+    const raw = { contexts: { owner: "../shared" } };
+    expect(parseConfig(raw, "/etc/aiorg", defaults)).toMatchObject({
+      ok: true,
+      value: { contextDirs: { ...contextDirs, owner: "/etc/shared" } },
+    });
+    expect(parseConfig({ contexts: { organization: "" } }, "/", defaults).ok).toBe(false);
+  });
+
   it("has no agents and the default interval when the file is empty", () => {
     expect(parseConfig({}, "/etc/aiorg", defaults)).toEqual({
       ok: true,
-      value: { agents: {}, cliBinDir: "/srv/app/bin", dispatchIntervalMs: 500 },
+      value: { agents: {}, contextDirs, cliBinDir: "/srv/app/bin", dispatchIntervalMs: 500 },
     });
     expect(DEFAULT_DISPATCH_INTERVAL_MS).toBe(500);
   });
@@ -29,6 +43,7 @@ describe("parseConfig", () => {
             timeoutMs: DEFAULT_TIMEOUT_MS,
           },
         },
+        contextDirs,
         cliBinDir: "/etc/aiorg/bin",
         dispatchIntervalMs: 500,
       },

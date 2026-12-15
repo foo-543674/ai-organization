@@ -1,6 +1,10 @@
+import { contextAdditionsResponse } from "../../contract/context-additions.js";
+import { fileContextStore } from "../../infrastructure/context/file-context-store.js";
+import { randomContextAdditionIdIssuer } from "../../infrastructure/ids/random-id-issuers.js";
+import { sqliteContextAdditionRepository } from "../../infrastructure/sqlite/sqlite-context-addition-repository.js";
 import { sqliteEscalationRepository } from "../../infrastructure/sqlite/sqlite-escalation-repository.js";
 import { escalationsResponse } from "../../contract/escalations.js";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -32,6 +36,12 @@ beforeEach(async () => {
   allowedHosts = [];
   server = createServer(
     createRequestListener({
+      contextStore: fileContextStore({
+        organization: join(root, "organization"),
+        owner: join(root, "owner"),
+      }),
+      additions: sqliteContextAdditionRepository(db),
+      additionIds: randomContextAdditionIdIssuer,
       tasks: sqliteTaskRepository(db),
       escalations: sqliteEscalationRepository(db),
       escalationIds: { issue: () => `q-${String(++question)}` as EscalationId },
@@ -256,6 +266,57 @@ describe("escalations over HTTP", () => {
   const answer = { judgment: "A", reason: "fast" };
   const list = async () =>
     escalationsResponse.parse(await (await fetch(`${baseUrl}/api/escalations`)).json()).escalations;
+
+  it("only accepts valid additions after a decision and keeps task context local", async () => {
+    const url = "/api/escalations/q-1/context";
+    const entry = { agentId: "c", layer: "one-off", text: " note " };
+    expect((await post(url, entry)).status).toBe(404);
+    await post("/api/requests", { text: "compare\noptions" });
+    await post("/api/tasks/t-1/claim", { agentId: "a" });
+    await post(path, { ...body, question: "which\r\none?" });
+    const refused = await post(url, entry);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: { code: "decision-not-recorded" } });
+    await post(decision, { judgment: "pick\nA", reason: "very\rfast" });
+    for (const invalid of [
+      { layer: "../x" },
+      { text: " " },
+      { text: "x".repeat(20_001) },
+      { agentId: "/" },
+    ]) {
+      expect((await post(url, { ...entry, ...invalid })).status).toBe(400);
+    }
+    const saved = await post(url, entry);
+    expect(saved.status).toBe(201);
+    const local: unknown = await saved.json();
+    expect(local).toMatchObject({ text: "note", placement: "kept-with-task", owner: "task" });
+    expect(local).not.toHaveProperty("location");
+    const root = join(webRoot, "..");
+    expect(existsSync(join(root, "organization"))).toBe(false);
+    expect(existsSync(join(root, "owner"))).toBe(false);
+
+    for (const layer of ["purpose-context", "situational-way-of-thinking"]) {
+      expect((await post(url, { ...entry, layer })).status).toBe(201);
+    }
+    const result = await fetch(`${baseUrl}/api/context-additions`);
+    const rows = contextAdditionsResponse.parse(await result.json()).contextAdditions;
+    expect(rows).toMatchObject([
+      { placement: "awaiting-owner-review" },
+      { placement: "applied" },
+      local,
+    ]);
+    const heading = "## Decision q-1 (2026-12-14T00:00:00.000Z)\n\n";
+    const org = readFileSync(join(root, "organization", "purpose-context.md"), "utf8");
+    const provenance = [
+      "- 依頼: compare options",
+      "- 判断が要ったこと: which one?",
+      "- 判断: pick A",
+      "- 理由: very fast",
+    ];
+    expect(org).toBe(`${heading}${provenance.join("\n")}\n\nnote\n\n`);
+    const owner = join(root, "owner", "situational-way-of-thinking.md");
+    expect(readFileSync(owner, "utf8")).toBe(`${heading}note\n\n`);
+  });
 
   it("requires an active claim by the requesting agent", async () => {
     expect((await post(path, body)).status).toBe(404);

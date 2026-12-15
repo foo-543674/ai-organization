@@ -71,4 +71,23 @@ export const migrations: readonly string[] = [
    DROP TABLE events;
    ALTER TABLE events_next RENAME TO events;
    CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
+  `CREATE TABLE context_additions (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     escalation_id TEXT NOT NULL REFERENCES escalations (id),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     layer TEXT NOT NULL CHECK (layer IN ('one-off', 'universal-way-of-thinking',
+                                          'situational-way-of-thinking', 'purpose-context')),
+     placement TEXT NOT NULL CHECK (placement IN ('kept-with-task', 'applied', 'awaiting-owner-review')),
+     location TEXT,
+     text TEXT NOT NULL,
+     added_by TEXT NOT NULL,
+     added_at INTEGER NOT NULL,
+     CHECK ((placement = 'kept-with-task') = (location IS NULL)),
+     CHECK ((layer = 'one-off' AND placement = 'kept-with-task') OR
+            (layer = 'purpose-context' AND placement = 'applied') OR
+            (layer IN ('universal-way-of-thinking', 'situational-way-of-thinking')
+             AND placement = 'awaiting-owner-review'))
+   ) STRICT;
+   CREATE INDEX context_additions_by_organization ON context_additions (organization_id, added_at);`,
 ];

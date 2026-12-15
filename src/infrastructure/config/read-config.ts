@@ -16,6 +16,12 @@ const agentCommandSchema = z.strictObject({
 });
 
 const configSchema = z.strictObject({
+  contexts: z
+    .strictObject({
+      organization: z.string().min(1).optional(),
+      owner: z.string().min(1).optional(),
+    })
+    .optional(),
   agents: z
     .strictObject({
       "front-desk": agentCommandSchema.optional(),
@@ -37,6 +43,7 @@ export interface AgentCommand {
 }
 
 export interface AppConfig {
+  readonly contextDirs: { readonly organization: string; readonly owner: string };
   readonly agents: Readonly<Partial<Record<RoleId, AgentCommand>>>;
   readonly cliBinDir: string;
   readonly dispatchIntervalMs: number;
@@ -79,8 +86,13 @@ export const parseConfig = (
       timeoutMs: agent.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     };
   }
+  const contextDir = (owner: "organization" | "owner"): string => {
+    const path = parsed.data.contexts?.[owner];
+    return path === undefined ? resolve(defaults.cwd, "data", "contexts", owner) : at(path);
+  };
   return ok({
     agents,
+    contextDirs: { organization: contextDir("organization"), owner: contextDir("owner") },
     cliBinDir: parsed.data.cliBinDir === undefined ? defaults.cliBinDir : at(parsed.data.cliBinDir),
     dispatchIntervalMs: parsed.data.dispatchIntervalMs ?? DEFAULT_DISPATCH_INTERVAL_MS,
   });

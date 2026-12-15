@@ -1,3 +1,4 @@
+import type { ContextAddition } from "../src/contract/context-additions";
 import type { Escalation } from "../src/contract/escalations";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,6 +21,7 @@ const fakeApi = (initial: readonly WorkBoardTask[]) => {
   let tasks = initial;
   const submitted: string[] = [];
   const api: ApiClient = {
+    fetchContextAdditions: () => Promise.resolve({ ok: true, value: [] }),
     fetchEscalations: () => Promise.resolve({ ok: true, value: [] }),
     answerEscalation: () => Promise.resolve({ ok: false, message: "unused" }),
     fetchWorkBoard: () => Promise.resolve({ ok: true, value: tasks }),
@@ -36,6 +38,49 @@ const fakeApi = (initial: readonly WorkBoardTask[]) => {
 };
 
 describe("App", () => {
+  it("polls for context and shows every owner review line as an addition", async () => {
+    let rows: readonly ContextAddition[] = [];
+    const api: ApiClient = {
+      ...fakeApi([]).api,
+      fetchContextAdditions: () => Promise.resolve({ ok: true, value: rows }),
+    };
+    render(<App api={api} refreshMs={20} />);
+    await screen.findByText("仕事はまだありません。");
+    const facts = {
+      taskId: claimed.id,
+      escalationId: "q",
+      addedBy: "c",
+      addedAt: claimed.createdAt,
+      text: "first\nsecond",
+    };
+    rows = [
+      {
+        ...facts,
+        id: "1",
+        layer: "universal-way-of-thinking",
+        owner: "owner",
+        placement: "awaiting-owner-review",
+        location: "owner.md",
+      },
+      {
+        ...facts,
+        id: "2",
+        layer: "purpose-context",
+        owner: "organization",
+        placement: "applied",
+        location: "org.md",
+      },
+      { ...facts, id: "3", layer: "one-off", owner: "task", placement: "kept-with-task" },
+    ];
+    await screen.findByText("普遍の考え方・振る舞い");
+    expect(screen.getByText("owner.md")).toBeDefined();
+    expect(screen.getByText("+ first + second").textContent).toBe("+ first\n+ second");
+    expect(screen.getByText(/差分を確かめてください/)).toBeDefined();
+    expect(screen.getByText("組織のコンテキストに反映しました")).toBeDefined();
+    expect(screen.getByText("org.md")).toBeDefined();
+    expect(screen.getByText(/この Task の中だけ/)).toBeDefined();
+  });
+
   it("polls for questions and moves the submitted decision into answered items", async () => {
     const open = {
       id: "q",
@@ -65,9 +110,9 @@ describe("App", () => {
     render(<App api={api} refreshMs={20} />);
     await screen.findByText("仕事はまだありません。");
     rows = [open];
-    await screen.findByText(open.question);
-    expect(screen.getByText(open.taskRequest)).toBeDefined();
-    expect(screen.getByText(/agent-a/)).toBeDefined();
+    await screen.findByText(`判断が要ること: ${open.question}`);
+    expect(screen.getByText(`依頼: ${open.taskRequest}`)).toBeDefined();
+    expect(screen.getByText("agent-a から")).toBeDefined();
     fireEvent.change(screen.getByLabelText("判断"), { target: { value: "A案" } });
     fireEvent.change(screen.getByLabelText("理由"), { target: { value: "早い" } });
     fireEvent.click(screen.getByRole("button", { name: "答える" }));

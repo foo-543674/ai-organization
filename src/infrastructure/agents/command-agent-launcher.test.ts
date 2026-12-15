@@ -63,6 +63,7 @@ const agent = (script: string, overrides: Partial<AgentCommand> = {}): AgentComm
 const launcherWith = (command: AgentCommand) =>
   commandAgentLauncher({
     agents: { executor: command },
+    contextDirs: { owner: "/owner", organization: "/org" },
     cliBinDir: "/opt/aiorg/bin",
     apiUrl: "http://127.0.0.1:9999",
     hostEnv: {
@@ -78,9 +79,14 @@ describe("commandAgentLauncher", () => {
     expect(await launcher.launch(assignment)).toEqual({ kind: "finished" });
     const stdin = readFileSync(join(dir, "stdin.txt"), "utf8");
     expect(stdin).toContain("資料を集めて");
+    expect(stdin).toContain("Organization context ($AIORG_CONTEXT_ORGANIZATION_DIR): /org\n");
+    expect(stdin).toContain("Owner context ($AIORG_CONTEXT_OWNER_DIR): /owner\n");
+    expect(stdin).toContain("Read the context first");
     expect(stdin).toContain("aiorg claim");
     expect(stdin).toContain("aiorg escalate --question");
     const env = readFileSync(join(dir, "env.txt"), "utf8");
+    expect(env).toContain("AIORG_CONTEXT_OWNER_DIR=/owner");
+    expect(env).toContain("AIORG_CONTEXT_ORGANIZATION_DIR=/org");
     expect(env).toContain("AIORG_TASK_ID=t-1");
     expect(env).toContain("AIORG_AGENT_ID=executor-1");
     expect(env).toContain("AIORG_API_URL=http://127.0.0.1:9999");
@@ -91,6 +97,7 @@ describe("commandAgentLauncher", () => {
     const command = agent("cat > stdin.txt; env > env.txt");
     const launcher = commandAgentLauncher({
       agents: { "front-desk": command, "context-curator": command },
+      contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: dir,
       apiUrl: "http://localhost",
       hostEnv: {},
@@ -129,6 +136,8 @@ describe("commandAgentLauncher", () => {
       },
     });
     const stdin = readFileSync(join(dir, "stdin.txt"), "utf8");
+    expect(stdin).toContain("aiorg context add");
+    expect(stdin).toContain("do not push");
     expect(stdin).toMatch(/^<<<(.+)\nwhich\?\n\1$/m);
     expect(stdin).toMatch(/^<<<(.+)\nA\n\1$/m);
     expect(stdin).toMatch(/^<<<(.+)\nfast\n\1$/m);
@@ -196,6 +205,7 @@ describe("commandAgentLauncher", () => {
           passEnv: ["PATH", "SHORT_TOKEN", "LONG_TOKEN"],
         }),
       },
+      contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: "/opt/aiorg/bin",
       apiUrl: "http://127.0.0.1:9999",
       hostEnv: { PATH: process.env["PATH"], SHORT_TOKEN: "INNER", LONG_TOKEN: "OUTER-INNER-OUTER" },
@@ -223,6 +233,7 @@ describe("commandAgentLauncher", () => {
     ].join("; ");
     const launcher = commandAgentLauncher({
       agents: { executor: agent(script, { passEnv: ["PATH", "LONG_TOKEN"] }) },
+      contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: "/opt/aiorg/bin",
       apiUrl: "http://127.0.0.1:9999",
       hostEnv: { PATH: process.env["PATH"], LONG_TOKEN: secret },
@@ -265,6 +276,7 @@ describe("commandAgentLauncher", () => {
   it("reports a role without a configured agent", async () => {
     const launcher = commandAgentLauncher({
       agents: {},
+      contextDirs: { owner: "/owner", organization: "/org" },
       cliBinDir: "/opt/aiorg/bin",
       apiUrl: "http://127.0.0.1:9999",
       hostEnv: {},

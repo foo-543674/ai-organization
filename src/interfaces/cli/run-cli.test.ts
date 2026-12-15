@@ -43,6 +43,58 @@ const harness = (answer: () => Response | Promise<Response>, argv: string[], env
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 
 describe("aiorg CLI", () => {
+  it("adds context from a file without a task id", async () => {
+    const addition = {
+      id: "c",
+      escalationId: "q:1",
+      taskId: "t",
+      layer: "one-off",
+      owner: "task",
+      placement: "kept-with-task",
+      text: "contents of note",
+      addedBy: "executor-1",
+      addedAt: claimedTask.createdAt,
+    };
+    const h = harness(
+      () => json(201, addition),
+      ["context", "add", "--layer", "one-off", "--text-file", "note"],
+      { AIORG_TASK_ID: undefined, AIORG_ESCALATION_ID: "q:1" },
+    );
+    expect(await runCli(h.deps)).toBe(EXIT_OK);
+    expect(h.sent).toEqual([
+      {
+        url: "http://127.0.0.1:8787/api/escalations/q%3A1/context",
+        body: { agentId: "executor-1", layer: "one-off", text: addition.text },
+      },
+    ]);
+    expect(h.out).toEqual(["c"]);
+  });
+
+  it("uses an explicit escalation instead of the environment for inline text", async () => {
+    const h = harness(
+      () => json(409, { error: { code: "decision-not-recorded", message: "open" } }),
+      ["context", "add", "--layer", "purpose-context", "--text", "rule", "--escalation", "q"],
+      { AIORG_ESCALATION_ID: "other" },
+    );
+    expect(await runCli(h.deps)).toBe(EXIT_REFUSED);
+    expect(h.sent).toEqual([
+      {
+        url: "http://127.0.0.1:8787/api/escalations/q/context",
+        body: { agentId: "executor-1", layer: "purpose-context", text: "rule" },
+      },
+    ]);
+    expect(h.err).toEqual(["aiorg: refused (decision-not-recorded): open"]);
+  });
+
+  it("requires exactly one source for the curator text", async () => {
+    for (const args of [[], ["--text", "x", "--text-file", "file"]]) {
+      const argv = ["context", "add", "--layer", "one-off", "--escalation", "q", ...args];
+      const h = harness(() => json(500, {}), argv);
+      expect(await runCli(h.deps)).toBe(EXIT_USAGE);
+      expect(h.sent).toEqual([]);
+    }
+  });
+
   it("sends a question and prints the escalation id", async () => {
     const h = harness(() => json(201, { escalationId: "q" }), ["escalate", "--question", "why?"]);
     expect(await runCli(h.deps)).toBe(EXIT_OK);

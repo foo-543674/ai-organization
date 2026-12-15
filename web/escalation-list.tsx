@@ -1,5 +1,9 @@
 import { useState, type SyntheticEvent } from "react";
-import type { Escalation } from "../src/contract/escalations";
+import {
+  DECISION_JUDGMENT_MAX_LENGTH,
+  DECISION_REASON_MAX_LENGTH,
+  type Escalation,
+} from "../src/contract/escalations";
 import type { ApiClient } from "./api-client";
 
 type Answer = ApiClient["answerEscalation"];
@@ -27,7 +31,7 @@ const DecisionForm = ({ id, answer }: { readonly id: string; readonly answer: An
           判断
           <textarea
             required
-            maxLength={4000}
+            maxLength={DECISION_JUDGMENT_MAX_LENGTH}
             value={judgment}
             onChange={(event) => {
               setJudgment(event.target.value);
@@ -38,7 +42,7 @@ const DecisionForm = ({ id, answer }: { readonly id: string; readonly answer: An
           理由
           <textarea
             required
-            maxLength={4000}
+            maxLength={DECISION_REASON_MAX_LENGTH}
             value={reason}
             onChange={(event) => {
               setReason(event.target.value);
@@ -54,9 +58,9 @@ const DecisionForm = ({ id, answer }: { readonly id: string; readonly answer: An
 
 const Question = ({ item }: { readonly item: Escalation }) => (
   <>
-    <p>{item.taskRequest}</p>
-    <p>{item.raisedBy} からの質問</p>
-    <strong>{item.question}</strong>
+    <p>依頼: {item.taskRequest}</p>
+    <p>{item.raisedBy} から</p>
+    <strong>判断が要ること: {item.question}</strong>
   </>
 );
 

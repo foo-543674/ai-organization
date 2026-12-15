@@ -1,8 +1,9 @@
 # language: ja
 # MVP で回す 1 周の受け入れ基準 (正本)。
 # 概念の定義は docs/design/domain.md、Role は docs/design/roles.yaml、層は docs/design/context-layers.yaml。
-# NOTE: まだ実行可能なテストに結び付けていない。結び付け方 (vitest から Gherkin を読む等) は
-# 実装計画で決める (AI の委任範囲)。
+# NOTE: Gherkin を直接実行するテストにはまだ結び付けていない。各シナリオを仮の中身でどこまで
+# 確かめているか (tests/integration/mvp-loop.test.ts 等) と、どこが仮かは
+# docs/plan/mvp-loop-skeleton.md の表。結び付け方 (vitest から Gherkin を読む等) は実装計画で決める。
 
 機能: オーナーの判断の理由から、組織が次は聞かずに判断する
 

@@ -4,7 +4,16 @@
       "command": ["sh", "scripts/agents/fake-executor.sh"],
       "cwd": "..",
       "timeoutMs": 60000
+    },
+    "context-curator": {
+      "command": ["sh", "scripts/agents/fake-context-curator.sh"],
+      "cwd": "..",
+      "timeoutMs": 60000
     }
+  },
+  "contexts": {
+    "organization": "../data/contexts/organization",
+    "owner": "../data/contexts/owner"
   },
   "dispatchIntervalMs": 500
 }
