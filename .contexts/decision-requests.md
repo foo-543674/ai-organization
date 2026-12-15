@@ -4,7 +4,21 @@
 
 返事は、依頼ごとに「選んだ案と理由」を書いてもらえれば足りる。理由はコンテキストの更新に使う。
 
-いま open の依頼は無い。
+## DR-0006: ai-box の中で業務の語の検査を必ず走らせるために、ai-box を変えるか
+
+- 状態: open
+- 問い: ai-box の中のエージェントの push は、オーナーの確認の代わりに pre-push の業務の語の検査 (`scripts/push/check-business-terms`) を通して出る (2026-12-15 のオーナーの決定。試行)。ただし pre-push は `core.hooksPath` が `.githooks` のときだけ走り、それを設定するのは `./dev` の初回の実行 (と Claude Code の review-gate hook) だけ。ai-box の entrypoint が clone しただけのリポジトリで、`./dev` を走らせずに push すると検査は走らない。また hook はチェックアウトしている木から読まれるので、検査が入る前の木のブランチを push すると古い pre-push が走る。ai-box を変えてこの穴を閉じるか
+- 止めた理由: 閉じるには ai-box (foo-skills の ai-box スキル。このリポジトリの外) を変える必要があり、今回の依頼で「ai-box を変えない」と決められている (AGENTS.md「判断を求めるとき」の 2 つ目の条件「必要な権限がない」に当たる)。このリポジトリの中では、エージェントへの規則で補うことしかできない
+- 判断してほしい観点: ai-box を変える手間と、ai-box の中でエージェントが規則を守らずに push したときに業務の語が漏れる危険の比較
+- 選択肢:
+  - A. **ai-box の entrypoint で、clone したリポジトリに `.githooks/` があれば `git config core.hooksPath .githooks` を設定する** (推奨)。clone しただけの状態でも pre-push が走る。古い木のブランチの穴は残る (エージェントへの規則で補う)
+  - B. A に加えて、ai-box の git の資格情報ヘルパー (`git-credential-app`) が push のときに業務の語の一覧を読めることを確かめる等、箱の側で検査を強制する。古い木の穴も閉じられるが、ai-box にこのリポジトリの検査の知識が入る
+  - C. 変えない。AGENTS.md の規則 (push の前に `./dev` を走らせて `core.hooksPath` を確かめる、検査を含む `main` から切る) だけで補う
+- 推奨: A。理由: 汎用の変更 (リポジトリが持つ hook を有効にする) で、ai-box に業務やこのリポジトリの知識を入れずに、いちばん起きやすい穴 (clone 直後の push) を閉じられる。B は ai-box とこのリポジトリを結び付ける
+- 暫定で進めた内容: C の規則を AGENTS.md「push と PR の受け入れ」に書いた。ai-box の App はまだこのリポジトリにインストールしていないので、今は箱の中からの push は起きない
+- 差し替えの費用: A は ai-box の entrypoint に数行。このリポジトリの側は、AGENTS.md の規則の 1 行を直すだけ
+- 裁定を待っているもの: ai-box の App をこのリポジトリにインストールすること (インストールの前に裁定がほしい)
+- 依頼の前提: ai-box は foo-skills 3.1.0 の実装 (entrypoint が `AI_BOX_REPO` を clone する。`./seed` を `/seed` に ro でマウントする。`secrets/.env` を env_file で渡す)。業務の語の一覧はオーナーが ai-box の `seed/` に置き、`secrets/.env` に `AIORG_BUSINESS_TERMS_FILE` を書く
 
 ## DR-0004: リモートの判定で、基準ファイルの変更の「人間の承認」として誰の approve を数えるか
 

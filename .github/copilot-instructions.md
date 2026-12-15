@@ -25,4 +25,4 @@ git hook に止められたら、実装した会話とは別のコンテキス�
 
 ## 判断を求めるとき
 
-委任範囲・判断依頼の書き方は AGENTS.md「AI の判断委任範囲」。判断依頼は `.contexts/decision-requests.md` に積み、返事を待たずに依存しない作業を進める。push はオーナーが差分を見てから行う。
+委任範囲・判断依頼の書き方は AGENTS.md「AI の判断委任範囲」。判断依頼は `.contexts/decision-requests.md` に積み、返事を待たずに依存しない作業を進める。ホストの AI (オーナーの資格情報で動く) の push はオーナーが差分を見てから行う。ai-box の中のエージェントの push は、オーナーの確認の代わりに pre-push の業務の語の検査を通す (AGENTS.md「push と PR の受け入れ」)。
