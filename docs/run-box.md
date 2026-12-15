@@ -44,10 +44,11 @@ box() { docker compose -f docker/box.compose.yaml -p aiorg-default "$@"; }
 ```sh
 export AIORG_BOX_CONFIG="$PWD/config/box-fake-agents.example.json"
 box up -d --build
+for i in $(seq 60); do box logs box | grep -q 'ai-organization listening' && break; sleep 2; done
 box logs box | grep -E 'agent isolation check: ok|listening'
 ```
 
-`agent isolation check: ok` と `ai-organization listening on http://0.0.0.0:8787` の 2 行が出れば、この端末の箱でエージェントのユーザーの分離が効いている (ADR 0003 決定 7)。出ずに箱が再起動を繰り返すなら、`box logs box` の `Agent isolation check failed` の中身を判断依頼に貼る。
+`for` の行は、箱が点検を終えて待ち受けを始めるまで最大 2 分待つ (初回はイメージのビルドが先に数分かかる)。`agent isolation check: ok` と `ai-organization listening on http://0.0.0.0:8787` の 2 行が出れば、この端末の箱でエージェントのユーザーの分離が効いている (ADR 0003 決定 7)。出ずに箱が再起動を繰り返すなら、`box logs box` の `Agent isolation check failed` の中身を判断依頼に貼る。
 
 ```sh
 KEY=$(box exec -T box cat /box/data/owner.key)
@@ -67,6 +68,7 @@ box down -v
 ```sh
 export AIORG_BOX_CONFIG="$PWD/config/box-claude-agents.example.json"
 box up -d --build
+for i in $(seq 60); do box logs box | grep -q 'ai-organization listening' && break; sleep 2; done
 box logs box | grep -E 'agent isolation check: ok|listening'
 KEY=$(box exec -T box cat /box/data/owner.key)
 open "http://127.0.0.1:8787/#key=$KEY"

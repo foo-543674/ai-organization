@@ -15,6 +15,7 @@ import {
   ownerFetch,
   rendezvous,
   run,
+  serverPid,
   socketPath,
   waitFor,
   waitForFinish,
@@ -175,7 +176,7 @@ const identityTests = () => {
     const steps = await probeAccess(
       { dbPath, keyFile, contexts: [join(workDir, "organization")] },
       a.pid,
-      [process.pid, 1],
+      [serverPid(), 1],
       a.agentId,
       runAs(b.uid),
     );
