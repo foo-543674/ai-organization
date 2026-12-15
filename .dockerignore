@@ -1,1 +1,26 @@
 *
+# Only the box uses this context. The dev image uses docker/ as its context.
+!package.json
+!pnpm-lock.yaml
+!.npmrc
+!tsconfig*.json
+!vite.config.ts
+!vitest.config.ts
+!src/
+!web/
+!bin/
+!tests/
+!scripts/
+!config/
+config/*
+!config/*.example.json
+**/node_modules
+**/dist
+**/.cache
+**/data
+**/contexts
+**/agent-homes
+**/run
+**/.git
+**/.env*
+**/secrets

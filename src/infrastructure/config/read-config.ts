@@ -79,6 +79,18 @@ export interface InvalidConfig {
   readonly reason: string;
 }
 
+export const parseIsolationCheck = (
+  value: string | undefined,
+): Result<"always" | "when-agents", InvalidConfig> => {
+  const parsed = z.enum(["always", "when-agents"]).default("when-agents").safeParse(value);
+  if (!parsed.success)
+    return err({
+      kind: "invalid-config",
+      reason: "AIORG_ISOLATION_CHECK must be always or when-agents",
+    });
+  return ok(parsed.data);
+};
+
 /** Turns the parsed JSON of a config file into the app's config. Relative paths are resolved
  * against the directory of the config file. */
 export const parseConfig = (

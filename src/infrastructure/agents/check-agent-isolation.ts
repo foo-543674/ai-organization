@@ -48,6 +48,7 @@ export const runAs = (uid: number): Runner => {
 export const probeAccess = async (
   paths: Paths,
   pid: number,
+  serverPids: readonly number[],
   secret: string,
   run: Runner,
 ): Promise<Step[]> => {
@@ -62,6 +63,9 @@ export const probeAccess = async (
   const read = (name: string, path: string) => deny(name, "sh", ["-c", 'cat -- "$1"', "sh", path]);
   await read("agent environment", `/proc/${String(pid)}/environ`);
   await deny("agent signal", "sh", ["-c", 'kill -0 "$1"', "sh", String(pid)]);
+  for (const serverPid of serverPids) {
+    await read("server environment", `/proc/${String(serverPid)}/environ`);
+  }
   await read("owner key", paths.keyFile);
   await read("database", paths.dbPath);
   await deny("database directory", "ls", ["--", dirname(paths.dbPath)]);
@@ -122,7 +126,8 @@ export const checkAgentIsolation = async (
   try {
     await once(child, "spawn");
     if (child.pid === undefined) throw new Error("Missing probe pid");
-    steps.push(...(await probeAccess(paths, child.pid, secret, runAs(uid + 1))));
+    const serverPids = [...new Set([process.pid, 1])];
+    steps.push(...(await probeAccess(paths, child.pid, serverPids, secret, runAs(uid + 1))));
     const alive = child.exitCode === null && child.signalCode === null;
     steps.push({ name: "probe", passed: alive, detail: "must survive all access checks" });
   } catch {

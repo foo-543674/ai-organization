@@ -1,5 +1,11 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_DISPATCH_INTERVAL_MS, DEFAULT_TIMEOUT_MS, parseConfig } from "./read-config.js";
+import {
+  DEFAULT_DISPATCH_INTERVAL_MS,
+  DEFAULT_TIMEOUT_MS,
+  parseConfig,
+  parseIsolationCheck,
+} from "./read-config.js";
 
 const defaults = { cwd: "/srv/app", cliBinDir: "/srv/app/bin" };
 
@@ -9,7 +15,38 @@ const contextDirs = {
   owner: "/srv/app/contexts/owner",
 };
 
+describe("parseIsolationCheck", () => {
+  it("defaults to when-agents when unset", () => {
+    expect(parseIsolationCheck(undefined)).toEqual({ ok: true, value: "when-agents" });
+  });
+
+  it.each(["always", "when-agents"])("accepts %s", (value) => {
+    expect(parseIsolationCheck(value)).toEqual({ ok: true, value });
+  });
+
+  it.each(["", "never", " always"])("rejects %j", (value) => {
+    expect(parseIsolationCheck(value)).toEqual({
+      ok: false,
+      error: {
+        kind: "invalid-config",
+        reason: "AIORG_ISOLATION_CHECK must be always or when-agents",
+      },
+    });
+  });
+});
+
 describe("parseConfig", () => {
+  it.each(["fake", "claude"])("accepts the %s box with only its required environment", (name) => {
+    const path = `config/box-${name}-agents.example.json`;
+    const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const result = parseConfig(raw, "/etc/aiorg", defaults);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const expected = name === "claude" ? ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"] : ["PATH"];
+    expect(result.value.agents.executor?.passEnv).toEqual(expected);
+    expect(result.value.agents["context-curator"]?.passEnv).toEqual(expected);
+  });
+
   it("resolves each context directory independently", () => {
     const raw = { contexts: { owner: "../shared" } };
     expect(parseConfig(raw, "/etc/aiorg", defaults)).toMatchObject({

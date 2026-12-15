@@ -16,6 +16,12 @@ export let workDir = "";
 let buildDir: string;
 let server: ChildProcess | undefined;
 let serverOutput = "";
+
+export function serverPid(): number {
+  if (server?.pid === undefined) throw new Error("server has not started");
+  return server.pid;
+}
+
 export let baseUrl: string;
 export let cliPath: string;
 

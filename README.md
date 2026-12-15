@@ -24,7 +24,7 @@ Node・pnpm などの言語ツールはホストに入れない。すべて開�
 | ビルド                                 | `./dev pnpm run build`       |
 | サーバーを起動 (http://127.0.0.1:8787) | `./dev serve` (先にビルド)   |
 
-コマンドの一覧は AGENTS.md「開発コマンド」。
+コマンドの一覧は AGENTS.md「開発コマンド」。Organization の箱を起こしてエージェントで 1 周を回す手順は [`docs/run-box.md`](docs/run-box.md)。
 
 ## commit と push のゲート
 

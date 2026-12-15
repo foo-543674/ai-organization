@@ -1,0 +1,42 @@
+{
+  "agentUsers": { "firstUid": 61000, "count": 8, "homes": "/box/agent-homes" },
+  "agents": {
+    "executor": {
+      "command": [
+        "claude",
+        "-p",
+        "--permission-mode",
+        "dontAsk",
+        "--no-session-persistence",
+        "--tools",
+        "Read,Grep,Glob,Bash",
+        "--allowedTools",
+        "Bash(aiorg claim)",
+        "Bash(aiorg report *)",
+        "Bash(aiorg escalate *)"
+      ],
+      "passEnv": ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"],
+      "timeoutMs": 900000
+    },
+    "context-curator": {
+      "command": [
+        "claude",
+        "-p",
+        "--permission-mode",
+        "dontAsk",
+        "--no-session-persistence",
+        "--tools",
+        "Read,Bash",
+        "--allowedTools",
+        "Bash(aiorg context add *)"
+      ],
+      "passEnv": ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"],
+      "timeoutMs": 600000
+    }
+  },
+  "contexts": {
+    "organization": "/box/contexts/organization",
+    "owner": "/box/contexts/owner"
+  },
+  "dispatchIntervalMs": 500
+}

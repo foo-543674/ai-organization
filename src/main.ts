@@ -108,7 +108,7 @@ const deps = {
     `localhost:${String(port)}`,
     ...(process.env["AIORG_ALLOWED_HOSTS"]?.split(",").filter((host) => host !== "") ?? []),
   ],
-  webRoot: resolve("dist/web"),
+  webRoot: resolve(import.meta.dirname, "../web"),
   reportError,
 };
 const server = createServer(createOwnerListener(deps, key));
