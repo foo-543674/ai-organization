@@ -8,10 +8,12 @@ import { systemClock } from "./infrastructure/clock/system-clock.js";
 import { readConfig } from "./infrastructure/config/read-config.js";
 import {
   randomAgentIdIssuer,
+  randomEscalationIdIssuer,
   randomEventIdIssuer,
   randomTaskIdIssuer,
 } from "./infrastructure/ids/random-id-issuers.js";
 import { openDatabase } from "./infrastructure/sqlite/open-database.js";
+import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./infrastructure/sqlite/sqlite-event-log.js";
 import { sqliteTaskRepository } from "./infrastructure/sqlite/sqlite-task-repository.js";
 import { createRequestListener } from "./interfaces/http/create-request-listener.js";
@@ -39,6 +41,7 @@ if (!config.ok) {
 const agentApiUrl = process.env["AIORG_AGENT_API_URL"] ?? `http://127.0.0.1:${String(port)}`;
 
 const db = openDatabase(dbPath);
+const escalations = sqliteEscalationRepository(db);
 const tasks = sqliteTaskRepository(db);
 const reportError = (error: unknown): void => {
   console.error(error);
@@ -53,12 +56,14 @@ const agents = commandAgentLauncher({
 const dispatch = dispatchEvents({
   events: sqliteEventLog(db),
   tasks,
+  escalations,
   agents,
   agentIds: randomAgentIdIssuer,
   clock: systemClock,
   reportRun: (assignment, outcome) => {
     const who = `${assignment.role} ${assignment.agentId} on task ${assignment.event.taskId}`;
     if (outcome.kind === "finished") console.log(`agent finished: ${who}`);
+    else if (outcome.kind === "not-configured") console.log(`agent not-configured: ${who}`);
     else console.error(`agent run ended with ${outcome.kind}: ${who}`, outcome);
   },
   reportSkip: (skipped) => {
@@ -71,6 +76,8 @@ const dispatch = dispatchEvents({
 const server = createServer(
   createRequestListener({
     tasks,
+    escalations,
+    escalationIds: randomEscalationIdIssuer,
     ids: randomTaskIdIssuer,
     eventIds: randomEventIdIssuer,
     clock: systemClock,

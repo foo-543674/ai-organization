@@ -1,3 +1,5 @@
+import { sqliteEscalationRepository } from "../../infrastructure/sqlite/sqlite-escalation-repository.js";
+import { escalationsResponse } from "../../contract/escalations.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -5,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { workBoardResponse } from "../../contract/work-board.js";
-import type { OrganizationId, TaskId } from "../../domain/ids.js";
+import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "../../infrastructure/sqlite/open-database.js";
 import { sqliteTaskRepository } from "../../infrastructure/sqlite/sqlite-task-repository.js";
@@ -23,11 +25,16 @@ beforeEach(async () => {
   mkdirSync(webRoot);
   writeFileSync(join(webRoot, "index.html"), "<html>entry</html>");
   writeFileSync(join(root, "secret.txt"), "do not serve");
+  const db = openDatabase(":memory:");
+  let event = 0;
+  let question = 0;
   let next = 0;
   allowedHosts = [];
   server = createServer(
     createRequestListener({
-      tasks: sqliteTaskRepository(openDatabase(":memory:")),
+      tasks: sqliteTaskRepository(db),
+      escalations: sqliteEscalationRepository(db),
+      escalationIds: { issue: () => `q-${String(++question)}` as EscalationId },
       ids: {
         issue: () => {
           next += 1;
@@ -35,7 +42,7 @@ beforeEach(async () => {
         },
       },
       eventIds: {
-        issue: () => `e-${String(next)}` as EventId,
+        issue: () => `e-${String(++event)}` as EventId,
       },
       clock: { now: () => new Date("2026-12-14T00:00:00Z") },
       organizationId: "org" as OrganizationId,
@@ -239,5 +246,53 @@ describe("owner entry point over HTTP", () => {
     expect(encoded.body).not.toContain("do not serve");
     const plain = await rawGet("/../secret.txt");
     expect(plain.body).not.toContain("do not serve");
+  });
+});
+
+describe("escalations over HTTP", () => {
+  const path = "/api/tasks/t-1/escalations";
+  const decision = "/api/escalations/q-1/decision";
+  const body = { agentId: "a", question: " which? " };
+  const answer = { judgment: "A", reason: "fast" };
+  const list = async () =>
+    escalationsResponse.parse(await (await fetch(`${baseUrl}/api/escalations`)).json()).escalations;
+
+  it("requires an active claim by the requesting agent", async () => {
+    expect((await post(path, body)).status).toBe(404);
+    await post("/api/requests", { text: "compare" });
+    for (const code of ["not-claimed", "claimed-by-another-agent", "already-completed"]) {
+      const result = await post(path, body);
+      expect(result.status).toBe(409);
+      expect(await result.json()).toMatchObject({ error: { code } });
+      if (code === "not-claimed") await post("/api/tasks/t-1/claim", { agentId: "b" });
+      if (code === "claimed-by-another-agent") {
+        await post("/api/tasks/t-1/report", { agentId: "b", artifact: "done" });
+      }
+    }
+    expect(await list()).toEqual([]);
+  });
+
+  it("lists open questions first and records the owner's answer once", async () => {
+    expect((await post(decision, answer)).status).toBe(404);
+    await post("/api/requests", { text: "compare" });
+    await post("/api/tasks/t-1/claim", { agentId: "a" });
+    expect((await post(path, { ...body, question: " " })).status).toBe(400);
+    const result = await post(path, body);
+    expect(result.status).toBe(201);
+    expect(await result.json()).toEqual({ escalationId: "q-1" });
+    await post(path, body);
+    expect((await post(decision, { ...answer, reason: "" })).status).toBe(400);
+    expect((await post(decision, { ...answer, judgment: "" })).status).toBe(400);
+    const response = await post(decision, answer);
+    expect(response.status).toBe(200);
+    const rows = await list();
+    expect(rows).toMatchObject([
+      { id: "q-2", state: "open", taskRequest: "compare", question: "which?", raisedBy: "a" },
+      { id: "q-1", state: "answered", ...answer },
+    ]);
+    expect(await response.json()).toEqual(rows[1]);
+    const again = await post(decision, answer);
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ error: { code: "already-answered" } });
   });
 });

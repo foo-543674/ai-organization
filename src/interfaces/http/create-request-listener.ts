@@ -1,6 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AcceptRequestDeps } from "../../application/accept-request.js";
 import { acceptRequest } from "../../application/accept-request.js";
+import { answerEscalation } from "../../application/answer-escalation.js";
+import { raiseEscalation, type RaiseEscalationDeps } from "../../application/raise-escalation.js";
+import { showEscalations } from "../../application/show-escalations.js";
+import {
+  decisionBody,
+  raiseEscalationBody,
+  type EscalationsResponse,
+  type RaiseEscalationResponse,
+} from "../../contract/escalations.js";
 import { claimTaskForAgent } from "../../application/claim-task.js";
 import { reportTaskResult } from "../../application/report-task-result.js";
 import { showWorkBoard } from "../../application/show-work-board.js";
@@ -12,14 +21,20 @@ import {
   type WorkBoardResponse,
 } from "../../contract/work-board.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
-import { parseAgentId, parseTaskId, type OrganizationId } from "../../domain/ids.js";
+import {
+  parseAgentId,
+  parseEscalationId,
+  parseTaskId,
+  type OrganizationId,
+} from "../../domain/ids.js";
 import { unreachable } from "../../domain/result.js";
 import { sendError, sendJson } from "./json-response.js";
 import { readJsonBody, type BodyReadFailure } from "./read-json-body.js";
 import { serveStatic } from "./serve-static.js";
+import { toEscalation } from "./to-escalation.js";
 import { toWorkBoardTask } from "./to-work-board-task.js";
 
-export interface RequestListenerDeps extends AcceptRequestDeps {
+export interface RequestListenerDeps extends AcceptRequestDeps, RaiseEscalationDeps {
   readonly organizationId: OrganizationId;
   /** Host header values the server answers to, e.g. "127.0.0.1:8787" (DNS rebinding guard). */
   readonly allowedHosts: readonly string[];
@@ -29,6 +44,8 @@ export interface RequestListenerDeps extends AcceptRequestDeps {
 
 type Listener = (req: IncomingMessage, res: ServerResponse) => void;
 
+const RAISE_PATH = /^\/api\/tasks\/([^/]+)\/escalations$/;
+const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
 
@@ -56,11 +73,14 @@ const sendBodyFailure = (res: ServerResponse, failure: BodyReadFailure): void =>
   }
 };
 
-/** Maps HTTP requests of the owner's entry point and of agents (claim, report) to use cases. */
+/** Maps HTTP requests of the owner's entry point and of agents to use cases. */
 export const createRequestListener = (deps: RequestListenerDeps): Listener => {
   const accept = acceptRequest(deps);
   const claim = claimTaskForAgent(deps);
   const report = reportTaskResult(deps);
+  const raise = raiseEscalation(deps);
+  const answer = answerEscalation(deps);
+  const list = showEscalations(deps);
   const board = showWorkBoard(deps);
 
   const respondToSubmit = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -182,6 +202,104 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
     }
   };
 
+  const respondToRaise = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawTaskId: string,
+  ): Promise<void> => {
+    const taskId = parseTaskId(safeDecode(rawTaskId) ?? "");
+    if (!taskId.ok) {
+      sendError(res, 404, "not-found", "Task not found");
+      return;
+    }
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = raiseEscalationBody.safeParse(raw.value);
+    const agentId = body.success ? parseAgentId(body.data.agentId) : undefined;
+    if (!body.success || !agentId?.ok) {
+      sendError(res, 400, "invalid-request", "Body must be { agentId, question } with a valid id");
+      return;
+    }
+    const result = await raise({
+      organizationId: deps.organizationId,
+      taskId: taskId.value,
+      agentId: agentId.value,
+      question: body.data.question,
+    });
+    if (result.ok) {
+      const response: RaiseEscalationResponse = { escalationId: result.value.id };
+      sendJson(res, 201, response);
+      return;
+    }
+    switch (result.error.kind) {
+      case "invalid-escalation-question":
+        sendError(res, 400, "invalid-request", "Question is empty or too long");
+        return;
+      case "not-found":
+        sendError(res, 404, "not-found", "Task not found");
+        return;
+      case "not-claimed":
+        sendError(res, 409, "not-claimed", "Claim the task before escalating");
+        return;
+      case "claimed-by-another-agent":
+        sendError(res, 409, "claimed-by-another-agent", "Task is claimed by another agent");
+        return;
+      case "already-completed":
+        sendError(res, 409, "already-completed", "Task is already completed");
+        return;
+      default:
+        unreachable(result.error);
+    }
+  };
+
+  const respondToDecision = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawId: string,
+  ): Promise<void> => {
+    const id = parseEscalationId(safeDecode(rawId) ?? "");
+    if (!id.ok) {
+      sendError(res, 404, "not-found", "Escalation not found");
+      return;
+    }
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const body = decisionBody.safeParse(raw.value);
+    if (!body.success) {
+      sendError(res, 400, "invalid-request", "Body must be { judgment, reason }");
+      return;
+    }
+    const result = await answer({
+      organizationId: deps.organizationId,
+      escalationId: id.value,
+      ...body.data,
+    });
+    if (result.ok) {
+      sendJson(res, 200, toEscalation(result.value));
+      return;
+    }
+    switch (result.error.kind) {
+      case "invalid-decision-judgment":
+      case "invalid-decision-reason":
+        sendError(res, 400, "invalid-request", "Judgment and reason must be 1 to 4000 characters");
+        return;
+      case "not-found":
+        sendError(res, 404, "not-found", "Escalation not found");
+        return;
+      case "already-answered":
+        sendError(res, 409, "already-answered", "Escalation is already answered");
+        return;
+      default:
+        unreachable(result.error);
+    }
+  };
+
   const route = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // A page on another site must not drive the owner's entry point: answer only to the expected
     // Host (DNS rebinding) and Origin, and require JSON on POST so browsers send a preflight.
@@ -208,6 +326,22 @@ export const createRequestListener = (deps: RequestListenerDeps): Listener => {
     }
     if (req.method === "POST" && path === "/api/requests") {
       await respondToSubmit(req, res);
+      return;
+    }
+    if (req.method === "GET" && path === "/api/escalations") {
+      const items = await list({ organizationId: deps.organizationId });
+      const body: EscalationsResponse = { escalations: items.map(toEscalation) };
+      sendJson(res, 200, body);
+      return;
+    }
+    const raiseMatch = RAISE_PATH.exec(path);
+    if (req.method === "POST" && raiseMatch?.[1] !== undefined) {
+      await respondToRaise(req, res, raiseMatch[1]);
+      return;
+    }
+    const decisionMatch = DECISION_PATH.exec(path);
+    if (req.method === "POST" && decisionMatch?.[1] !== undefined) {
+      await respondToDecision(req, res, decisionMatch[1]);
       return;
     }
     const claimMatch = CLAIM_PATH.exec(path);

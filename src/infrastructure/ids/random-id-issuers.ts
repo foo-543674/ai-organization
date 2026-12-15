@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { AgentIdIssuer } from "../../application/agent-launcher.js";
+import type { EscalationIdIssuer } from "../../application/escalation-repository.js";
 import type { EventIdIssuer } from "../../application/event-log.js";
 import type { TaskIdIssuer } from "../../application/task-repository.js";
-import type { AgentId, TaskId } from "../../domain/ids.js";
+import type { AgentId, EscalationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 
 /** Issues random UUIDs, which satisfy the TaskId format. */
@@ -14,4 +15,8 @@ export const randomEventIdIssuer: EventIdIssuer = { issue: () => randomUUID() as
 /** Issues "<role>-<8 hex chars>", which satisfies the AgentId format. */
 export const randomAgentIdIssuer: AgentIdIssuer = {
   issue: (role) => `${role}-${randomUUID().slice(0, 8)}` as AgentId,
+};
+
+export const randomEscalationIdIssuer: EscalationIdIssuer = {
+  issue: () => randomUUID() as EscalationId,
 };

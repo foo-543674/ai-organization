@@ -43,6 +43,18 @@ const harness = (answer: () => Response | Promise<Response>, argv: string[], env
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
 
 describe("aiorg CLI", () => {
+  it("sends a question and prints the escalation id", async () => {
+    const h = harness(() => json(201, { escalationId: "q" }), ["escalate", "--question", "why?"]);
+    expect(await runCli(h.deps)).toBe(EXIT_OK);
+    expect(h.sent).toEqual([
+      {
+        url: "http://127.0.0.1:8787/api/tasks/t-1/escalations",
+        body: { agentId: "executor-1", question: "why?" },
+      },
+    ]);
+    expect(h.out).toEqual(["q"]);
+  });
+
   it("claims the task named by the environment as the agent named by the environment", async () => {
     const h = harness(() => json(200, claimedTask), ["claim"]);
     expect(await runCli(h.deps)).toBe(EXIT_OK);
@@ -112,6 +124,7 @@ describe("aiorg CLI", () => {
   it("exits 2 without calling the server for usage errors", async () => {
     const cases: [string[], Record<string, string>][] = [
       [[], {}],
+      [["escalate"], {}],
       [["finish"], {}],
       [["report"], {}],
       [["report", "--artifact", "a", "--artifact-file", "b"], {}],

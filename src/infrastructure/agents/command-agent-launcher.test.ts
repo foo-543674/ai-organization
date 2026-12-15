@@ -1,9 +1,12 @@
+import type { EscalationQuestion } from "../../domain/escalation-question.js";
+import type { DecisionJudgment } from "../../domain/decision-judgment.js";
+import type { DecisionReason } from "../../domain/decision-reason.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentAssignment } from "../../application/agent-launcher.js";
-import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
+import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
 import type { AgentCommand } from "../config/read-config.js";
@@ -36,6 +39,7 @@ const isRunning = (pid: number): boolean => {
 };
 
 const assignment: AgentAssignment = {
+  kind: "unclaimed-task-exists",
   role: "executor",
   agentId: "executor-1" as AgentId,
   taskRequest: "資料を集めて" as RequestText,
@@ -75,11 +79,59 @@ describe("commandAgentLauncher", () => {
     const stdin = readFileSync(join(dir, "stdin.txt"), "utf8");
     expect(stdin).toContain("資料を集めて");
     expect(stdin).toContain("aiorg claim");
+    expect(stdin).toContain("aiorg escalate --question");
     const env = readFileSync(join(dir, "env.txt"), "utf8");
     expect(env).toContain("AIORG_TASK_ID=t-1");
     expect(env).toContain("AIORG_AGENT_ID=executor-1");
     expect(env).toContain("AIORG_API_URL=http://127.0.0.1:9999");
     expect(env).toMatch(/^PATH=\/opt\/aiorg\/bin:/m);
+  });
+
+  it("passes the escalation id and quotes each question and decision field", async () => {
+    const command = agent("cat > stdin.txt; env > env.txt");
+    const launcher = commandAgentLauncher({
+      agents: { "front-desk": command, "context-curator": command },
+      cliBinDir: dir,
+      apiUrl: "http://localhost",
+      hostEnv: {},
+    });
+    const event = { ...assignment.event, escalationId: "q" as EscalationId };
+    const escalation = {
+      id: event.escalationId,
+      organizationId: event.organizationId,
+      taskId: event.taskId,
+      raisedAt: event.occurredAt,
+      raisedBy: assignment.agentId,
+      question: "which?" as EscalationQuestion,
+    };
+    await launcher.launch({
+      ...assignment,
+      role: "front-desk",
+      kind: "escalation-raised",
+      event: { ...event, kind: "escalation-raised" },
+      escalation: { ...escalation, state: "open" },
+    });
+    expect(readFileSync(join(dir, "env.txt"), "utf8")).toContain("AIORG_ESCALATION_ID=q");
+    expect(readFileSync(join(dir, "stdin.txt"), "utf8")).toMatch(/^<<<(.+)\nwhich\?\n\1$/m);
+    await launcher.launch({
+      ...assignment,
+      role: "context-curator",
+      kind: "decision-recorded",
+      event: { ...event, kind: "decision-recorded" },
+      escalation: {
+        ...escalation,
+        state: "answered",
+        decision: {
+          judgment: "A" as DecisionJudgment,
+          reason: "fast" as DecisionReason,
+          decidedAt: event.occurredAt,
+        },
+      },
+    });
+    const stdin = readFileSync(join(dir, "stdin.txt"), "utf8");
+    expect(stdin).toMatch(/^<<<(.+)\nwhich\?\n\1$/m);
+    expect(stdin).toMatch(/^<<<(.+)\nA\n\1$/m);
+    expect(stdin).toMatch(/^<<<(.+)\nfast\n\1$/m);
   });
 
   it("passes only the environment variables the config allows", async () => {

@@ -1,3 +1,4 @@
+import { escalationsResponse } from "../../src/contract/escalations.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -125,6 +126,37 @@ afterAll(async () => {
 }, 30_000);
 
 describe("agent loop through real processes", () => {
+  it("escalates a multiline request through the CLI and records the decision", async () => {
+    const text = "比較して\n判断: A or B";
+    const headers = { "content-type": "application/json" };
+    const created = await fetch(`${baseUrl}/api/requests`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text }),
+    });
+    const { taskId } = (await created.json()) as { taskId: string };
+    const find = async () => {
+      const response = await fetch(`${baseUrl}/api/escalations`);
+      const { escalations } = escalationsResponse.parse(await response.json());
+      return escalations.find((item) => item.taskId === taskId);
+    };
+    const open = await waitFor(find, 20_000);
+    expect(open).toMatchObject({
+      state: "open",
+      taskRequest: text,
+      question: `依頼「${text}」をどう進めるかの判断`,
+    });
+    const answer = { judgment: "A", reason: "fast" };
+    const response = await fetch(`${baseUrl}/api/escalations/${open.id}/decision`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(answer),
+    });
+    expect(response.status).toBe(200);
+    expect(await find()).toMatchObject({ ...answer, state: "answered" });
+    expect((await fetchBoard()).find((t) => t.id === taskId)?.state).toBe("claimed");
+  });
+
   let completed: Extract<WorkBoardTask, { state: "completed" }>;
 
   it("completes a request: the dispatcher starts the executor, which claims and reports via the CLI", async () => {

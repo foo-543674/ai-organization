@@ -42,4 +42,33 @@ export const migrations: readonly string[] = [
      dispatched_at INTEGER
    ) STRICT;
    CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
+  `CREATE TABLE escalations (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     raised_by TEXT NOT NULL,
+     question TEXT NOT NULL,
+     raised_at INTEGER NOT NULL,
+     judgment TEXT,
+     reason TEXT,
+     decided_at INTEGER,
+     CHECK ((judgment IS NULL AND reason IS NULL AND decided_at IS NULL) OR
+            (judgment IS NOT NULL AND reason IS NOT NULL AND decided_at IS NOT NULL))
+   ) STRICT;
+   CREATE INDEX escalations_by_organization ON escalations (organization_id, raised_at);
+   CREATE TABLE events_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('unclaimed-task-exists', 'escalation-raised', 'decision-recorded')),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     occurred_at INTEGER NOT NULL,
+     dispatched_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     CHECK ((kind = 'unclaimed-task-exists') = (escalation_id IS NULL))
+   ) STRICT;
+   INSERT INTO events_next (rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at)
+     SELECT rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at FROM events;
+   DROP TABLE events;
+   ALTER TABLE events_next RENAME TO events;
+   CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
 ];

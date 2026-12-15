@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
+import type { Escalation } from "../src/contract/escalations";
+import { EscalationList } from "./escalation-list";
 import type { WorkBoardTask } from "../src/contract/work-board";
 import type { ApiClient, ApiResult } from "./api-client";
 import { WorkBoardList } from "./work-board-list";
@@ -25,6 +27,9 @@ export const App = ({
   readonly refreshMs?: number;
 }) => {
   const [board, setBoard] = useState<Board>({ status: "loading" });
+  const [items, setItems] = useState<readonly Escalation[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const revision = useRef(0);
   const [text, setText] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -35,7 +40,22 @@ export const App = ({
 
   useEffect(() => {
     let active = true;
+    let loading = false;
     const load = () => {
+      if (!loading) {
+        loading = true;
+        const started = revision.current;
+        void api.fetchEscalations().then((result) => {
+          loading = false;
+          if (!active || started !== revision.current) return;
+          if (result.ok) {
+            setItems(result.value);
+            setLoadError(null);
+          } else {
+            setLoadError(result.message);
+          }
+        });
+      }
       void api.fetchWorkBoard().then((result) => {
         if (!active) return;
         setBoard(toBoard(result));
@@ -48,6 +68,20 @@ export const App = ({
       clearInterval(timer);
     };
   }, [api, refreshMs]);
+
+  const answer: ApiClient["answerEscalation"] = async (id, decision) => {
+    const result = await api.answerEscalation(id, decision);
+    if (result.ok) {
+      // Ignore a poll that started before this decision was recorded.
+      revision.current += 1;
+      setItems((current) =>
+        (current ?? [])
+          .map((item) => (item.id === id ? result.value : item))
+          .sort((a, b) => Date.parse(a.raisedAt) - Date.parse(b.raisedAt)),
+      );
+    }
+    return result;
+  };
 
   const submit = async (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -77,6 +111,10 @@ export const App = ({
         <button type="submit">依頼する</button>
         {submitError !== null && <p role="alert">{submitError}</p>}
       </form>
+      <h2>判断の要求</h2>
+      {loadError !== null && <p role="alert">{loadError}</p>}
+      {items === null && loadError === null && <p>読み込み中…</p>}
+      {items !== null && <EscalationList items={items} answer={answer} />}
       <h2>誰が何を進めているか</h2>
       {board.status === "loading" && <p>読み込み中…</p>}
       {board.status === "failed" && <p role="alert">{board.message}</p>}

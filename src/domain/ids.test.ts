@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { ID_MAX_LENGTH, parseAgentId, parseTaskId } from "./ids.js";
+import { ID_MAX_LENGTH, parseAgentId, parseEscalationId, parseTaskId } from "./ids.js";
 
 describe("id parsing", () => {
+  it("validates escalation ids and trims whitespace", () => {
+    expect(parseEscalationId(" q-1 ")).toEqual({ ok: true, value: "q-1" });
+    expect(parseEscalationId(" ").ok).toBe(false);
+    expect(parseEscalationId("/").ok).toBe(false);
+    expect(parseEscalationId("a".repeat(ID_MAX_LENGTH)).ok).toBe(true);
+    expect(parseEscalationId("a".repeat(ID_MAX_LENGTH + 1)).ok).toBe(false);
+  });
+
   it("accepts a UUID as a task id", () => {
     expect(parseTaskId("6f1c2a52-6a39-4d8e-9a43-2a3f0b8c1d7e").ok).toBe(true);
   });

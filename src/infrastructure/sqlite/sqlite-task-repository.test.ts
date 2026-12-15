@@ -136,7 +136,7 @@ describe("sqliteTaskRepository", () => {
     db.close();
     const reopened = openDatabase(path);
     expect(await sqliteTaskRepository(reopened).list(org)).toEqual([task("t-1")]);
-    expect(reopened.prepare("SELECT count(*) AS n FROM schema_version").get()).toEqual({ n: 2 });
+    expect(reopened.prepare("SELECT count(*) AS n FROM schema_version").get()).toEqual({ n: 3 });
   });
 
   it("stores no task when its announcement cannot be stored", async () => {

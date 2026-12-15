@@ -153,6 +153,7 @@ const environmentFor = (
 ): Record<string, string> => {
   const env: Record<string, string> = {};
   for (const name of agent.passEnv) {
+    if (name === "AIORG_ESCALATION_ID") continue;
     const value = options.hostEnv[name];
     if (value !== undefined) env[name] = value;
   }
@@ -162,6 +163,9 @@ const environmentFor = (
   env["AIORG_AGENT_ID"] = assignment.agentId;
   env["AIORG_EVENT_ID"] = assignment.event.id;
   env["AIORG_TASK_ID"] = assignment.event.taskId;
+  if (assignment.kind !== "unclaimed-task-exists") {
+    env["AIORG_ESCALATION_ID"] = assignment.event.escalationId;
+  }
   return env;
 };
 

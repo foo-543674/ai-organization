@@ -1,4 +1,11 @@
 import {
+  answeredEscalation,
+  escalationsResponse,
+  type AnsweredEscalation,
+  type DecisionBody,
+  type Escalation,
+} from "../src/contract/escalations";
+import {
   errorResponse,
   submitRequestResponse,
   workBoardResponse,
@@ -11,6 +18,8 @@ export type ApiResult<T> =
 
 /** Talks to the server through the HTTP contract only. */
 export interface ApiClient {
+  fetchEscalations(): Promise<ApiResult<readonly Escalation[]>>;
+  answerEscalation(id: string, answer: DecisionBody): Promise<ApiResult<AnsweredEscalation>>;
   fetchWorkBoard(): Promise<ApiResult<readonly WorkBoardTask[]>>;
   submitRequest(text: string): Promise<ApiResult<SubmitRequestResponse>>;
 }
@@ -35,6 +44,34 @@ const settle = async <T>(attempt: () => Promise<ApiResult<T>>): Promise<ApiResul
 };
 
 export const createApiClient = (fetchFn: typeof fetch): ApiClient => ({
+  fetchEscalations: () =>
+    settle(async () => {
+      const response = await fetchFn("/api/escalations");
+      if (!response.ok) return { ok: false, message: "判断の要求を取得できませんでした" };
+      const parsed = escalationsResponse.safeParse(await response.json());
+      return parsed.success
+        ? { ok: true, value: parsed.data.escalations }
+        : { ok: false, message: "サーバーの応答の形が想定と違います" };
+    }),
+  answerEscalation: (id, answer) =>
+    settle(async () => {
+      const response = await fetchFn(`/api/escalations/${encodeURIComponent(id)}/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(answer),
+      });
+      if (!response.ok) {
+        if (response.status === 409) return { ok: false, message: "すでに回答済みです" };
+        if (response.status === 400) {
+          return { ok: false, message: "判断と理由をそれぞれ1〜4000文字で入力してください" };
+        }
+        return { ok: false, message: "回答を記録できませんでした" };
+      }
+      const parsed = answeredEscalation.safeParse(await response.json());
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : { ok: false, message: "サーバーの応答の形が想定と違います" };
+    }),
   fetchWorkBoard: () =>
     settle(async () => {
       const response = await fetchFn("/api/work-board");

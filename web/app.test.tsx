@@ -1,3 +1,4 @@
+import type { Escalation } from "../src/contract/escalations";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { WorkBoardTask } from "../src/contract/work-board";
@@ -19,6 +20,8 @@ const fakeApi = (initial: readonly WorkBoardTask[]) => {
   let tasks = initial;
   const submitted: string[] = [];
   const api: ApiClient = {
+    fetchEscalations: () => Promise.resolve({ ok: true, value: [] }),
+    answerEscalation: () => Promise.resolve({ ok: false, message: "unused" }),
     fetchWorkBoard: () => Promise.resolve({ ok: true, value: tasks }),
     submitRequest: (text) => {
       submitted.push(text);
@@ -33,6 +36,46 @@ const fakeApi = (initial: readonly WorkBoardTask[]) => {
 };
 
 describe("App", () => {
+  it("polls for questions and moves the submitted decision into answered items", async () => {
+    const open = {
+      id: "q",
+      taskId: claimed.id,
+      taskRequest: claimed.request,
+      question: "どちらにしますか",
+      raisedAt: claimed.createdAt,
+      raisedBy: "agent-a",
+      state: "open" as const,
+    };
+    let rows: readonly Escalation[] = [];
+    const api: ApiClient = {
+      ...fakeApi([]).api,
+      fetchEscalations: () => Promise.resolve({ ok: true, value: rows }),
+      answerEscalation: (id, answer) => {
+        const value = {
+          ...open,
+          id,
+          state: "answered" as const,
+          ...answer,
+          decidedAt: open.raisedAt,
+        };
+        rows = [value];
+        return Promise.resolve({ ok: true, value });
+      },
+    };
+    render(<App api={api} refreshMs={20} />);
+    await screen.findByText("仕事はまだありません。");
+    rows = [open];
+    await screen.findByText(open.question);
+    expect(screen.getByText(open.taskRequest)).toBeDefined();
+    expect(screen.getByText(/agent-a/)).toBeDefined();
+    fireEvent.change(screen.getByLabelText("判断"), { target: { value: "A案" } });
+    fireEvent.change(screen.getByLabelText("理由"), { target: { value: "早い" } });
+    fireEvent.click(screen.getByRole("button", { name: "答える" }));
+    await screen.findByText("A案");
+    expect(screen.getByText("早い")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "答える" })).toBeNull();
+  });
+
   it("shows each task with the agent working on it", async () => {
     render(<App api={fakeApi([claimed]).api} />);
     expect(await screen.findByText("資料を集めて")).toBeDefined();
@@ -67,6 +110,7 @@ describe("App", () => {
   it("reloads the board on its own so progress appears without a page reload", async () => {
     let tasks: readonly WorkBoardTask[] = [];
     const api: ApiClient = {
+      ...fakeApi([]).api,
       fetchWorkBoard: () => Promise.resolve({ ok: true, value: tasks }),
       submitRequest: () => Promise.resolve({ ok: false, message: "unused" }),
     };
@@ -78,6 +122,7 @@ describe("App", () => {
 
   it("shows the server's message when loading the board fails", async () => {
     const api: ApiClient = {
+      ...fakeApi([]).api,
       fetchWorkBoard: () => Promise.resolve({ ok: false, message: "HTTP 500" }),
       submitRequest: () => Promise.resolve({ ok: false, message: "unused" }),
     };

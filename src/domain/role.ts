@@ -10,6 +10,8 @@ export type RoleId = (typeof ROLE_IDS)[number];
  */
 export const ROLES_STARTING_ON: Readonly<Record<EventKind, readonly RoleId[]>> = {
   "unclaimed-task-exists": ["executor"],
+  "escalation-raised": ["front-desk"],
+  "decision-recorded": ["context-curator"],
 };
 
 /** Tells which roles an event of the given kind starts. */

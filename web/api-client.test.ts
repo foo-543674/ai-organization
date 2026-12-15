@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { createApiClient } from "./api-client";
 
 describe("createApiClient", () => {
+  it("posts both decision fields and rejects a malformed answer", async () => {
+    const answer = { judgment: "A", reason: "fast" };
+    const sent: unknown[] = [];
+    const api = createApiClient((url, init) => {
+      sent.push([url, init?.method, init?.body]);
+      return Promise.resolve(new Response("{}"));
+    });
+    expect((await api.fetchEscalations()).ok).toBe(false);
+    expect((await api.answerEscalation("q:1", answer)).ok).toBe(false);
+    expect(sent).toEqual([
+      ["/api/escalations", undefined, undefined],
+      ["/api/escalations/q%3A1/decision", "POST", JSON.stringify(answer)],
+    ]);
+  });
+
   it("reports a network failure as a failed result instead of rejecting", async () => {
     const api = createApiClient(() => Promise.reject(new TypeError("Failed to fetch")));
     expect(await api.fetchWorkBoard()).toEqual({

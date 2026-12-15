@@ -4,8 +4,26 @@
 # `claude -p` / `codex exec -` (config/fake-agents.example.json) to run the loop end to end.
 set -eu
 
-# Read the assignment from stdin like a real agent CLI does, then ignore it.
-cat >/dev/null
+# Preserve backslashes, whitespace and embedded newlines in the quoted request.
+delimiter=
+request=
+separator=
+while IFS= read -r line; do
+    if [ -z "$delimiter" ]; then
+        case "$line" in
+            '<<<'*) delimiter=${line#'<<<'} ;;
+        esac
+    elif [ "$line" = "$delimiter" ]; then
+        break
+    else
+        request="$request$separator$line"
+        separator='
+'
+    fi
+done
 
 aiorg claim
-aiorg report --artifact "fake executor finished: ${AIORG_TASK_ID}"
+case "$request" in
+    *判断:*) aiorg escalate --question "依頼「$request」をどう進めるかの判断" ;;
+    *) aiorg report --artifact "fake executor finished: ${AIORG_TASK_ID}" ;;
+esac
