@@ -1,3 +1,5 @@
+import { fileContextStore } from "./infrastructure/context/file-context-store.js";
+import { sqliteContextAdditionRepository } from "./infrastructure/sqlite/sqlite-context-addition-repository.js";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,17 +10,20 @@ import { systemClock } from "./infrastructure/clock/system-clock.js";
 import { readConfig } from "./infrastructure/config/read-config.js";
 import {
   randomAgentIdIssuer,
+  randomContextAdditionIdIssuer,
+  randomEscalationIdIssuer,
   randomEventIdIssuer,
   randomTaskIdIssuer,
 } from "./infrastructure/ids/random-id-issuers.js";
 import { openDatabase } from "./infrastructure/sqlite/open-database.js";
+import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./infrastructure/sqlite/sqlite-event-log.js";
 import { sqliteTaskRepository } from "./infrastructure/sqlite/sqlite-task-repository.js";
 import { createRequestListener } from "./interfaces/http/create-request-listener.js";
 
 // Composition root: reads the environment and the config file, and wires infrastructure into
 // the use cases. NOTE: provisional — one organization per process (one box per Organization,
-// ADR 0002); the organization / owner context repositories are not configured yet.
+// ADR 0002).
 const host = process.env["HOST"] ?? "127.0.0.1";
 const port = Number(process.env["PORT"] ?? "8787");
 const dbPath = process.env["AIORG_DB_PATH"] ?? "data/aiorg.sqlite";
@@ -39,6 +44,7 @@ if (!config.ok) {
 const agentApiUrl = process.env["AIORG_AGENT_API_URL"] ?? `http://127.0.0.1:${String(port)}`;
 
 const db = openDatabase(dbPath);
+const escalations = sqliteEscalationRepository(db);
 const tasks = sqliteTaskRepository(db);
 const reportError = (error: unknown): void => {
   console.error(error);
@@ -46,6 +52,7 @@ const reportError = (error: unknown): void => {
 
 const agents = commandAgentLauncher({
   agents: config.value.agents,
+  contextDirs: config.value.contextDirs,
   cliBinDir: config.value.cliBinDir,
   apiUrl: agentApiUrl,
   hostEnv: process.env,
@@ -53,12 +60,14 @@ const agents = commandAgentLauncher({
 const dispatch = dispatchEvents({
   events: sqliteEventLog(db),
   tasks,
+  escalations,
   agents,
   agentIds: randomAgentIdIssuer,
   clock: systemClock,
   reportRun: (assignment, outcome) => {
     const who = `${assignment.role} ${assignment.agentId} on task ${assignment.event.taskId}`;
     if (outcome.kind === "finished") console.log(`agent finished: ${who}`);
+    else if (outcome.kind === "not-configured") console.log(`agent not-configured: ${who}`);
     else console.error(`agent run ended with ${outcome.kind}: ${who}`, outcome);
   },
   reportSkip: (skipped) => {
@@ -71,6 +80,11 @@ const dispatch = dispatchEvents({
 const server = createServer(
   createRequestListener({
     tasks,
+    escalations,
+    contextStore: fileContextStore(config.value.contextDirs),
+    additions: sqliteContextAdditionRepository(db),
+    additionIds: randomContextAdditionIdIssuer,
+    escalationIds: randomEscalationIdIssuer,
     ids: randomTaskIdIssuer,
     eventIds: randomEventIdIssuer,
     clock: systemClock,

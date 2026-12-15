@@ -1,3 +1,13 @@
+import { contextAdditionsResponse, type ContextAddition } from "../src/contract/context-additions";
+import {
+  answeredEscalation,
+  DECISION_JUDGMENT_MAX_LENGTH,
+  DECISION_REASON_MAX_LENGTH,
+  escalationsResponse,
+  type AnsweredEscalation,
+  type DecisionBody,
+  type Escalation,
+} from "../src/contract/escalations";
 import {
   errorResponse,
   submitRequestResponse,
@@ -11,6 +21,9 @@ export type ApiResult<T> =
 
 /** Talks to the server through the HTTP contract only. */
 export interface ApiClient {
+  fetchContextAdditions(): Promise<ApiResult<readonly ContextAddition[]>>;
+  fetchEscalations(): Promise<ApiResult<readonly Escalation[]>>;
+  answerEscalation(id: string, answer: DecisionBody): Promise<ApiResult<AnsweredEscalation>>;
   fetchWorkBoard(): Promise<ApiResult<readonly WorkBoardTask[]>>;
   submitRequest(text: string): Promise<ApiResult<SubmitRequestResponse>>;
 }
@@ -35,6 +48,48 @@ const settle = async <T>(attempt: () => Promise<ApiResult<T>>): Promise<ApiResul
 };
 
 export const createApiClient = (fetchFn: typeof fetch): ApiClient => ({
+  fetchContextAdditions: () =>
+    settle(async () => {
+      const response = await fetchFn("/api/context-additions");
+      if (!response.ok) return { ok: false, message: "書き足しを取得できませんでした" };
+      const parsed = contextAdditionsResponse.safeParse(await response.json());
+      return parsed.success
+        ? { ok: true, value: parsed.data.contextAdditions }
+        : { ok: false, message: "サーバーの応答の形が想定と違います" };
+    }),
+  fetchEscalations: () =>
+    settle(async () => {
+      const response = await fetchFn("/api/escalations");
+      if (!response.ok) return { ok: false, message: "判断の要求を取得できませんでした" };
+      const parsed = escalationsResponse.safeParse(await response.json());
+      return parsed.success
+        ? { ok: true, value: parsed.data.escalations }
+        : { ok: false, message: "サーバーの応答の形が想定と違います" };
+    }),
+  answerEscalation: (id, answer) =>
+    settle(async () => {
+      const response = await fetchFn(`/api/escalations/${encodeURIComponent(id)}/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(answer),
+      });
+      if (!response.ok) {
+        if (response.status === 409) return { ok: false, message: "すでに回答済みです" };
+        if (response.status === 400) {
+          const judgment = String(DECISION_JUDGMENT_MAX_LENGTH);
+          const reason = String(DECISION_REASON_MAX_LENGTH);
+          return {
+            ok: false,
+            message: `判断は1〜${judgment}文字、理由は1〜${reason}文字で入力してください`,
+          };
+        }
+        return { ok: false, message: "回答を記録できませんでした" };
+      }
+      const parsed = answeredEscalation.safeParse(await response.json());
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : { ok: false, message: "サーバーの応答の形が想定と違います" };
+    }),
   fetchWorkBoard: () =>
     settle(async () => {
       const response = await fetchFn("/api/work-board");

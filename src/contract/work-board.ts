@@ -54,6 +54,8 @@ export const errorCode = z.enum([
   "not-claimed",
   "claimed-by-another-agent",
   "already-completed",
+  "already-answered",
+  "decision-not-recorded",
   "payload-too-large",
   "internal-error",
 ]);

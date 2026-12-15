@@ -1,11 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { EventLog } from "../../application/event-log.js";
-import type { OrganizationId, TaskId } from "../../domain/ids.js";
+import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId, OrganizationEvent } from "../../domain/organization-event.js";
 
 interface EventRow {
   readonly id: string;
   readonly organization_id: string;
+  readonly escalation_id: string | null;
   readonly kind: string;
   readonly task_id: string;
   readonly occurred_at: number;
@@ -14,21 +15,28 @@ interface EventRow {
 const isEventRow = (row: Record<string, unknown>): row is Record<string, unknown> & EventRow =>
   typeof row["id"] === "string" &&
   typeof row["organization_id"] === "string" &&
+  (row["escalation_id"] === null || typeof row["escalation_id"] === "string") &&
   typeof row["kind"] === "string" &&
   typeof row["task_id"] === "string" &&
   typeof row["occurred_at"] === "number";
 
 const toEvent = (row: EventRow): OrganizationEvent => {
-  if (row.kind !== "unclaimed-task-exists") {
-    throw new Error(`events row has an unknown kind: ${row.kind}`);
-  }
-  return {
+  const facts = {
     id: row.id as EventId,
     organizationId: row.organization_id as OrganizationId,
     occurredAt: new Date(row.occurred_at),
-    kind: row.kind,
     taskId: row.task_id as TaskId,
   };
+  if (row.kind === "unclaimed-task-exists" && row.escalation_id === null) {
+    return { ...facts, kind: row.kind };
+  }
+  if (
+    (row.kind === "escalation-raised" || row.kind === "decision-recorded") &&
+    row.escalation_id !== null
+  ) {
+    return { ...facts, kind: row.kind, escalationId: row.escalation_id as EscalationId };
+  }
+  throw new Error(`events row has an unexpected kind or escalation id: ${row.kind}`);
 };
 
 /** Reads the event table. Taking an event is one UPDATE ... RETURNING, so it is atomic. */

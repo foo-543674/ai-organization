@@ -1,15 +1,28 @@
+import type { AnsweredEscalation, OpenEscalation } from "../domain/escalation.js";
 import type { AgentId } from "../domain/ids.js";
-import type { OrganizationEvent } from "../domain/organization-event.js";
+import type { EventOf } from "../domain/organization-event.js";
 import type { RequestText } from "../domain/request-text.js";
 import type { RoleId } from "../domain/role.js";
 
 /** What an agent needs to know to start acting in a role on an event. */
-export interface AgentAssignment {
+export type AssignmentEvent =
+  | { readonly kind: "unclaimed-task-exists"; readonly event: EventOf<"unclaimed-task-exists"> }
+  | {
+      readonly kind: "escalation-raised";
+      readonly event: EventOf<"escalation-raised">;
+      readonly escalation: OpenEscalation;
+    }
+  | {
+      readonly kind: "decision-recorded";
+      readonly event: EventOf<"decision-recorded">;
+      readonly escalation: AnsweredEscalation;
+    };
+
+export type AgentAssignment = AssignmentEvent & {
   readonly role: RoleId;
   readonly agentId: AgentId;
-  readonly event: OrganizationEvent;
   readonly taskRequest: RequestText;
-}
+};
 
 /** How an agent run ended. A refused run is a predictable failure, not a crash of the app. */
 export type AgentRunOutcome =

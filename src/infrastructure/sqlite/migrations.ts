@@ -42,4 +42,60 @@ export const migrations: readonly string[] = [
      dispatched_at INTEGER
    ) STRICT;
    CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
+  `CREATE TABLE escalations (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     raised_by TEXT NOT NULL,
+     question TEXT NOT NULL,
+     raised_at INTEGER NOT NULL,
+     judgment TEXT,
+     reason TEXT,
+     decided_at INTEGER,
+     CHECK ((judgment IS NULL AND reason IS NULL AND decided_at IS NULL) OR
+            (judgment IS NOT NULL AND reason IS NOT NULL AND decided_at IS NOT NULL))
+   ) STRICT;
+   CREATE INDEX escalations_by_organization ON escalations (organization_id, raised_at);
+   CREATE TABLE events_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('unclaimed-task-exists', 'escalation-raised', 'decision-recorded')),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     occurred_at INTEGER NOT NULL,
+     dispatched_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     CHECK ((kind = 'unclaimed-task-exists') = (escalation_id IS NULL))
+   ) STRICT;
+   INSERT INTO events_next (rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at)
+     SELECT rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at FROM events;
+   DROP TABLE events;
+   ALTER TABLE events_next RENAME TO events;
+   CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
+  `CREATE TABLE context_additions (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     escalation_id TEXT NOT NULL REFERENCES escalations (id),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     layer TEXT NOT NULL CHECK (layer IN ('one-off', 'universal-way-of-thinking',
+                                          'situational-way-of-thinking', 'purpose-context')),
+     placement TEXT NOT NULL CHECK (placement IN ('kept-with-task', 'applied', 'awaiting-owner-review')),
+     location TEXT,
+     text TEXT NOT NULL,
+     added_by TEXT NOT NULL,
+     added_at INTEGER NOT NULL,
+     CHECK ((placement = 'kept-with-task') = (location IS NULL)),
+     CHECK ((layer = 'one-off' AND placement = 'kept-with-task') OR
+            (layer = 'purpose-context' AND placement = 'applied') OR
+            (layer IN ('universal-way-of-thinking', 'situational-way-of-thinking')
+             AND placement = 'awaiting-owner-review'))
+   ) STRICT;
+   CREATE INDEX context_additions_by_organization ON context_additions (organization_id, added_at);`,
+  // Reconstruct the old block for existing reviews without changing the working copies.
+  `ALTER TABLE context_additions ADD COLUMN appended TEXT;
+   UPDATE context_additions
+   SET appended = '## Decision ' || escalation_id || ' (' ||
+       (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', decided_at / 1000.0, 'unixepoch')
+        FROM escalations WHERE id = context_additions.escalation_id) ||
+       ')' || char(10, 10) || text || char(10, 10)
+   WHERE placement = 'awaiting-owner-review';`,
 ];

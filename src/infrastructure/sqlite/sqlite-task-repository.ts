@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { TaskRepository } from "../../application/task-repository.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
-import type { OrganizationEvent } from "../../domain/organization-event.js";
+import type { EventOf } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
@@ -64,7 +64,7 @@ const toTask = (row: TaskRow): Task => {
     : { ...claimed, state: "claimed" };
 };
 
-const readTaskRow = (row: Record<string, unknown> | undefined): Task | undefined => {
+export const readTaskRow = (row: Record<string, unknown> | undefined): Task | undefined => {
   if (row === undefined) return undefined;
   if (!isTaskRow(row)) throw new Error("tasks row has an unexpected shape");
   return toTask(row);
@@ -104,7 +104,7 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
     readTaskRow(findById.get(organizationId, taskId));
 
   return {
-    open: (task: UnclaimedTask, announcement: OrganizationEvent): Promise<void> =>
+    open: (task: UnclaimedTask, announcement: EventOf<"unclaimed-task-exists">): Promise<void> =>
       runAsPromise(() => {
         inTransaction(db, () => {
           insert.run(task.id, task.organizationId, task.request, task.createdAt.getTime());

@@ -1,11 +1,17 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { contextAdditionsResponse } from "../../contract/context-additions.js";
+import { fileContextStore } from "../../infrastructure/context/file-context-store.js";
+import { randomContextAdditionIdIssuer } from "../../infrastructure/ids/random-id-issuers.js";
+import { sqliteContextAdditionRepository } from "../../infrastructure/sqlite/sqlite-context-addition-repository.js";
+import { sqliteEscalationRepository } from "../../infrastructure/sqlite/sqlite-escalation-repository.js";
+import { escalationsResponse } from "../../contract/escalations.js";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { workBoardResponse } from "../../contract/work-board.js";
-import type { OrganizationId, TaskId } from "../../domain/ids.js";
+import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "../../infrastructure/sqlite/open-database.js";
 import { sqliteTaskRepository } from "../../infrastructure/sqlite/sqlite-task-repository.js";
@@ -23,11 +29,22 @@ beforeEach(async () => {
   mkdirSync(webRoot);
   writeFileSync(join(webRoot, "index.html"), "<html>entry</html>");
   writeFileSync(join(root, "secret.txt"), "do not serve");
+  const db = openDatabase(":memory:");
+  let event = 0;
+  let question = 0;
   let next = 0;
   allowedHosts = [];
   server = createServer(
     createRequestListener({
-      tasks: sqliteTaskRepository(openDatabase(":memory:")),
+      contextStore: fileContextStore({
+        organization: join(root, "organization"),
+        owner: join(root, "owner"),
+      }),
+      additions: sqliteContextAdditionRepository(db),
+      additionIds: randomContextAdditionIdIssuer,
+      tasks: sqliteTaskRepository(db),
+      escalations: sqliteEscalationRepository(db),
+      escalationIds: { issue: () => `q-${String(++question)}` as EscalationId },
       ids: {
         issue: () => {
           next += 1;
@@ -35,7 +52,7 @@ beforeEach(async () => {
         },
       },
       eventIds: {
-        issue: () => `e-${String(next)}` as EventId,
+        issue: () => `e-${String(++event)}` as EventId,
       },
       clock: { now: () => new Date("2026-12-14T00:00:00Z") },
       organizationId: "org" as OrganizationId,
@@ -239,5 +256,105 @@ describe("owner entry point over HTTP", () => {
     expect(encoded.body).not.toContain("do not serve");
     const plain = await rawGet("/../secret.txt");
     expect(plain.body).not.toContain("do not serve");
+  });
+});
+
+describe("escalations over HTTP", () => {
+  const path = "/api/tasks/t-1/escalations";
+  const decision = "/api/escalations/q-1/decision";
+  const body = { agentId: "a", question: " which? " };
+  const answer = { judgment: "A", reason: "fast" };
+  const list = async () =>
+    escalationsResponse.parse(await (await fetch(`${baseUrl}/api/escalations`)).json()).escalations;
+
+  it("only accepts valid additions after a decision and keeps task context local", async () => {
+    const url = "/api/escalations/q-1/context";
+    const entry = { agentId: "c", layer: "one-off", text: " note " };
+    expect((await post(url, entry)).status).toBe(404);
+    await post("/api/requests", { text: "compare\noptions" });
+    await post("/api/tasks/t-1/claim", { agentId: "a" });
+    await post(path, { ...body, question: "which\r\none?" });
+    const refused = await post(url, entry);
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: { code: "decision-not-recorded" } });
+    await post(decision, { judgment: "pick\nA", reason: "very\rfast" });
+    for (const invalid of [
+      { layer: "../x" },
+      { text: " " },
+      { text: "x".repeat(20_001) },
+      { agentId: "/" },
+    ]) {
+      expect((await post(url, { ...entry, ...invalid })).status).toBe(400);
+    }
+    const saved = await post(url, entry);
+    expect(saved.status).toBe(201);
+    const local: unknown = await saved.json();
+    expect(local).toMatchObject({ text: "note", placement: "kept-with-task", owner: "task" });
+    expect(local).not.toHaveProperty("location");
+    const root = join(webRoot, "..");
+    expect(existsSync(join(root, "organization"))).toBe(false);
+    expect(existsSync(join(root, "owner"))).toBe(false);
+
+    for (const layer of ["purpose-context", "situational-way-of-thinking"]) {
+      expect((await post(url, { ...entry, layer })).status).toBe(201);
+    }
+    const result = await fetch(`${baseUrl}/api/context-additions`);
+    const rows = contextAdditionsResponse.parse(await result.json()).contextAdditions;
+    const appended = "## 2026-12-14T00:00:00.000Z\n\nnote\n\n";
+    expect(rows).toMatchObject([
+      { placement: "awaiting-owner-review", appended },
+      { placement: "applied" },
+      local,
+    ]);
+    const heading = "## Decision q-1 (2026-12-14T00:00:00.000Z)\n\n";
+    const org = readFileSync(join(root, "organization", "purpose-context.md"), "utf8");
+    const provenance = [
+      "- 依頼: compare options",
+      "- 判断が要ったこと: which one?",
+      "- 判断: pick A",
+      "- 理由: very fast",
+    ];
+    expect(org).toBe(`${heading}${provenance.join("\n")}\n\nnote\n\n`);
+    const owner = join(root, "owner", "situational-way-of-thinking.md");
+    expect(readFileSync(owner, "utf8")).toBe(appended);
+  });
+
+  it("requires an active claim by the requesting agent", async () => {
+    expect((await post(path, body)).status).toBe(404);
+    await post("/api/requests", { text: "compare" });
+    for (const code of ["not-claimed", "claimed-by-another-agent", "already-completed"]) {
+      const result = await post(path, body);
+      expect(result.status).toBe(409);
+      expect(await result.json()).toMatchObject({ error: { code } });
+      if (code === "not-claimed") await post("/api/tasks/t-1/claim", { agentId: "b" });
+      if (code === "claimed-by-another-agent") {
+        await post("/api/tasks/t-1/report", { agentId: "b", artifact: "done" });
+      }
+    }
+    expect(await list()).toEqual([]);
+  });
+
+  it("lists open questions first and records the owner's answer once", async () => {
+    expect((await post(decision, answer)).status).toBe(404);
+    await post("/api/requests", { text: "compare" });
+    await post("/api/tasks/t-1/claim", { agentId: "a" });
+    expect((await post(path, { ...body, question: " " })).status).toBe(400);
+    const result = await post(path, body);
+    expect(result.status).toBe(201);
+    expect(await result.json()).toEqual({ escalationId: "q-1" });
+    await post(path, body);
+    expect((await post(decision, { ...answer, reason: "" })).status).toBe(400);
+    expect((await post(decision, { ...answer, judgment: "" })).status).toBe(400);
+    const response = await post(decision, answer);
+    expect(response.status).toBe(200);
+    const rows = await list();
+    expect(rows).toMatchObject([
+      { id: "q-2", state: "open", taskRequest: "compare", question: "which?", raisedBy: "a" },
+      { id: "q-1", state: "answered", ...answer },
+    ]);
+    expect(await response.json()).toEqual(rows[1]);
+    const again = await post(decision, answer);
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ error: { code: "already-answered" } });
   });
 });

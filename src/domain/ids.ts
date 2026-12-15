@@ -3,6 +3,8 @@ import { err, ok, type Result } from "./result.js";
 declare const brand: unique symbol;
 type Brand<T, Name extends string> = T & { readonly [brand]: Name };
 
+export type ContextAdditionId = Brand<string, "ContextAdditionId">;
+export type EscalationId = Brand<string, "EscalationId">;
 export type TaskId = Brand<string, "TaskId">;
 export type AgentId = Brand<string, "AgentId">;
 export type OrganizationId = Brand<string, "OrganizationId">;
@@ -31,3 +33,9 @@ export const parseAgentId = (raw: string): Result<AgentId, InvalidId> =>
 
 export const parseOrganizationId = (raw: string): Result<OrganizationId, InvalidId> =>
   parseId(raw) as Result<OrganizationId, InvalidId>;
+
+export const parseEscalationId = (raw: string): Result<EscalationId, InvalidId> =>
+  parseId(raw) as Result<EscalationId, InvalidId>;
+
+export const parseContextAdditionId = (raw: string): Result<ContextAdditionId, InvalidId> =>
+  parseId(raw) as Result<ContextAdditionId, InvalidId>;

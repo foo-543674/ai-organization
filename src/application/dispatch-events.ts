@@ -6,12 +6,15 @@ import type {
   AgentIdIssuer,
   AgentLauncher,
   AgentRunOutcome,
+  AssignmentEvent,
 } from "./agent-launcher.js";
+import type { EscalationRepository } from "./escalation-repository.js";
 import type { EventLog } from "./event-log.js";
 import type { TaskRepository } from "./task-repository.js";
 
 /** Why an event was taken but no agent was started for it. */
 export type EventSkipped =
+  | { readonly kind: "escalation-not-found"; readonly event: OrganizationEvent }
   | { readonly kind: "task-not-found"; readonly event: OrganizationEvent }
   | {
       readonly kind: "task-taken";
@@ -20,6 +23,7 @@ export type EventSkipped =
     };
 
 export interface DispatchEventsDeps {
+  readonly escalations: EscalationRepository;
   readonly events: EventLog;
   readonly tasks: TaskRepository;
   readonly agents: AgentLauncher;
@@ -51,15 +55,37 @@ export const dispatchEvents =
         deps.reportSkip({ kind: "task-not-found", event });
         continue;
       }
-      if (task.state !== "unclaimed") {
-        deps.reportSkip({ kind: "task-taken", state: task.state, event });
-        continue;
+      let trigger: AssignmentEvent;
+      if (event.kind === "unclaimed-task-exists") {
+        if (task.state !== "unclaimed") {
+          deps.reportSkip({ kind: "task-taken", state: task.state, event });
+          continue;
+        }
+        trigger = { kind: event.kind, event };
+      } else {
+        const escalation = await deps.escalations.find(event.organizationId, event.escalationId);
+        if (escalation?.taskId !== task.id) {
+          deps.reportSkip({ kind: "escalation-not-found", event });
+          continue;
+        }
+        if (event.kind === "escalation-raised") {
+          // The owner may already have answered before the dispatcher took this event.
+          const { id, organizationId, taskId, raisedBy, question, raisedAt } = escalation;
+          trigger = {
+            kind: event.kind,
+            event,
+            escalation: { state: "open", id, organizationId, taskId, raisedBy, question, raisedAt },
+          };
+        } else {
+          if (escalation.state !== "answered") throw new Error("decision event has no decision");
+          trigger = { kind: event.kind, event, escalation };
+        }
       }
       for (const role of rolesStartingOn(event.kind)) {
         const assignment: AgentAssignment = {
           role,
           agentId: deps.agentIds.issue(role),
-          event,
+          ...trigger,
           taskRequest: task.request,
         };
         runs.push(

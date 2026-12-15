@@ -1,3 +1,4 @@
+import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -83,6 +84,7 @@ describe("dispatchEvents with the SQLite event table", () => {
     const dispatch = dispatchEvents({
       events: sqliteEventLog(db),
       tasks,
+      escalations: sqliteEscalationRepository(db),
       agents: {
         launch: (assignment) => {
           launched.push(assignment);
@@ -165,6 +167,23 @@ describe("dispatchEvents with the SQLite event table", () => {
 });
 
 describe("migrations", () => {
+  it("preserves pending and dispatched events from version two", async () => {
+    const path = tempDbPath();
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT");
+    old.exec(migrations.slice(0, 2).join("\n"));
+    old.exec("INSERT INTO schema_version VALUES (2)");
+    await announce(sqliteTaskRepository(old), "t-1", 1);
+    await announce(sqliteTaskRepository(old), "t-2", 2);
+    old.exec("UPDATE events SET dispatched_at = 0 WHERE task_id = 't-1'");
+    old.close();
+    const db = openDatabase(path);
+    const events = sqliteEventLog(db);
+    expect((await events.takeNextUndispatched(at))?.taskId).toBe("t-2");
+    expect(await events.takeNextUndispatched(at)).toBeUndefined();
+    db.close();
+  });
+
   it("keeps tasks stored before completion existed", async () => {
     const path = tempDbPath();
     const old = new DatabaseSync(path);
