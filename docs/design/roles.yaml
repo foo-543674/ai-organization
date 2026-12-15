@@ -44,9 +44,9 @@ roles:
       - Task を引き受ける (引き受けを記録してから始める)
       - Task を遂行し、Artifact を出す
       - 判断できないことを Escalation にする
-    # 本体の API がこの権限を Agent ごとに確かめる仕組みはまだ無い (architecture.md「本体の API の認証」、DR-0007)
+    # 本体の API がこの権限を Agent ごとに確かめる方式は決めた (architecture.md「本体の API の認証」、ADR 0003) が、実装はまだ無い
     authority:
-      - まだ誰も引き受けていない Task を引き受ける (aiorg claim)
+      - 自分を起動した Task を、まだ誰も引き受けていなければ引き受ける (aiorg claim)
       - 自分が引き受けて、まだ終えていない Task についてだけ、Escalation を出し (aiorg escalate)、成果を報告する (aiorg report)
       - Context を読む (書かない)
     observes:
@@ -66,9 +66,9 @@ roles:
       - Decision の理由を Context の層に分ける (docs/design/context-layers.yaml)
       - 層ごとの持ち主のリポジトリへ書き足す
       - 次の似た仕事で、書き足した知識が効いたかを確かめる
-    # 本体の API がこの権限を Agent ごとに確かめる仕組みはまだ無い (architecture.md「本体の API の認証」、DR-0007)
+    # 本体の API がこの権限を Agent ごとに確かめる方式は決めた (architecture.md「本体の API の認証」、ADR 0003) が、実装はまだ無い
     authority:
-      - 記録された Decision の理由を、Context の層へ書き足す (aiorg context add)。書き足しの先は本体が層から決める
+      - 自分を起動した Decision の理由を、Context の層へ書き足す (aiorg context add)。書き足しの先は本体が層から決める
       - オーナーの層への書き足しは push の前で止まる。push はしない (context-layers.yaml の write_policy)
     observes:
       - 記録された Decision
