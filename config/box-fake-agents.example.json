@@ -1,0 +1,20 @@
+{
+  "agentUsers": { "firstUid": 61000, "count": 8, "homes": "/box/agent-homes" },
+  "agents": {
+    "executor": {
+      "command": ["sh", "/app/scripts/agents/fake-executor.sh"],
+      "passEnv": ["PATH"],
+      "timeoutMs": 60000
+    },
+    "context-curator": {
+      "command": ["sh", "/app/scripts/agents/fake-context-curator.sh"],
+      "passEnv": ["PATH"],
+      "timeoutMs": 60000
+    }
+  },
+  "contexts": {
+    "organization": "/box/contexts/organization",
+    "owner": "/box/contexts/owner"
+  },
+  "dispatchIntervalMs": 500
+}

@@ -21,7 +21,7 @@ jobs:
   # scripts/acceptance/verify.sh in the same reviewed change.
   gates:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -42,3 +42,13 @@ jobs:
         env:
           AIORG_CONTAINER_ENGINE: docker
         run: ./dev pnpm audit --audit-level high
+
+      # DO NOT REMOVE OR WEAKEN: prove agent isolation on the box OS with default capabilities.
+      - name: Box integration tests
+        run: |
+          docker build -f docker/box.Dockerfile --target box-test -t aiorg-box-test .
+          docker run --rm -e CI=true aiorg-box-test
+
+      # DO NOT REMOVE OR WEAKEN: prove startup isolation and the fake loop in the runtime image.
+      - name: Box smoke test
+        run: sh scripts/box/smoke.sh

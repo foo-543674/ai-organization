@@ -1,0 +1,36 @@
+# Use -p aiorg-<organization> for a separate volume per organization.
+# AIORG_BOX_CONFIG (required): absolute host path to the agents JSON.
+# AIORG_BOX_SECRETS (required): absolute host path to the server's environment file
+# (e.g. CLAUDE_CODE_OAUTH_TOKEN). Only passEnv names are forwarded to agents.
+# AIORG_BOX_PORT (default 8787): same loopback and server port for Host validation.
+# AIORG_ORGANIZATION_ID (default default): organization served by this box.
+services:
+  box:
+    image: localhost/aiorg-box:dev
+    build:
+      context: ..
+      dockerfile: docker/box.Dockerfile
+      target: box
+    env_file:
+      - "${AIORG_BOX_SECRETS:?Set AIORG_BOX_SECRETS}"
+    environment:
+      AIORG_CONFIG: /etc/aiorg/config.json
+      AIORG_ISOLATION_CHECK: always
+      AIORG_ORGANIZATION_ID: "${AIORG_ORGANIZATION_ID:-default}"
+      PORT: "${AIORG_BOX_PORT:-8787}"
+    ports:
+      - "127.0.0.1:${AIORG_BOX_PORT:-8787}:${AIORG_BOX_PORT:-8787}"
+    volumes:
+      - type: bind
+        source: "${AIORG_BOX_CONFIG:?Set AIORG_BOX_CONFIG}"
+        target: /etc/aiorg/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - storage:/box
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  storage:

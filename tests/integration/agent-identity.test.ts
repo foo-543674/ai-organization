@@ -169,12 +169,13 @@ const identityTests = () => {
     expect(await raw(curator, `escalations/${id}/context`, body)).toBe(201);
   }, 120_000);
 
-  it("prevents B reading A's environment, the owner key or the database", async () => {
+  it("blocks B from reading A's and the server's environments, owner key or database", async () => {
     const a = await executor();
     const b = await executor();
     const steps = await probeAccess(
       { dbPath, keyFile, contexts: [join(workDir, "organization")] },
       a.pid,
+      [process.pid, 1],
       a.agentId,
       runAs(b.uid),
     );

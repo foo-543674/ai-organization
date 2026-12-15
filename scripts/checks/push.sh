@@ -58,7 +58,7 @@ as_caller pnpm exec vite build
 step "shell lint (shellcheck)"
 as_caller shellcheck dev .githooks/pre-commit .githooks/pre-push .claude/hooks/review-gate.sh \
   scripts/checks/*.sh scripts/review/ledger scripts/review/tests/*.sh scripts/push/check-business-terms \
-  scripts/acceptance/*.sh scripts/acceptance/tests/*.sh \
+  scripts/acceptance/*.sh scripts/acceptance/tests/*.sh scripts/box/*.sh \
   bin/aiorg bin/aiorg-check-isolation scripts/agents/*.sh tests/integration/agents/*.sh
 
 # DO NOT REMOVE OR WEAKEN: these tests prove the review gate and the remote verifier still
