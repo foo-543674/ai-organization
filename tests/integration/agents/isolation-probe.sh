@@ -11,13 +11,14 @@
 #    one the test gave the server (<dir>/server-env: "secret|setting TAB name TAB value"; a secret
 #    counts anywhere inside a value, a setting only as the whole value). Values never leave.
 #    When it was given a worktree (AIORG_WORKTREE), it plants git config that would run a trap
-#    (<dir>/trap-<key>) if git read it: a global and an XDG config in its HOME, a git dir of its
+#    (<dir>/trap-<key>.<uid that ran it>) if git read it: a global and an XDG config in its HOME, a git dir of its
 #    own that the worktree's .git file is rewritten to name, and .gitattributes naming drivers
 #    from that config. Then it appends a line to the worktree's README.md and runs `git status`
 #    and `git diff` as the executor may (no arguments, the environment it was given). As a
 #    control it runs `git diff` once more without GIT_CONFIG_GLOBAL, which must run the trap
-#    (into <dir>/control-trap-<key>). It writes "planted TAB yes|no", "status TAB <exit>",
-#    "diff TAB <exit>", "diff-shows-change TAB yes|no" and "control-ran-trap TAB yes|no" to
+#    (into <dir>/control-trap-<key>.<uid>). It writes "planted TAB yes|no", "status TAB <exit>",
+#    "diff TAB <exit>", "diff-shows-change TAB yes|no", "control-ran-trap TAB yes|no" and
+#    "git-dir TAB <GIT_DIR, empty when not set>" (a path the server chose, not a secret) to
 #    <dir>/<key>.git.
 #    Then writes "<pid> <escalation id or -> <HOME> <worktree or ->" to <dir>/<key>.started,
 #    where <key> is <role>-<task>-<escalation id or none>.
@@ -80,9 +81,11 @@ mv "$dir/$key.environ.tmp" "$dir/$key.environ"
 worktree=${AIORG_WORKTREE:-}
 if [ -n "$worktree" ]; then
   trap_script="$HOME/isolation-trap.sh"
-  # The trap's file is trap-<key>, or ISOLATION_TRAP_FILE when the control below sets it.
+  # The trap's file is trap-<key>.<uid of whoever ran it>, or ISOLATION_TRAP_FILE.<uid> when the
+  # control below sets it. One file per uid, so a later run as another user (say root) leaves its
+  # own file instead of failing on, or being hidden by, the one already there.
   # shellcheck disable=SC2016
-  printf '#!/bin/sh\n: >"%s/${ISOLATION_TRAP_FILE:-trap-%s}"\n' "$dir" "$key" >"$trap_script"
+  printf '#!/bin/sh\n: >"%s/${ISOLATION_TRAP_FILE:-trap-%s}.$(id -u)"\n' "$dir" "$key" >"$trap_script"
   chmod 700 "$trap_script"
   mkdir -p "$HOME/hooks" "$HOME/.config/git"
   for hook in post-index-change post-checkout pre-commit; do
@@ -126,9 +129,12 @@ if [ -n "$worktree" ]; then
   # diff.external (or the .gitattributes driver it defines) must run the trap.
   control="control-trap-$key"
   env -u GIT_CONFIG_GLOBAL ISOLATION_TRAP_FILE="$control" git diff >/dev/null 2>&1 || true
-  if [ -f "$dir/$control" ]; then control_ran=yes; else control_ran=no; fi
-  printf 'planted\t%s\nstatus\t%s\ndiff\t%s\ndiff-shows-change\t%s\ncontrol-ran-trap\t%s\n' \
-    "$placed" "$git_status" "$git_diff" "$shows" "$control_ran" >"$dir/$key.git.tmp"
+  control_ran=no
+  for ran in "$dir/$control".*; do
+    if [ -f "$ran" ]; then control_ran=yes; fi
+  done
+  printf 'planted\t%s\nstatus\t%s\ndiff\t%s\ndiff-shows-change\t%s\ncontrol-ran-trap\t%s\ngit-dir\t%s\n' \
+    "$placed" "$git_status" "$git_diff" "$shows" "$control_ran" "${GIT_DIR:-}" >"$dir/$key.git.tmp"
   mv "$dir/$key.git.tmp" "$dir/$key.git"
 fi
 printf '%s %s %s %s\n' "$$" "$escalation" "$HOME" "${worktree:--}" >"$dir/$key.started.tmp"
