@@ -8,7 +8,8 @@ step() {
   printf '\n==> %s\n' "$*"
 }
 
-# DO NOT REMOVE OR WEAKEN: formatting, lint and type checks are the commit gate (AGENTS.md).
+# DO NOT REMOVE OR WEAKEN: formatting, lint and type checks are the commit gate (AGENTS.md "レビューゲート",
+# .agents/rules/workflow.md).
 step "format check (prettier)"
 pnpm exec prettier --check .
 

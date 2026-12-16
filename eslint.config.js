@@ -1,16 +1,17 @@
 // @ts-check
-// Lint rules. Changing this file changes a gate, so it is a protected file (see CODEOWNERS).
+// Lint rules. Not a protected file (docs/remote-acceptance.md "何を保護するか"): which checks run is
+// fixed by scripts/checks/, the rules here are guarded by review. Do not loosen them to pass a gate.
 import js from "@eslint/js";
 import globals from "globals";
 import reactHooks from "eslint-plugin-react-hooks";
 import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
-// AGENTS.md "語彙定義義務": vague container words must not be structural names.
+// .agents/rules/development.md "語彙定義義務": vague container words must not be structural names.
 const forbiddenWords =
   "(Service|Services|Manager|Managers|Helper|Helpers|Util|Utils|Utility|Utilities|Processor|Processors|Worker|Workers|Engine|Engines)$";
 const forbiddenWordMessage =
-  "Vague structural word (Service/Manager/Helper/Utility/Processor/Worker/Engine). Name the responsibility as verb + object (AGENTS.md 語彙定義義務).";
+  "Vague structural word (Service/Manager/Helper/Utility/Processor/Worker/Engine). Name the responsibility as verb + object (.agents/rules/development.md 語彙定義義務).";
 
 const vocabularyRules = [
   { selector: `ClassDeclaration[id.name=/${forbiddenWords}/]`, message: forbiddenWordMessage },
@@ -25,7 +26,7 @@ const vocabularyRules = [
   { selector: `FunctionDeclaration[id.name=/${forbiddenWords}/]`, message: forbiddenWordMessage },
 ];
 
-// AGENTS.md: failures that callers can predict are values (Result), exceptions are for bugs.
+// .agents/rules/development.md: failures that callers can predict are values (Result), exceptions are for bugs.
 const domainRules = [
   ...vocabularyRules,
   {

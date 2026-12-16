@@ -22,7 +22,7 @@ description: このリポジトリの変更 (staged diff か base との差分) 
 - 対象 diff:
   - commit の前: `git diff --cached`
   - push の前: base (既定は `origin/main`、無ければ `main`) との merge-base から HEAD までの `git diff`
-- 承認済みの要件・制約・設計判断: `AGENTS.md`、`docs/design/`、`docs/acceptance/`、`.contexts/bootstrap-decisions.md`、関係する判断依頼 (`.contexts/decision-requests.md`)
+- 承認済みの要件・制約・設計判断: `AGENTS.md`、`.agents/rules/` (AGENTS.md と食い違ったら AGENTS.md が勝つ)、`docs/design/`、`docs/acceptance/`、`.contexts/bootstrap-decisions.md`、関係する判断依頼 (`.contexts/decision-requests.md`)
 - 既存の台帳: `scripts/review/ledger show`
 - 解消確認のとき: 実装側が渡す変更内容・再現手順・検証結果 (結論は受け取らない)
 

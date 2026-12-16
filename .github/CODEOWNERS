@@ -1,24 +1,65 @@
 # Protected criteria files (docs/remote-acceptance.md "保護する基準ファイル").
-# This file is the canonical list of protected paths; scripts/acceptance/verify.sh reads it from
-# the default branch. A change to any path below is shown as "人間の確認が必要、受け入れ保証なし"
-# until someone other than the PR author approves the current HEAD.
+# This file is the canonical list of protected paths; scripts/acceptance/verify.sh and
+# scripts/checks/approval-split.sh read it from the default branch. A change to any path below is
+# shown as "人間の確認が必要、受け入れ保証なし" until someone other than the PR author approves the
+# current HEAD.
+#
+# A path is listed only when it falls under one of the four kinds in docs/remote-acceptance.md
+# (the table there names the kind of each line): it decides the acceptance verdict, it decides
+# the AI's own permissions, it stops a fatal loss, or it runs on the owner's host with the owner's
+# permissions. A test of a protected file is protected too, because the approval split refuses a
+# branch that changes one without the other. List files, not directories, unless every file that
+# could ever be put in the directory falls under a kind (workflows, git hooks, .claude/).
 
-/AGENTS.md                      @foo-543674
-/docs/review-contract.md        @foo-543674
-/docs/remote-acceptance.md      @foo-543674
-/.github/                       @foo-543674
-/.githooks/                     @foo-543674
-/.claude/                       @foo-543674
-/.agents/                       @foo-543674
-/scripts/                       @foo-543674
-/dev                            @foo-543674
-/docker/                        @foo-543674
-/.dependency-cruiser.*          @foo-543674
-/eslint.config.*                @foo-543674
-/.eslintrc*                     @foo-543674
-/tsconfig*.json                 @foo-543674
-/vitest.config.*                @foo-543674
-/vitest.workspace.*             @foo-543674
-/.prettierrc*                   @foo-543674
-/prettier.config.*              @foo-543674
-/.prettierignore                @foo-543674
+# --- decides the acceptance verdict ------------------------------------------------------------
+/.github/CODEOWNERS                              @foo-543674
+/.github/workflows/                              @foo-543674
+/docs/review-contract.md                         @foo-543674
+/docs/remote-acceptance.md                       @foo-543674
+/scripts/acceptance/collect.sh                   @foo-543674
+/scripts/acceptance/verify.sh                    @foo-543674
+/scripts/acceptance/tests/run.sh                 @foo-543674
+/scripts/acceptance/tests/workflow.sh            @foo-543674
+/scripts/checks/approval-split.sh                @foo-543674
+/scripts/checks/tests/approval-split.sh          @foo-543674
+/scripts/checks/commit.sh                        @foo-543674
+/scripts/checks/push.sh                          @foo-543674
+/scripts/review/ledger                           @foo-543674
+/scripts/review/tests/run.sh                     @foo-543674
+/scripts/review/tests/hook.sh                    @foo-543674
+
+# --- decides the AI's own permissions ----------------------------------------------------------
+/AGENTS.md                                       @foo-543674
+/CLAUDE.md                                       @foo-543674
+/GEMINI.md                                       @foo-543674
+/.cursorrules                                    @foo-543674
+/.github/copilot-instructions.md                 @foo-543674
+/.claude/                                       @foo-543674
+/.mcp.json                                       @foo-543674
+/.codex/                                         @foo-543674
+/.gemini/                                        @foo-543674
+
+# --- stops a fatal loss (leak, security hole, escape from the box) -----------------------------
+/scripts/push/check-business-terms               @foo-543674
+/docker/box.Dockerfile                           @foo-543674
+/docker/box.compose.yaml                         @foo-543674
+/.dockerignore                                   @foo-543674
+/bin/aiorg-check-isolation                       @foo-543674
+/src/check-agent-isolation.ts                    @foo-543674
+/src/prepare-storage.ts                          @foo-543674
+/src/infrastructure/agents/check-agent-isolation.ts       @foo-543674
+/src/infrastructure/agents/check-agent-isolation.test.ts  @foo-543674
+/src/infrastructure/agents/command-agent-launcher.ts      @foo-543674
+/src/infrastructure/agents/command-agent-launcher.test.ts @foo-543674
+/src/infrastructure/agents/agent-user-pool.ts             @foo-543674
+/src/infrastructure/agents/agent-user-pool.test.ts        @foo-543674
+/src/main.ts                                     @foo-543674
+/scripts/box/smoke.sh                            @foo-543674
+/scripts/box/integration.sh                      @foo-543674
+/tests/integration/agent-identity.test.ts        @foo-543674
+/docker/dev.Dockerfile                           @foo-543674
+/docker/dev-image.env                            @foo-543674
+
+# --- runs on the owner's host with the owner's permissions -------------------------------------
+/dev                                             @foo-543674
+/.githooks/                                      @foo-543674

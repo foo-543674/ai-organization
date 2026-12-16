@@ -34,7 +34,8 @@ case $AIORG_AGENT_USERS in
 esac
 export AIORG_AGENT_USERS
 
-# DO NOT REMOVE OR WEAKEN: tests, architecture tests and the build are the push gate (AGENTS.md).
+# DO NOT REMOVE OR WEAKEN: tests, architecture tests and the build are the push gate (AGENTS.md "レビューゲート",
+# .agents/rules/workflow.md).
 step "tests (vitest)"
 as_caller pnpm exec vitest run --exclude 'tests/integration/**'
 
