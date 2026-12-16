@@ -42,11 +42,16 @@
 # --- stops a fatal loss (leak, security hole, escape from the box) -----------------------------
 # The box's isolation is protected through its checks, not its implementation: the launcher, the
 # user pool, the task worktrees, main.ts and the startup probe are left out, because breaking a property fails the
-# checks below in CI. vitest.config.ts decides which tests (so whether these checks) run.
+# checks below in CI. vitest.config.ts decides which tests (so whether these checks) run. What the
+# checks allow (environment names, files that may start processes, the shape of every compose file
+# under docker/, the host launcher's roles) is the agent policy, tests/agent-policy.yaml; the
+# compose files themselves are left out, because tests/agent-policy.test.ts holds them to it.
 /scripts/push/check-business-terms               @foo-543674
 /docker/box.Dockerfile                           @foo-543674
-/docker/box.compose.yaml                         @foo-543674
 /.dockerignore                                   @foo-543674
+/tests/agent-policy.yaml                         @foo-543674
+/tests/agent-policy.ts                           @foo-543674
+/tests/agent-policy.test.ts                      @foo-543674
 /tests/integration/agent-isolation.test.ts       @foo-543674
 /tests/integration/agents/isolation-probe.sh     @foo-543674
 /tests/agent-process-paths.test.ts               @foo-543674
@@ -58,3 +63,5 @@
 # --- runs on the owner's host with the owner's permissions -------------------------------------
 /dev                                             @foo-543674
 /.githooks/                                      @foo-543674
+# The host launcher (plan step b4); empty until then, protected ahead so it never lands unprotected.
+/host/                                           @foo-543674

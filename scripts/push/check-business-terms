@@ -3,8 +3,9 @@
 # Stops a push whose commits contain a term from the owner's list, so business context does not
 # reach the public repository. The list itself is business context and never lives in this
 # repository: AIORG_BUSINESS_TERMS_FILE points to it (one term per line, '#' comments).
-# Inside ai-box the list is required (no owner looks at the diff there). On the host the check runs
-# only when the list is configured (the owner looks at the diff of host AI pushes).
+# Inside ai-box and inside an Organization's box the list is required (no owner looks at the diff
+# there; DR-0019 A for the box's executor). On the host the check runs only when the list is
+# configured (the owner looks at the diff of host AI pushes).
 #
 # usage: check-business-terms [<remote name or URL>]   (pre-push passes its $1)
 # stdin: "<local ref> <local sha> <remote ref> <remote sha>" per line (githooks(5)).
@@ -25,8 +26,14 @@ die() {
 }
 
 # ai-box passes GH_APP_ID from secrets/.env and mounts the App key at this path (ai-box compose.yaml).
+# An Organization's box: the launcher gives every agent AIORG_ROLE, and docker/box.compose.yaml
+# mounts the agent config at /etc/aiorg/config.json (read-only, so an agent that drops AIORG_ROLE
+# from its environment is still inside). NOTE: unverified in a running box; the check of the
+# mount path is by reading docker/box.compose.yaml. To verify: in the box, as the executor, run
+# `git push --dry-run` without AIORG_BUSINESS_TERMS_FILE and see pre-push stop.
 in_box=no
-if [ -n "${GH_APP_ID:-}" ] || [ -e /run/ai-box-secrets/app-private-key.pem ]; then
+if [ -n "${GH_APP_ID:-}" ] || [ -e /run/ai-box-secrets/app-private-key.pem ] ||
+  [ -n "${AIORG_ROLE:-}" ] || [ -e /etc/aiorg/config.json ]; then
   in_box=yes
 fi
 
@@ -34,7 +41,7 @@ list=${AIORG_BUSINESS_TERMS_FILE:-}
 if [ -z "$list" ]; then
   # DO NOT REMOVE OR WEAKEN: inside ai-box a push is never let through unchecked.
   [ "$in_box" = yes ] &&
-    die "inside ai-box, AIORG_BUSINESS_TERMS_FILE must point to the business-term list (set it in ai-box secrets/.env)."
+    die "inside ai-box or an Organization's box, AIORG_BUSINESS_TERMS_FILE must point to the business-term list (ai-box: set it in secrets/.env; the box: the server passes it to the executor)."
   exit 0
 fi
 if [ ! -f "$list" ] || [ ! -r "$list" ]; then

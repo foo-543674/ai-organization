@@ -196,18 +196,18 @@ head=$(git -C "$repo" rev-parse HEAD)
 other=$(git -C "$repo" rev-parse main)
 zero=0000000000000000000000000000000000000000
 if printf 'refs/heads/feature %s refs/heads/feature %s\n' "$head" "$zero" |
-  (cd "$repo" && unset GH_APP_ID AIORG_BUSINESS_TERMS_FILE && sh .githooks/pre-push origin url >/dev/null 2>&1); then
+  (cd "$repo" && unset GH_APP_ID AIORG_ROLE AIORG_BUSINESS_TERMS_FILE && sh .githooks/pre-push origin url >/dev/null 2>&1); then
   pass "pre-push allows the reviewed HEAD"
 else fail "pre-push allows the reviewed HEAD"; fi
 if printf 'refs/heads/feature %s refs/heads/feature %s\nrefs/heads/main %s refs/heads/main %s\n' \
   "$head" "$zero" "$other" "$zero" |
-  (cd "$repo" && unset GH_APP_ID AIORG_BUSINESS_TERMS_FILE && sh .githooks/pre-push origin url >/dev/null 2>&1); then
+  (cd "$repo" && unset GH_APP_ID AIORG_ROLE AIORG_BUSINESS_TERMS_FILE && sh .githooks/pre-push origin url >/dev/null 2>&1); then
   fail "pre-push checks every ref, not only the first (stdin is not consumed by ./dev)"
 else pass "pre-push checks every ref, not only the first (stdin is not consumed by ./dev)"; fi
 
 # --- business-term check in pre-push (AGENTS.md "push と PR の受け入れ") ------------------------
-# The terms are fictitious. The tests run in the dev image, where /run/ai-box-secrets does not exist,
-# so GH_APP_ID alone decides "inside ai-box" here.
+# The terms are fictitious. The tests run in the dev image, where /run/ai-box-secrets and
+# /etc/aiorg/config.json do not exist, so GH_APP_ID and AIORG_ROLE alone decide "inside a box" here.
 terms="$work/terms.txt"
 printf '# fictitious terms\n\n  zorblax  \r\n\nquuxfrobnicator\n' >"$terms"
 
@@ -227,12 +227,12 @@ term_commit() {
   git -C "$repo" add -A
   git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "$3"
 }
-# $@: env assignments; GH_APP_ID and AIORG_BUSINESS_TERMS_FILE are unset unless given.
+# $@: env assignments; GH_APP_ID, AIORG_ROLE and AIORG_BUSINESS_TERMS_FILE are unset unless given.
 # push_remote / push_ref / push_remote_sha describe the push (reset by term_repo). Output in $work/out.
 term_push() {
   L round push completed --reviewer test >/dev/null
   printf 'refs/heads/feature %s %s %s\n' "$(git -C "$repo" rev-parse HEAD)" "$push_ref" "$push_remote_sha" |
-    (cd "$repo" && unset GH_APP_ID AIORG_BUSINESS_TERMS_FILE &&
+    (cd "$repo" && unset GH_APP_ID AIORG_ROLE AIORG_BUSINESS_TERMS_FILE &&
       env "$@" sh .githooks/pre-push "$push_remote" url >"$work/out" 2>&1)
 }
 # $1: test name. Expects the push to be blocked with a line matching $2 in the output.
@@ -282,6 +282,15 @@ elif grep -q 'AIORG_BUSINESS_TERMS_FILE' "$work/out"; then
   pass "pre-push inside ai-box blocks when no term list is configured"
 else
   fail "pre-push inside ai-box blocks when no term list is configured"
+  sed 's/^/    /' "$work/out"
+fi
+
+if term_push AIORG_ROLE=executor; then
+  fail "pre-push inside an Organization's box (an agent's AIORG_ROLE) blocks when no term list is configured"
+elif grep -q 'AIORG_BUSINESS_TERMS_FILE' "$work/out"; then
+  pass "pre-push inside an Organization's box (an agent's AIORG_ROLE) blocks when no term list is configured"
+else
+  fail "pre-push inside an Organization's box (an agent's AIORG_ROLE) blocks when no term list is configured"
   sed 's/^/    /' "$work/out"
 fi
 
