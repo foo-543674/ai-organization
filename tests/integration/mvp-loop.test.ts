@@ -44,7 +44,7 @@ agentSuite("MVP loop", () => {
     }, 20_000);
     expect(resumed).toMatchObject({
       claimedBy: open.raisedBy,
-      artifact: `test executor resumed with the owner's judgment: ${answer.judgment}`,
+      artifact: `fake executor resumed with the owner's judgment: ${answer.judgment}`,
     });
 
     const additions = await waitFor(async () => {

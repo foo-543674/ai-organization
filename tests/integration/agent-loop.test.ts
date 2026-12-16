@@ -48,7 +48,10 @@ agentSuite("agent loop through real processes", () => {
       const task = (await fetchBoard()).find((t) => t.id === taskId);
       return task?.state === "completed" ? task : undefined;
     }, 20_000);
-    expect(resumed).toMatchObject({ claimedBy: open.raisedBy });
+    expect(resumed).toMatchObject({
+      claimedBy: open.raisedBy,
+      artifact: `fake executor resumed with the owner's judgment: ${answer.judgment}`,
+    });
   }, 60_000);
 
   let completed: Extract<WorkBoardTask, { state: "completed" }>;

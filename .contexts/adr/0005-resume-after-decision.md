@@ -51,7 +51,7 @@
 ## 引き受けること
 
 - `abandoned` の Task を続ける操作は無い。続けるにはオーナーが同じ依頼をもう一度出す。それまでに答えた判断はコンテキストに書き足されているので、出し直した依頼では聞かずに済む見込み (本物での観測はまだ。ADR 0004「引き受けること」の NOTE)
-- 仮の遂行役 (`scripts/agents/fake-executor.sh`。基準ファイル) は再開を知らない。再開の起動でも最初に `aiorg claim` を呼んで断られ、失敗で終わり、Task は `abandoned` (`failed`) になる。結合テストは `tests/` の中の仮 (`tests/integration/agents/executor.sh`) で再開を確かめる。仮の遂行役を再開に対応させることは `.contexts/decision-requests.md` DR-0011 で決まった (A、2026-12-15)。変更はブランチ `feat/fake-executor-resume` (基準ファイルなのでオーナーの承認を経てマージする)。この項は、その変更がマージされたときに更新する
+- 仮の遂行役 (`scripts/agents/fake-executor.sh`。基準ファイル) は、再開の起動 (`AIORG_ESCALATION_ID` がある) では `aiorg claim` を呼ばず、割り当ての `Judgment 1` の欄を成果として報告する。その欄が無ければ報告せずに exit 1 で終わり、Task は止まる。`.contexts/decision-requests.md` DR-0011 (A、2026-12-15) で決まり、PR #13 でマージされた。結合テスト (`tests/integration/mvp-loop.test.ts`・`agent-loop.test.ts`) は再開も仮の遂行役で回し (テスト用の `tests/integration/agents/executor.sh` は再開を仮の遂行役に渡す)、再開の分岐そのものは `tests/integration/fake-executor.test.ts` が確かめる
 - 本体が SIGKILL や電源断で落ちたとき、動いていた起動の Task は `claimed` のまま残る (起動時に片付けない)。待っていた再開も失われる (同じ Agent の起動の順番は本体のメモリの中にだけある)
 - 時刻での見分け (決定 5) は、本体の時計が起動の間に戻らない前提 (NTP の大きな補正で戻ると、起動の間の Escalation を見落として `abandoned` にしうる)。再開は答えの後に始まり、答えは問いの後なので、前の起動の Escalation を起動の間のものと取り違えることはない
 - 再開した遂行役には、前の起動の作業の途中の状態 (セッション・ファイル) を渡さない (`--no-session-persistence`、ホームは割り当てのたびに消す)。渡すのは依頼・判断と理由・コンテキストだけ
