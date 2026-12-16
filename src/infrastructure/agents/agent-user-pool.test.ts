@@ -51,6 +51,32 @@ it("cleans previous runs, ignores zombies, resets homes and queues in order", as
   await pool.release(b.uid);
   expect(await second).toEqual(b);
 });
+it("reports a process left behind only for a user taken out of the pool", async () => {
+  const { pool, state } = setup(true);
+  state("Z");
+  const a = await pool.acquire();
+  const b = await pool.acquire();
+  // A leased or released user is not "left behind", even while it runs (a new lease).
+  state("R");
+  expect(await pool.leftBehind(a.uid)).toBe(false);
+  // The stuck process survives the clean on release, so the user is quarantined.
+  await pool.release(a.uid);
+  expect(await pool.leftBehind(a.uid)).toBe(true);
+  state("Z");
+  expect(await pool.leftBehind(a.uid)).toBe(false);
+  expect(await pool.leftBehind(b.uid)).toBe(false);
+});
+it("retires a leased user: stops its processes and never leases it again", async () => {
+  const { pool, killed, quarantined, state } = setup();
+  const a = await pool.acquire();
+  state("R");
+  killed.length = 0;
+  await pool.retire(a.uid);
+  expect(killed).toEqual([61000]);
+  expect(quarantined).toEqual([61000]);
+  expect((await pool.acquire()).uid).toBe(61001);
+  await expect(pool.retire(a.uid)).rejects.toThrow();
+});
 it("quarantines survivors and refuses unsafe kill targets", async () => {
   const { pool, state, killed, quarantined } = setup(true);
   state("Z");

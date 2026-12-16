@@ -103,6 +103,10 @@ const ruleAllows = (rule: string, command: string): boolean =>
  */
 const expectExamplesAllowed = (role: string, text: string): void => {
   const rules = allowedRules(role, "Bash");
+  // git commands are allowed only in their exact, argument-free form (ADR 0006).
+  for (const [, command] of text.matchAll(/`(git [^`]*)`/g)) {
+    expect(rules, command).toContain(command);
+  }
   const examples = [...text.matchAll(/`(aiorg [^`]*)`/g)].map((match) => match[1] ?? "");
   expect(examples.length).toBeGreaterThan(0);
   for (const example of examples) {
@@ -119,16 +123,80 @@ const expectExamplesAllowed = (role: string, text: string): void => {
   }
 };
 
+/** The box config's worktrees directory; the Edit rule and --add-dir name it. */
+const WORKTREES = "/box/worktrees";
+
 /** The executor writes one file, and the config allows the Write tool on exactly that file. */
 const expectResultFileAllowed = (text: string): void => {
   expect(text).toContain(`Write the result itself with the Write tool to ${artifactFile}.`);
   expect(text).toContain(`\`aiorg report --artifact-file ${artifactFile}\``);
   expect(text).toContain(`Never write any file other than ${artifactFile}`);
   expect(toolsOf("executor")).toContain("Write");
-  // Claude Code checks Write against Edit rules; `~` is the run's home (HOME).
-  expect(allowedRules("executor", "Edit")).toEqual([`~/${ARTIFACT_FILE_NAME}`]);
+  // Claude Code checks Write against Edit rules; `~` is the run's home (HOME), `//` is absolute.
+  expect(allowedRules("executor", "Edit")).toEqual([`~/${ARTIFACT_FILE_NAME}`, `/${WORKTREES}/**`]);
   expect(allowedRules("executor", "Write")).toEqual([]);
 };
+
+const worktree = `${WORKTREES}/task`;
+
+const executorRun = (kind: "unclaimed-task-exists" | "task-resumed"): AgentAssignment =>
+  kind === "unclaimed-task-exists"
+    ? {
+        ...assignment,
+        role: "executor",
+        kind,
+        event: { ...event, kind: "unclaimed-task-exists" },
+      }
+    : {
+        ...assignment,
+        role: "executor",
+        kind,
+        event: { ...event, kind: "decision-recorded", escalationId: escalation.id },
+        decisions: [],
+      };
+
+it("lets the executor edit only its worktree and see changes with argument-free git", () => {
+  const command = commandOf("executor");
+  expect(toolsOf("executor")).toEqual(["Read", "Grep", "Glob", "Bash", "Edit", "Write"]);
+  expect(allowedRules("executor", "Bash").filter((rule) => rule.startsWith("git"))).toEqual([
+    "git status",
+    "git diff",
+  ]);
+  expect(command.join(" ")).toContain(`--add-dir ${WORKTREES}`);
+  // The worktree's own .claude settings, skills and subagents are not loaded.
+  expect(command.join(" ")).toContain("--setting-sources user");
+  // The curator gets none of it.
+  expect(allowedRules("context-curator", "Bash").some((rule) => rule.startsWith("git"))).toBe(
+    false,
+  );
+});
+
+it.each(["unclaimed-task-exists", "task-resumed"] as const)(
+  "tells a %s executor to change files only in the worktree and to report the diff",
+  (kind) => {
+    const text = describeAssignment(executorRun(kind), delimiter, dirs, home, worktree);
+    expectExamplesAllowed("executor", text);
+    expect(text).toContain(`checked out for this task at ${worktree}`);
+    expect(text).toContain(`Change files only under ${worktree}/`);
+    expect(text).toContain(
+      `Never write any file other than ${artifactFile} and files under ${worktree}/, and do not commit or push.`,
+    );
+    expect(text).toContain("run exactly `git status` or `git diff`");
+    expect(text).toContain("Do not commit, push, install, build or run tests");
+    expect(text).toContain("```diff fenced block");
+    expect(text.includes("earlier run on this task")).toBe(kind === "task-resumed");
+    // The result still goes through the artifact file.
+    expect(text).toContain(`\`aiorg report --artifact-file ${artifactFile}\``);
+  },
+);
+
+it("says nothing about code when the organization has no code repository", () => {
+  for (const kind of ["unclaimed-task-exists", "task-resumed"] as const) {
+    const text = describeAssignment(executorRun(kind), delimiter, dirs, home);
+    expect(text).not.toContain("git");
+    expect(text).not.toContain("worktree");
+  }
+});
 
 it("gives the context curator no tool that writes files", () => {
   expect(toolsOf("context-curator")).not.toContain("Write");

@@ -12,6 +12,7 @@ import { createServer } from "node:http";
 import { dispatchEvents } from "./application/dispatch-events.js";
 import { parseOrganizationId } from "./domain/ids.js";
 import { commandAgentLauncher } from "./infrastructure/agents/command-agent-launcher.js";
+import { taskWorktrees } from "./infrastructure/code/task-worktrees.js";
 import { systemClock } from "./infrastructure/clock/system-clock.js";
 import {
   randomAgentIdIssuer,
@@ -60,16 +61,31 @@ const reportError = (error: unknown): void => {
   console.error(error);
 };
 
+const pool = agentUserPool(config.value.agentUsers, {
+  quarantine: (uid, error) => {
+    console.error("Quarantined agent uid", uid, error);
+  },
+});
+const code = config.value.codeRepository;
+const worktrees =
+  code === undefined ? undefined : taskWorktrees(code, { leftBehind: pool.leftBehind });
+if (worktrees !== undefined) {
+  // Only a claimed task can still be resumed; the others' worktrees are no longer needed
+  // (ADR 0006). Nothing has been dispatched yet, so no agent is using any of them.
+  const claimed = (await tasks.list(organization.value))
+    .filter((task) => task.state === "claimed")
+    .map((task) => task.id);
+  await worktrees.removeExcept(new Set(claimed)).catch(reportError);
+}
+
 const agents = commandAgentLauncher({
+  ...(worktrees === undefined ? {} : { worktrees }),
+  reportError,
   agents: config.value.agents,
   contextDirs: config.value.contextDirs,
   cliBinDir: config.value.cliBinDir,
   apiSocket,
-  pool: agentUserPool(config.value.agentUsers, {
-    quarantine: (uid, error) => {
-      console.error("Quarantined agent uid", uid, error);
-    },
-  }),
+  pool,
   hostEnv: process.env,
 });
 const dispatch = dispatchEvents({

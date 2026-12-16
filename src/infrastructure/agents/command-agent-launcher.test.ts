@@ -9,6 +9,7 @@ import type { AgentAssignment } from "../../application/agent-launcher.js";
 import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
+import type { TaskWorktrees } from "../code/task-worktrees.js";
 import type { AgentCommand } from "../config/read-config.js";
 import { commandAgentLauncher } from "./command-agent-launcher.js";
 
@@ -64,6 +65,7 @@ const agent = (script: string, overrides: Partial<AgentCommand> = {}): AgentComm
 const pool = {
   acquire: () => Promise.resolve({ uid: process.getuid?.() ?? 0, home: dir }),
   release: () => Promise.resolve(),
+  retire: () => Promise.resolve(),
 };
 const launcherWith = (command: AgentCommand) =>
   commandAgentLauncher({
@@ -320,5 +322,137 @@ describe("commandAgentLauncher", () => {
     await launcher.terminateAll();
     expect(launcher.identify(process.getuid?.() ?? 0)).toBeUndefined();
     expect((await run).kind).toBe("exited-with-failure");
+  });
+});
+
+describe("commandAgentLauncher with task worktrees", () => {
+  const uid = process.getuid?.() ?? 0;
+  const setup = (options: { prepare?: "fails"; takeBack?: "fails" } = {}) => {
+    const steps: string[] = [];
+    const worktree = { path: join(dir, "wt"), gitDir: join(dir, "clone.git", "worktrees", "t-1") };
+    const worktrees: TaskWorktrees = {
+      prepare: (taskId) => {
+        steps.push(`prepare ${taskId}`);
+        return Promise.resolve(
+          options.prepare === "fails"
+            ? { ok: false, error: { kind: "worktree-unavailable", reason: "offline" } }
+            : { ok: true, value: worktree },
+        );
+      },
+      lend: (lent, to) => {
+        steps.push(`lend ${lent.path} ${String(to)}`);
+        return Promise.resolve();
+      },
+      takeBack: (taken) => {
+        steps.push(`take back ${taken.path}`);
+        return options.takeBack === "fails"
+          ? Promise.reject(new Error("eperm"))
+          : Promise.resolve();
+      },
+      removeExcept: () => Promise.resolve(),
+    };
+    const errors: unknown[] = [];
+    const command = agent("cat > stdin.txt; env > env.txt");
+    const launcher = commandAgentLauncher({
+      agents: { executor: command, "context-curator": command },
+      contextDirs: { owner: "/owner", organization: "/org" },
+      cliBinDir: "/opt/aiorg/bin",
+      apiSocket: "/run/test.sock",
+      pool: {
+        acquire: () => {
+          steps.push("acquire");
+          return Promise.resolve({ uid, home: dir });
+        },
+        release: () => {
+          steps.push("release");
+          return Promise.resolve();
+        },
+        retire: () => {
+          steps.push("retire");
+          return Promise.resolve();
+        },
+      },
+      hostEnv: { PATH: process.env["PATH"], GIT_DIR: "/forged", AIORG_WORKTREE: "/forged" },
+      worktrees,
+      reportError: (error) => errors.push(error),
+    });
+    return { launcher, steps, worktree, errors };
+  };
+
+  it("lends the task's worktree to the run, points git at it and takes it back before release", async () => {
+    const { launcher, steps, worktree } = setup();
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
+    expect(steps).toEqual([
+      "acquire",
+      "prepare t-1",
+      `lend ${worktree.path} ${String(uid)}`,
+      `take back ${worktree.path}`,
+      "release",
+    ]);
+    const env = readFileSync(join(dir, "env.txt"), "utf8");
+    expect(env).toContain(`AIORG_WORKTREE=${worktree.path}\n`);
+    expect(env).toContain(`GIT_DIR=${worktree.gitDir}\n`);
+    expect(env).toContain(`GIT_WORK_TREE=${worktree.path}\n`);
+    expect(env).toContain("GIT_CONFIG_GLOBAL=/dev/null\n");
+    expect(env).not.toContain("/forged");
+    expect(readFileSync(join(dir, "stdin.txt"), "utf8")).toContain(
+      `checked out for this task at ${worktree.path}`,
+    );
+  });
+
+  it("gives the worktree to a resumed run of the same task", async () => {
+    const { launcher, steps } = setup();
+    const resumed: AgentAssignment = {
+      ...assignment,
+      kind: "task-resumed",
+      event: { ...assignment.event, kind: "decision-recorded", escalationId: "q" as EscalationId },
+      decisions: [],
+    };
+    expect(await launcher.launch(resumed)).toMatchObject({ kind: "finished" });
+    expect(steps).toContain("prepare t-1");
+  });
+
+  it("gives no worktree to the context curator", async () => {
+    const { launcher, steps } = setup();
+    const curator: AgentAssignment = {
+      ...assignment,
+      role: "context-curator",
+      kind: "decision-recorded",
+      event: { ...assignment.event, kind: "decision-recorded", escalationId: "q" as EscalationId },
+      escalation: {
+        state: "answered",
+        id: "q" as EscalationId,
+        organizationId: assignment.event.organizationId,
+        taskId: assignment.event.taskId,
+        raisedAt: new Date(0),
+        raisedBy: assignment.agentId,
+        question: "which?" as EscalationQuestion,
+        decision: {
+          judgment: "A" as DecisionJudgment,
+          reason: "fast" as DecisionReason,
+          decidedAt: new Date(0),
+        },
+      },
+    };
+    expect(await launcher.launch(curator)).toMatchObject({ kind: "finished" });
+    expect(steps).toEqual(["acquire", "release"]);
+    expect(readFileSync(join(dir, "env.txt"), "utf8")).not.toContain("GIT_DIR=");
+  });
+
+  it("does not start the agent when the worktree cannot be prepared", async () => {
+    const { launcher, steps } = setup({ prepare: "fails" });
+    expect(await launcher.launch(assignment)).toEqual({
+      kind: "failed-to-start",
+      reason: "No worktree: offline",
+    });
+    expect(steps).toEqual(["acquire", "prepare t-1", "release"]);
+  });
+
+  it("retires the uid (stopping its processes) when the worktree cannot be taken back", async () => {
+    const { launcher, steps, errors } = setup({ takeBack: "fails" });
+    expect(await launcher.launch(assignment)).toMatchObject({ kind: "finished" });
+    expect(steps.slice(-2)).toEqual([`take back ${join(dir, "wt")}`, "retire"]);
+    expect(steps).not.toContain("release");
+    expect(errors).toHaveLength(1);
   });
 });

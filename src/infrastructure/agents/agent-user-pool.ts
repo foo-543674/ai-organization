@@ -11,6 +11,8 @@ export interface AgentUser {
 export interface AgentUserPool {
   acquire(): Promise<AgentUser>;
   release(uid: number): Promise<void>;
+  /** Stops the user's processes and takes it out of the pool for good. */
+  retire(uid: number): Promise<void>;
 }
 interface Options {
   readonly quarantine: (uid: number, cause: unknown) => void;
@@ -99,7 +101,10 @@ export const agentUserPool = (
       queue.shift()?.resolve(uid);
     }
   };
+  /** Users taken out of the pool: their processes may not have been stopped. */
+  const quarantined = new Set<number>();
   const quarantine = (uid: number, error: unknown) => {
+    quarantined.add(uid);
     available--;
     dispatch();
     options.quarantine(uid, error);
@@ -140,5 +145,24 @@ export const agentUserPool = (
     free.push(uid);
     dispatch();
   };
-  return { acquire, release, kill, clean };
+  /** Stops a leased user's processes and never leases it again (it may still reach something). */
+  const retire = async (uid: number): Promise<void> => {
+    if (!leased.delete(uid)) throw new Error("Agent user is not leased");
+    let cause: unknown = new Error("Agent user retired");
+    try {
+      await clean(uid);
+    } catch (error) {
+      cause = error;
+    }
+    quarantine(uid, cause);
+  };
+  /**
+   * Whether a process of a past run of the user may still be running. Only a quarantined user
+   * can have one: a released user's processes were all stopped before it went back to the pool,
+   * and its later runs are other leases. Reads only `/proc/<pid>/status`, which root can read
+   * without CAP_SYS_PTRACE (unlike another user's cwd or file descriptors).
+   */
+  const leftBehind = async (uid: number): Promise<boolean> =>
+    quarantined.has(uid) && (await hasLiveProcess(options.procRoot ?? "/proc", uid));
+  return { acquire, release, retire, kill, clean, leftBehind };
 };

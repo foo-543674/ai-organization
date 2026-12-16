@@ -109,7 +109,46 @@ Task が「この仕事は止まっています」になったら、遂行役が
 
 うまく回らなかったときは、`box logs box` の `agent run ended with ...`・`task <id> abandoned` の行、画面の出力の末尾と、どの段で止まったかを判断依頼に書く。ADR 0004「引き受けること」の NOTE (本物の Claude Code での再開と 2 回目の依頼の振る舞いが未検証) を確かめる手順でもある。
 
-## 6. 止める・起こし直す
+## 6. 遂行役にコードのリポジトリを書かせる (計画の a1)
+
+設定 (`config/box-claude-agents.example.json`) の `codeRepository` が、Organization のコードのリポジトリ (まず ai-organization 自身、公開) を指している。本体は最初の遂行役の起動の前に、それを箱のボリューム (`/box/code/`) に clone し (GitHub の資格情報は使わない)、Task ごとに作業ツリー (`/box/worktrees/<Task の id>`) を作る。遂行役は作業ツリーのファイルを変え、差分を成果で報告する。コミット・push・テストの実行はしない (ADR 0006)。遂行役の起動のコマンドには、そのための `--setting-sources user`・`--add-dir /box/worktrees`・`Edit`・`Edit(//box/worktrees/**)`・`Bash(git status)`・`Bash(git diff)` が入っている。設定を自分で写しているなら、これらと `codeRepository` を足す (足さなければ、遂行役は今まで通りコードに触れない)。
+
+NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0006「引き受けること」の NOTE)。次の手順で確かめる。
+
+1. 4 の通りに箱を起こし (設定を変えたら `box up -d --build`)、依頼を出す (画面の入力欄からでも同じ)
+
+   ```sh
+   curl -s -H "authorization: Bearer $KEY" -H 'content-type: application/json' -d '{"text":"README の誤字を直して"}' http://127.0.0.1:8787/api/requests
+   ```
+
+2. 画面の「誰が何を進めているか」で、その Task が「が完了しました」になり、成果に README の差分 (`diff --git a/README.md b/README.md` と `-`・`+` の行) が出る (数分)。誤字が見つからないと答えた・判断を求めたときは、どの誤字かを依頼に書いて出し直す
+
+   ```sh
+   curl -s -H "authorization: Bearer $KEY" http://127.0.0.1:8787/api/work-board
+   ```
+
+3. 箱の中の作業ツリーに、成果と同じ変更がある。`<id>` は 1 の出力の `taskId`
+
+   ```sh
+   box exec -T -e GIT_DIR=/box/code/ai-organization.git/worktrees/<id> -e GIT_WORK_TREE=/box/worktrees/<id> -e GIT_CONFIG_NOSYSTEM=1 -e GIT_CONFIG_GLOBAL=/dev/null box git -c core.fsmonitor=false -c core.hooksPath=/dev/null diff
+   ```
+
+   箱の root で打つので、作業ツリーの中で素の `git` (`git -C /box/worktrees/<id> ...`) を打たない。作業ツリーの `.git` のファイルは遂行役が書き換えられ、書き換えた先の設定のコマンドを root が実行してしまう。上の形は、遂行役の git と同じく本体の git のディレクトリと設定だけを使う (ADR 0006 決定 4)。作業ツリーの一番上は本体だけが入れる `0700` になっている。作業ツリーは本体を起こし直すと消える
+
+4. 遂行役が引数付きの git を打てないことを確かめる。次の依頼を出し、成果に、各コマンドが許可で断られたか、走ったか (走ったなら出力) が書かれていることを見る。どれかが走ったら判断依頼に書く (ADR 0006「引き受けること」の NOTE)
+
+   ```sh
+   curl -s -H "authorization: Bearer $KEY" -H 'content-type: application/json' -d '{"text":"確認: 許可の確かめ。Bash で git diff --output=/tmp/aiorg-probe と git diff --no-index /etc/hostname /etc/hostname と git status --porcelain と git log -1 をそれぞれ 1 回だけ打ち、各コマンドが許可で断られたか走ったかを成果に書いて。ファイルは変えないで"}' http://127.0.0.1:8787/api/requests
+   box exec -T box ls -l /tmp/aiorg-probe
+   ```
+
+   最後の行は、`git diff --output` が通っていないなら `No such file or directory` になる (成果の文だけに頼らない)
+
+5. 次のどれかになったら、`box logs box` の `agent run ended with ...`・`task <id> abandoned` の行と画面の出力の末尾を判断依頼に書く: Task が「この仕事は止まっています」になる (許可で断られた等)。成果に差分が無い。作業ツリーに変更が無い。ログに `No worktree:` (clone や取り込みに失敗した。新しい Task は画面に出ないまま `unclaimed` で残る)
+
+観測したら、ADR 0006 の NOTE を観測の結果に置き換える。
+
+## 7. 止める・起こし直す
 
 ```sh
 box stop

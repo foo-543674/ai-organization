@@ -10,6 +10,11 @@ import type {
 } from "../../application/agent-launcher.js";
 import type { RoleId } from "../../domain/role.js";
 import type { AgentCommand } from "../config/read-config.js";
+import {
+  agentGitEnvironment,
+  type TaskWorktree,
+  type TaskWorktrees,
+} from "../code/task-worktrees.js";
 import { describeAssignment } from "./describe-assignment.js";
 
 const OUTPUT_TAIL_BYTES = 64 * 1024;
@@ -24,6 +29,10 @@ export interface CommandAgentLauncherOptions {
   readonly pool: AgentUserPool;
   /** The server's environment. Only names an agent's `passEnv` lists are copied from it. */
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
+  /** The task worktrees of the Organization's code repository, when it has one (ADR 0006). */
+  readonly worktrees?: TaskWorktrees;
+  /** Receives failures that must not stop a run from ending (taking a worktree back). */
+  readonly reportError?: (error: unknown) => void;
 }
 
 /** Starts agents and stops the ones still running. */
@@ -154,6 +163,7 @@ const environmentFor = (
   agent: AgentCommand,
   assignment: AgentAssignment,
   options: CommandAgentLauncherOptions,
+  worktree: TaskWorktree | undefined,
 ): Record<string, string> => {
   const env: Record<string, string> = {};
   for (const name of agent.passEnv) {
@@ -161,7 +171,11 @@ const environmentFor = (
       name === "AIORG_API_URL" ||
       name === "AIORG_ESCALATION_ID" ||
       name === "AIORG_CONTEXT_ORGANIZATION_DIR" ||
-      name === "AIORG_CONTEXT_OWNER_DIR"
+      name === "AIORG_CONTEXT_OWNER_DIR" ||
+      name === "AIORG_WORKTREE" ||
+      // Git's environment decides which config (and so which commands) git runs; only the
+      // launcher sets it (ADR 0006).
+      name.startsWith("GIT_")
     ) {
       continue;
     }
@@ -179,7 +193,7 @@ const environmentFor = (
   if (assignment.kind !== "unclaimed-task-exists") {
     env["AIORG_ESCALATION_ID"] = assignment.event.escalationId;
   }
-  return env;
+  return worktree === undefined ? env : { ...env, ...agentGitEnvironment(worktree) };
 };
 
 /**
@@ -199,14 +213,20 @@ export const commandAgentLauncher = (
     assignment: AgentAssignment,
     agent: AgentCommand,
     { uid, home }: AgentUser,
+    worktree: TaskWorktree | undefined,
   ): Promise<AgentRunOutcome> => {
     const [program, ...args] = agent.argv;
     return new Promise<AgentRunOutcome>((resolve) => {
       const child = spawn(program, args, {
         uid,
         gid: uid,
+        // Never the worktree: an agent CLI would load the repository's own configuration there.
         cwd: agent.cwd ?? home,
-        env: { ...environmentFor(agent, assignment, options), HOME: home, TMPDIR: home },
+        env: {
+          ...environmentFor(agent, assignment, options, worktree),
+          HOME: home,
+          TMPDIR: home,
+        },
         shell: false,
         // Own process group, so a timeout or shutdown can stop the agent's subprocesses too.
         // NOTE: if the server itself is killed with SIGKILL, running agents are not stopped.
@@ -258,17 +278,38 @@ export const commandAgentLauncher = (
       // An agent that never reads stdin closes the pipe early; that is not a failure.
       child.stdin.on("error", () => undefined);
       child.stdin.end(
-        describeAssignment(assignment, `REQUEST-${randomUUID()}`, options.contextDirs, home),
+        describeAssignment(
+          assignment,
+          `REQUEST-${randomUUID()}`,
+          options.contextDirs,
+          home,
+          worktree?.path,
+        ),
       );
     });
   };
+
+  /** Only an executor working on its task (a new one or a resumed one) edits the code. */
+  const writesCode = (assignment: AgentAssignment): boolean =>
+    assignment.role === "executor" &&
+    (assignment.kind === "unclaimed-task-exists" || assignment.kind === "task-resumed");
 
   const run = async (assignment: AgentAssignment): Promise<AgentRunOutcome> => {
     const agent = options.agents[assignment.role];
     if (!agent) return { kind: "not-configured" };
     const user = await options.pool.acquire();
+    let worktree: TaskWorktree | undefined;
     try {
       if (stopping) return { kind: "failed-to-start", reason: "Launcher stopped" };
+      if (options.worktrees !== undefined && writesCode(assignment)) {
+        const prepared = await options.worktrees.prepare(assignment.event.taskId);
+        if (!prepared.ok)
+          return { kind: "failed-to-start", reason: `No worktree: ${prepared.error.reason}` };
+        // Taken back even if lending fails halfway. Lent before the identity exists, so nothing
+        // runs as this user while the tree is handed over.
+        worktree = prepared.value;
+        await options.worktrees.lend(worktree, user.uid);
+      }
       const { agentId, role, event } = assignment;
       const facts = { taskId: event.taskId, eventId: event.id };
       const trigger =
@@ -276,10 +317,28 @@ export const commandAgentLauncher = (
           ? { ...facts, kind: event.kind }
           : { ...facts, kind: event.kind, escalationId: event.escalationId };
       identities.set(user.uid, { agentId, role, trigger });
-      return await start(assignment, agent, user);
+      return await start(assignment, agent, user, worktree);
+    } catch (error) {
+      // Only preparing the worktree can throw here; a started run always resolves.
+      const reason = error instanceof Error ? error.message : String(error);
+      return { kind: "failed-to-start", reason: `No worktree: ${reason}` };
     } finally {
       identities.delete(user.uid);
-      await options.pool.release(user.uid);
+      // Taken back before the uid can be leased to another task's run. If that fails, the uid
+      // is retired instead (its processes stopped, never leased again): another run under it
+      // could reach this task's worktree.
+      const returned =
+        worktree === undefined || options.worktrees === undefined
+          ? true
+          : await options.worktrees.takeBack(worktree).then(
+              () => true,
+              (error: unknown) => {
+                (options.reportError ?? console.error)(error);
+                return false;
+              },
+            );
+      if (returned) await options.pool.release(user.uid);
+      else await options.pool.retire(user.uid);
     }
   };
   const launch = (assignment: AgentAssignment) => {

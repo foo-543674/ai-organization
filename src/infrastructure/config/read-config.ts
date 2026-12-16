@@ -15,7 +15,38 @@ const agentCommandSchema = z.strictObject({
   timeoutMs: z.int().positive().optional(),
 });
 
+/**
+ * Where the Organization's code is cloned from: a public repository over HTTPS (read without
+ * credentials) or a local repository by absolute file URL (tests). Other transports, including
+ * ones that run commands (ext::) or carry credentials in the URL, are refused.
+ */
+const repositoryUrl = z.string().refine((raw) => {
+  if (!URL.canParse(raw)) return false;
+  const url = new URL(raw);
+  if (url.username !== "" || url.password !== "") return false;
+  if (url.protocol === "https:") return url.hostname !== "";
+  return url.protocol === "file:" && url.hostname === "" && raw.startsWith("file:///");
+}, "codeRepository.url must be https://host/... or file:///absolute/path without credentials");
+
+/** A branch name that git cannot read as an option or a range, and that is a valid ref. */
+const branchName = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/)
+  .refine(
+    (name) => !name.includes("..") && !name.includes("//") && !/(\.lock|\/|\.)$/.test(name),
+    "codeRepository.branch is not a valid branch name",
+  );
+
 const configSchema = z.strictObject({
+  /** The Organization's code repository; each executor's task gets a worktree of it. */
+  codeRepository: z
+    .strictObject({
+      url: repositoryUrl,
+      branch: branchName.default("main"),
+      clone: z.string().min(1).optional(),
+      worktrees: z.string().min(1).optional(),
+    })
+    .optional(),
   agentUsers: z
     .strictObject({
       firstUid: z.int().positive().default(61000),
@@ -63,6 +94,16 @@ export interface AppConfig {
   readonly agents: Readonly<Partial<Record<RoleId, AgentCommand>>>;
   readonly cliBinDir: string;
   readonly dispatchIntervalMs: number;
+  /** Absent when the Organization has no code repository: executors then get no worktree. */
+  readonly codeRepository?: CodeRepository;
+}
+
+/** The Organization's code repository and where the box keeps its clone and task worktrees. */
+export interface CodeRepository {
+  readonly url: string;
+  readonly branch: string;
+  readonly cloneDir: string;
+  readonly worktreesDir: string;
 }
 
 export interface ConfigDefaults {
@@ -119,7 +160,20 @@ export const parseConfig = (
     return path === undefined ? resolve(defaults.cwd, "contexts", owner) : at(path);
   };
   const users = parsed.data.agentUsers;
+  const repository = parsed.data.codeRepository;
+  const codeRepository: { codeRepository?: CodeRepository } =
+    repository === undefined
+      ? {}
+      : {
+          codeRepository: {
+            url: repository.url,
+            branch: repository.branch,
+            cloneDir: at(repository.clone ?? resolve(defaults.cwd, "code", "repository.git")),
+            worktreesDir: at(repository.worktrees ?? resolve(defaults.cwd, "worktrees")),
+          },
+        };
   return ok({
+    ...codeRepository,
     agentUsers: {
       ...users,
       homes: users.homes === undefined ? resolve(defaults.cwd, "agent-homes") : at(users.homes),
