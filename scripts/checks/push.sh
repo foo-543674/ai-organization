@@ -69,4 +69,9 @@ as_caller sh scripts/review/tests/run.sh
 step "remote acceptance verifier tests"
 as_caller sh scripts/acceptance/tests/run.sh
 
+# DO NOT REMOVE OR WEAKEN: the verdict status must come only from the acceptance App's token,
+# whose key is limited to main (docs/remote-acceptance.md "判定の発行元").
+step "remote acceptance workflow checks"
+as_caller sh scripts/acceptance/tests/workflow.sh
+
 printf '\npush gate: OK\n'
