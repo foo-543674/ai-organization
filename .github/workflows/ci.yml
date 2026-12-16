@@ -23,7 +23,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Full history: the push gate diffs against origin/main (scripts/checks/approval-split.sh).
+      # On pull_request the checkout is the merge commit, so origin/main...HEAD is the PR's diff
+      # when the PR's base is main. A PR stacked on another branch is compared with main as well;
+      # protected-only and other PRs are not stacked on each other (owner's decision, DR-0012).
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Select the dev image repository
         run: echo "DEV_IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}-dev" >> "$GITHUB_ENV"

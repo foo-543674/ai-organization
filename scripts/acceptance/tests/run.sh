@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests for scripts/acceptance/verify.sh: cases 1-10 of docs/remote-acceptance.md
+# Tests for scripts/acceptance/verify.sh: cases 1-10 and 13 of docs/remote-acceptance.md
 # "確かめるケース" with fixed inputs. Needs git, jq and awk (all in the dev image).
 set -eu
 
@@ -101,6 +101,17 @@ run_case() {
   printf 'PASS %s\n' "$name"
 }
 
+refute_verdict() {
+  # $1 text that must not appear in verdict.md
+  if grep -q -- "$1" "$dir/out/verdict.md"; then
+    printf 'FAIL %s (verdict must not contain: %s)\n' "$name" "$1"
+    sed 's/^/    /' "$dir/out/verdict.md"
+    failures=$((failures + 1))
+  fi
+}
+
+MIXED="承認の要る変更と承認なしの変更が混ざっています"
+
 make_case "all conditions met => success, and states that it is a required check"
 write_snapshot
 run_case 0 "main の必須のチェックです"
@@ -171,85 +182,120 @@ run_case 1 "実行されていません"
 
 make_case "case 6: protected file changed without approval => human check needed"
 write_snapshot
-printf 'scripts/checks/push.sh\n.dependency-cruiser.cjs\n' >>"$dir/in/changed_files.txt"
+printf 'scripts/checks/push.sh\n.dependency-cruiser.cjs\n' >"$dir/in/changed_files.txt"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6b: protected file changed with approval on HEAD by a non-author => success"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")"
 run_case 0 "現在の HEAD に対して人間が承認しています"
 
 make_case "case 6d: approval by an account without write access (NONE) does not count"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 stranger NONE APPROVED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6e: approval by a CONTRIBUTOR does not count"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 contributor CONTRIBUTOR APPROVED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6f: a review without author_association is untrusted"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 jq -n --arg h "$HEAD" '[{id: 1, user: "reviewer", state: "APPROVED", commit_id: $h, submitted_at: "2026-12-14T00:00:01Z"}]' >"$dir/in/reviews.json"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6g: a later CHANGES_REQUESTED by the same reviewer cancels the APPROVED"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer MEMBER APPROVED "$HEAD")" "$(review 2 reviewer MEMBER CHANGES_REQUESTED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6h: a later APPROVED by the same reviewer replaces an earlier CHANGES_REQUESTED"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 2 reviewer OWNER APPROVED "$HEAD")" "$(review 1 reviewer OWNER CHANGES_REQUESTED "$HEAD")"
 run_case 0 "現在の HEAD に対して人間が承認しています"
 
 make_case "case 6i: a later COMMENTED does not cancel the APPROVED"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")" "$(review 2 reviewer COLLABORATOR COMMENTED "$HEAD")"
 run_case 0 "現在の HEAD に対して人間が承認しています"
 
 make_case "case 6k: an approval on HEAD that was later dismissed does not count"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer COLLABORATOR DISMISSED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6l: a later dismissal by the same reviewer cancels an earlier APPROVED"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")" "$(review 2 reviewer COLLABORATOR DISMISSED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6j: a later CHANGES_REQUESTED on an older commit still cancels the APPROVED"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")" "$(review 2 reviewer COLLABORATOR CHANGES_REQUESTED "$NEW_HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 6c: renaming a protected file away counts as changing it"
 write_snapshot
-printf 'eslint.config.mjs\nAGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'eslint.config.mjs\nAGENTS.md\n' >"$dir/in/changed_files.txt"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 7: approval given before the last push does not count"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 reviewer COLLABORATOR APPROVED "$NEW_HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
 
 make_case "case 7b: self-approval by the PR author does not count"
 write_snapshot
-printf 'AGENTS.md\n' >>"$dir/in/changed_files.txt"
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
 reviews "$(review 1 owner OWNER APPROVED "$HEAD")"
 run_case 1 "人間の確認が必要、受け入れ保証なし"
+
+make_case "case 13a: protected and other paths in one PR => failure even with an approval on HEAD"
+write_snapshot
+printf 'src/domain/task.ts\nAGENTS.md\n' >"$dir/in/changed_files.txt"
+reviews "$(review 1 reviewer COLLABORATOR APPROVED "$HEAD")"
+run_case 1 "$MIXED: 基準ファイル (AGENTS.md) とそれ以外 (src/domain/task.ts)"
+
+make_case "case 13b: only protected paths, no approval => human check needed, not mixed"
+write_snapshot
+printf 'AGENTS.md\nscripts/checks/push.sh\n' >"$dir/in/changed_files.txt"
+run_case 1 "人間の確認が必要、受け入れ保証なし"
+refute_verdict "$MIXED"
+
+make_case "case 13c: only unprotected paths => success, not mixed"
+write_snapshot
+printf 'src/domain/task.ts\nweb/app.tsx\npackage.json\n' >"$dir/in/changed_files.txt"
+run_case 0 "基準ファイルの変更はありません"
+refute_verdict "$MIXED"
+
+make_case "case 13d: renaming a protected file to an unprotected path is mixed"
+write_snapshot
+printf 'docs/AGENTS.md\nAGENTS.md\n' >"$dir/in/changed_files.txt"
+run_case 1 "$MIXED"
+
+make_case "case 13e: the split check itself fails (exit 2) => verification path broken, never 'not mixed'"
+write_snapshot
+printf 'AGENTS.md\n' >"$dir/in/changed_files.txt"
+# The verifier runs the split check next to itself, so run a copy beside a stub that fails.
+mkdir -p "$dir/tree/scripts/acceptance" "$dir/tree/scripts/checks"
+cp "$verify" "$dir/tree/scripts/acceptance/verify.sh"
+printf '#!/bin/sh\necho "stub split check failed" >&2\nexit 2\n' >"$dir/tree/scripts/checks/approval-split.sh"
+real_verify=$verify
+verify="$dir/tree/scripts/acceptance/verify.sh"
+run_case 2 "基準ファイルの判定 (scripts/checks/approval-split.sh) が失敗しました: stub split check failed"
+verify=$real_verify
 
 make_case "case 8: inputs unreadable => verification path broken (not a failure)"
 rm "$dir/in/runs.json"
@@ -306,8 +352,10 @@ snap_contract=7777777777777777777777777777777777777777
 write_snapshot
 run_case 1 "レビュー契約の版"
 
+# A PR changing the contract changes only protected paths (case 13: mixing them with other paths
+# fails on its own), so 9f-9l list the contract alone.
 make_case "case 9f: PR changes the contract, reviewed under the PR's contract (and approved) => success"
-printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf 'docs/review-contract.md\n' >"$dir/in/changed_files.txt"
 printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
 snap_contract=$PR_CONTRACT
 write_snapshot
@@ -315,14 +363,14 @@ reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
 run_case 0 "条件を満たしています"
 
 make_case "case 9g: PR changes the contract, reviewed under the default branch's contract => failure"
-printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf 'docs/review-contract.md\n' >"$dir/in/changed_files.txt"
 printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
 write_snapshot
 reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
 run_case 1 "レビュー契約の版が PR の HEAD の docs/review-contract.md と違います"
 
 make_case "case 9h: PR changes the contract without approval => still needs the human check"
-printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf 'docs/review-contract.md\n' >"$dir/in/changed_files.txt"
 printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
 snap_contract=$PR_CONTRACT
 write_snapshot
@@ -341,14 +389,14 @@ write_snapshot
 run_case 0 "条件を満たしています"
 
 make_case "case 9k: PR deletes the contract => held to the default branch's contract"
-printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf 'docs/review-contract.md\n' >"$dir/in/changed_files.txt"
 printf -- '-\n' >"$dir/in/head_contract_blob"
 write_snapshot
 reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
 run_case 0 "条件を満たしています"
 
 make_case "case 9l: PR deletes the contract, snapshot claims another contract => failure"
-printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf 'docs/review-contract.md\n' >"$dir/in/changed_files.txt"
 printf -- '-\n' >"$dir/in/head_contract_blob"
 snap_contract=$PR_CONTRACT
 write_snapshot

@@ -204,32 +204,27 @@ if [ "$snapshot_ok" = yes ]; then
   done
 fi
 
-# --- 3. protected files need human approval -----------------------------------------------------
-# DO NOT REMOVE OR WEAKEN: changing the acceptance criteria themselves needs a human.
-protected=$(awk '
-  function glob_to_regex(p,   r) {
-    anchored = (substr(p, 1, 1) == "/")
-    if (anchored) p = substr(p, 2)
-    dir = (substr(p, length(p), 1) == "/")
-    r = p
-    gsub(/[.+?(){}|^$]/, "\\\\&", r)
-    gsub(/\*\*/, "\001", r)
-    gsub(/\*/, "[^/]*", r)
-    gsub(/\001/, ".*", r)
-    if (dir) r = r ".*"
-    if (anchored || index(p, "/") > 0) return "^" r "$"
-    return "(^|/)" r "$"
-  }
-  FNR == NR {
-    sub(/#.*/, "")
-    if (NF == 0) next
-    patterns[++n] = glob_to_regex($1)
-    next
-  }
-  NF > 0 {
-    for (i = 1; i <= n; i++) if ($0 ~ patterns[i]) { print $0; break }
-  }' "$in/codeowners" "$in/changed_files.txt")
+# --- 3. protected files: not mixed with other changes, and approved by a human ----------------
+# The classification is shared with the push gate (scripts/checks/approval-split.sh). The
+# verifier runs from the default-branch checkout, so the sibling script is the default branch's.
+sides="$out/.sides"
+set +e
+sh "$(dirname "$0")/../checks/approval-split.sh" files "$in/codeowners" "$in/changed_files.txt" >"$sides" 2>"$out/.sides-err"
+split_status=$?
+set -e
+case $split_status in
+  0 | 1) ;;
+  *) broken "基準ファイルの判定 (scripts/checks/approval-split.sh) が失敗しました: $(tr '\n' ' ' <"$out/.sides-err")" ;;
+esac
+protected=$(sed -n "s/^protected$TAB//p" "$sides")
+# DO NOT REMOVE OR WEAKEN: a PR that mixes protected and other paths fails even when the
+# protected part is approved (AGENTS.md "人間の承認なしでマージしてよい変更").
+if [ "$split_status" -eq 1 ]; then
+  others=$(sed -n "s/^unprotected$TAB//p" "$sides" | tr '\n' ' ')
+  note_mech "承認の要る変更と承認なしの変更が混ざっています: 基準ファイル ($(printf '%s' "$protected" | tr '\n' ' ')) とそれ以外 (${others% }) を 1 つの PR に含めています。基準ファイルの変更を別のブランチ・PR に分けてください (AGENTS.md「人間の承認なしでマージしてよい変更」)。"
+fi
 
+# DO NOT REMOVE OR WEAKEN: changing the acceptance criteria themselves needs a human.
 if [ -n "$protected" ]; then
   # DO NOT REMOVE OR WEAKEN: only reviewers associated as OWNER / MEMBER / COLLABORATOR count
   # (on a repository owned by a personal account, as this one is, all three have write access;
@@ -271,7 +266,7 @@ grep -q '^- 人間の確認が必要' "$human" && state=failure
   printf '> この判定は main の必須のチェックです。base が main の PR は、これが成功していなければ、GitHub が例外 (管理者の bypass) を使わないマージを止めます (docs/remote-acceptance.md「マージを止められるか」)。\n'
   printf '> 機械的な検証が成功しても、人間の承認と受け入れ保証は別の項目です。\n\n'
   printf '## 機械的な検証\n\n'
-  if [ -s "$mech" ]; then cat "$mech"; else printf -- '- すべて成功しました (決定的ゲート、レビュー台帳のスナップショット)。\n'; fi
+  if [ -s "$mech" ]; then cat "$mech"; else printf -- '- すべて成功しました (決定的ゲート、レビュー台帳のスナップショット、基準ファイルとそれ以外の変更が混ざっていないこと)。\n'; fi
   printf '\n## 人間の承認・受け入れ保証\n\n'
   cat "$human"
   printf '\n## 人間の判断待ち\n\n'
@@ -289,7 +284,8 @@ else
   printf '不合格: 機械的な検証 %s 件 / 判断待ち %s 件 / 人間の確認 %s\n' \
     "$mech_count" "$pending_count" "$human_needed" >"$out/description"
 fi
-rm -f "$mech" "$human" "$pending" "$out/.snapshot-body" "$out/.rounds" "$out/.findings" "$out/.reviews.json"
+rm -f "$mech" "$human" "$pending" "$out/.snapshot-body" "$out/.rounds" "$out/.findings" "$out/.reviews.json" \
+  "$out/.sides" "$out/.sides-err"
 
 [ "$state" = success ] && exit 0
 exit 1
