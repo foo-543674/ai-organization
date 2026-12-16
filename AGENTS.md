@@ -49,6 +49,12 @@
 
 禁止: `--no-verify` / `-n`、`core.hooksPath` の変更、hook の無効化・緩和、レビュー記録の手書き。hook のステップに付いている `# DO NOT REMOVE OR WEAKEN:` コメントの通り、レビュー未実施を成功扱いにしてはならない。
 
+**Organization の箱の遂行役は、このゲートを箱の中で走らせない** (オーナーの裁定、`.contexts/decision-requests.md` DR-0010 の C。箱の中ではコードを実行しない)。遂行役のコミットと push は、箱の本体が代わりに行う (`.contexts/adr/0007-publish-through-the-server.md`)。上の禁止は全ての主体に当たる。例外は、箱の本体が遂行役の代わりに行うコミットと push が、このリポジトリの git hook を走らせないことだけ (本体の git は `core.hooksPath=/dev/null` で動く)。他の主体はこの例外を使わない。代わりに次で守る。どれも緩めない:
+
+- 決定的ゲート: CI の `gates` (`./dev check push` と同じ入口) が PR の HEAD で走り、マージに必須。遂行役は CI の結論と自分のコミットのジョブのログを読んで直す
+- レビュー: 遂行役の PR は、箱の外のレビュー主体 (ホストの AI の code-reviewer 等) が PR のブランチを取ってきて push の範囲でレビューし、台帳に記録し、スナップショットを PR のコメントとして出す (`docs/review-contract.md`「箱の遂行役の変更のレビュー」)。それまでは受け入れの判定 (`aiorg/acceptance`) が落ちたままで、マージされない
+- 業務の語: 下の「push と PR の受け入れ」の Organization の箱の遂行役の項
+
 レビュー結果は LLM ベースで非決定的。判断に迷う指摘は再実行の結果ではなく証拠 (テスト・反例・仕様) で処置する。指摘を閉じる都合で規約・受け入れ条件・検証器を緩めない。基準ファイルの外にある検査の設定 (lint・アーキテクチャテスト・テストの設定) も、指摘やゲートを通す都合で緩めない。
 
 ## push と PR の受け入れ (リモート)
@@ -56,7 +62,7 @@
 - **push の前の確認は、push する主体で分ける** (オーナーの決定。試行)。確認の目的は、仕事の端末から公開リポジトリへ業務の文脈が漏れるのを防ぐことで、マージの承認ではない
   - **ホストの AI** (オーナーの資格情報で動き、業務の文脈を持つ Claude Code・Codex 等) の push は、オーナーが差分を見てから行う。AI は作業ブランチに commit するところまで進め、push 待ちのブランチを判断依頼の一覧に並べる。`git push` は Claude Code の許可設定で確認が出る (ask) ようにしてある
   - **ai-box の中のエージェント** (GitHub App の資格情報だけで動き、業務の文脈を持たない) の push は、オーナーの確認の代わりに pre-push の業務の語の検査 (`scripts/push/check-business-terms`) を通す (決定的ゲートとレビューゲートはこれまでどおり)。`.claude/settings.json` の `git push` の ask は ai-box の中の Claude Code にも効く。ai-box の中で確認なしに push させるかは、ai-box で Claude Code を起動するときの許可モードで決める。ai-box の App は 2026-12-15 にこのリポジトリへインストールされた (オーナーが入れた。インストールの後の確かめは `docs/remote-acceptance.md`「主体ごとに止まるもの」)
-  - **Organization の箱の遂行役** (計画の a3。本体が発行する Organization の App の短命のトークンだけで動き、業務の文脈を持たない) の push は、ai-box の中のエージェントと同じく、オーナーの確認の代わりに業務の語の検査を通す (オーナーの裁定、`.contexts/decision-requests.md` DR-0019 の A)。検査は箱の中 (起動役が入れる `AIORG_ROLE` があるか、箱の設定 `/etc/aiorg/config.json` がある) で一覧が無ければ止まる。一覧は本体が箱に読み取りだけで渡し、遂行役にも下の「ai-box の中のエージェントは、業務の語の一覧のファイルを開かない」の項目を当てる (一覧を開かない、検出した語を書き写さない。保証は規律だけ)
+  - **Organization の箱の遂行役** (計画の a3。業務の文脈を持たない。GitHub のトークンは持たず、push と PR は箱の本体が Organization の App の短命のトークンで代わりに行う。ADR 0007) の push は、ai-box の中のエージェントと同じく、オーナーの確認の代わりに業務の語の検査を通す (オーナーの裁定、`.contexts/decision-requests.md` DR-0019 の A)。箱の中では git hook を走らせない (DR-0010 の C) ので、検査は pre-push の `scripts/push/check-business-terms` ではなく、本体が push と PR の前に、同じ書式の一覧と箱の秘密の値に照らして行う。一覧が無い・読めない・空なら push も PR も止める。一覧は本体だけが読めるファイルにし、遂行役は一覧を読めず、検出した語を受け取らない (本体は場所だけを返す)。本体が見る範囲 (足した行・コミットメッセージ・パス・PR の題と本文。ブランチ名は本体が決める) と見ないものは ADR 0007「引き受けること」にあり、スクリプトの範囲とは違う。`scripts/push/check-business-terms` の箱の中の判定 (`AIORG_ROLE`・`/etc/aiorg/config.json`) は、箱の中で git hook が走る形に戻したときのために残す
   - 業務の語の検査: 業務の語の一覧そのものが業務の文脈なので、一覧はこのリポジトリに置かない。オーナーが一覧のファイルを ai-box の `seed/` (ai-box の中では `/seed` に読み取り専用で見える) に置き、ai-box の `secrets/.env` に `AIORG_BUSINESS_TERMS_FILE=/seed/<ファイル名>` を書く。検査は push される内容を大文字小文字を区別せずに一覧と照らし、一致したら語と場所を出して push を止める (何を見て何を見ないかはスクリプトの冒頭が正本)。ai-box の中 (`GH_APP_ID` があるか App の秘密鍵がマウントされている) で一覧が無い・読めないときも止める。ホストでは一覧を設定したときだけ走る。CI での検査は push の後なので代わりにならない。ai-box の中で検査が一覧を読んで語を検出すること、ai-box の中の push を pre-push が止めること (起動の後に clone したものと起動時に clone したもので、業務の語を含むブランチ名を `git push --dry-run` した) は、オーナー側の AI が App の資格情報で確かめた (2026-12-15)。NOTE: 一部未検証。ai-box の中で一覧が無いときに止まること (`GH_APP_ID` による ai-box の判定) は、`GH_APP_ID` の受け渡しを ai-box (foo-skills 3.1.0) の `compose.yaml` で読んだだけで確かめていない。確かめ方: ai-box の中で `AIORG_BUSINESS_TERMS_FILE` を外して `git push --dry-run` し、pre-push が止まることを見る
   - 残る穴: hook はチェックアウトしている木から読まれるので、この検査が入る前の木のブランチを push すると古い pre-push が走る。検査が見ないもの (圧縮・UTF-16 の中身、行をまたぐ語、gh で書く PR の本文やコメント等) は `scripts/push/check-business-terms` の冒頭にある。pre-push は `core.hooksPath` が `.githooks` のときだけ走る。ai-box の中では ai-box の entrypoint が global に設定するので、clone しただけで走らない穴は閉じた (`.contexts/decision-requests.md` DR-0006) が、リポジトリの local の `core.hooksPath` に別の値が入った clone では local が優先されて効かない。これは下の規則で補う
   - ai-box の中のエージェントは、push の前に `git config --get core.hooksPath` で値が `.githooks` であることを確かめ (読み取りの指定の無い `git config core.hooksPath` は、Claude Code hook が設定の変更とみなして止め、`.claude/settings.json` の deny にも当たる。未設定なら `./dev` を 1 度走らせて設定する。別の値なら自分で変えずに push をやめ、判断依頼に積む)、検査を含む `main` から切ったブランチだけを push する。PR の本文・コメントにも業務の語を書かない (検査の外)
