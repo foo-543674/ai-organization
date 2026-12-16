@@ -157,12 +157,24 @@ case $cwd in
   *) workdir=/work ;;
 esac
 
+git_common_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+case $git_common_dir in
+  "$root"/*) git_common_dir= ;; # inside the mounted work tree already
+esac
+
 run_in_image() {
   # Build the argument list in "$@" so that values with spaces survive.
   wd=$1
   shift
   cmd_count=$#
   set -- "$@" --rm -i -v "$root:/work" -w "$wd" -e HOME=/tmp/home
+  # A linked worktree's .git points to the main repository's git directory by its host path.
+  # Mount that directory read-only at the same path so git works inside (the push gate diffs
+  # against origin/main, scripts/checks/approval-split.sh).
+  # NOTE: unverified. Not run from a linked worktree since this was reapplied. To check: in a
+  # worktree made with `git worktree add`, run ./dev check push and see the step "protected and
+  # other paths are not mixed" pass; with the mount removed it must stop (exit 2), never pass.
+  if [ -n "$git_common_dir" ]; then set -- "$@" -v "$git_common_dir:$git_common_dir:ro"; fi
   if [ -t 0 ] && [ -t 1 ]; then set -- "$@" -t; fi
   if [ "$engine" = docker ]; then
     # Only the server and its push-gate tests switch UIDs. Install dependencies as the caller.

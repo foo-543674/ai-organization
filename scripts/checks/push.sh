@@ -57,7 +57,7 @@ as_caller pnpm exec vite build
 
 step "shell lint (shellcheck)"
 as_caller shellcheck dev .githooks/pre-commit .githooks/pre-push .claude/hooks/review-gate.sh \
-  scripts/checks/*.sh scripts/review/ledger scripts/review/tests/*.sh scripts/push/check-business-terms \
+  scripts/checks/*.sh scripts/checks/tests/*.sh scripts/review/ledger scripts/review/tests/*.sh scripts/push/check-business-terms \
   scripts/acceptance/*.sh scripts/acceptance/tests/*.sh scripts/box/*.sh \
   bin/aiorg bin/aiorg-check-isolation scripts/agents/*.sh tests/integration/agents/*.sh
 
@@ -73,5 +73,14 @@ as_caller sh scripts/acceptance/tests/run.sh
 # whose key is limited to main (docs/remote-acceptance.md "判定の発行元").
 step "remote acceptance workflow checks"
 as_caller sh scripts/acceptance/tests/workflow.sh
+
+step "approval split tests"
+as_caller sh scripts/checks/tests/approval-split.sh
+
+# DO NOT REMOVE OR WEAKEN: protected paths (CODEOWNERS) and other paths must not be pushed in one
+# branch, or the whole PR waits for the owner's approval (AGENTS.md "人間の承認なしでマージして
+# よい変更"). The same check fails the remote acceptance verdict.
+step "protected and other paths are not mixed (against origin/main)"
+as_caller sh scripts/checks/approval-split.sh git origin/main
 
 printf '\npush gate: OK\n'
