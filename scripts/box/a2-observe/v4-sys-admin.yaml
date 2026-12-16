@@ -1,0 +1,15 @@
+# v4: v3 with CAP_SYS_ADMIN added to the box (an upper bound short of privileged: the box's root
+# can mount and change namespaces). Shows whether v3 falls short only for a missing capability.
+# Not run by default (scripts/box/observe-a2.sh runs it only when A2_OBSERVE_VARIANTS names it),
+# and only as observer: root with CAP_SYS_ADMIN and no seccomp or AppArmor can reach the host.
+services:
+  box:
+    image: localhost/aiorg-box-observe:a2
+    security_opt: !override
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN

@@ -1,0 +1,8 @@
+# v1: v0 without the default seccomp profile (unshare and mount of new namespaces are allowed).
+# !override replaces the base list instead of appending to it (Compose 2.24.4 or later).
+services:
+  box:
+    image: localhost/aiorg-box-observe:a2
+    security_opt: !override
+      - no-new-privileges:true
+      - seccomp=unconfined

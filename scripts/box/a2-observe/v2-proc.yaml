@@ -1,0 +1,10 @@
+# v2: v1 without the AppArmor profile and without the masked and read-only /proc and /sys paths
+# (a new /proc can be mounted in a user namespace).
+services:
+  box:
+    image: localhost/aiorg-box-observe:a2
+    security_opt: !override
+      - no-new-privileges:true
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined

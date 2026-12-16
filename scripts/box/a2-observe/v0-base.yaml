@@ -1,0 +1,5 @@
+# v0: the box's guards as in docker/box.compose.yaml (no-new-privileges, default seccomp,
+# AppArmor and capabilities, masked /proc paths). Only the image is swapped for the observation image.
+services:
+  box:
+    image: localhost/aiorg-box-observe:a2

@@ -1,0 +1,11 @@
+# v3: v2 without no-new-privileges (newuidmap and newgidmap are setuid programs; rootless Podman
+# uses them to map the subordinate ranges) and with /dev/fuse (fuse-overlayfs storage).
+services:
+  box:
+    image: localhost/aiorg-box-observe:a2
+    security_opt: !override
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+    devices:
+      - /dev/fuse
