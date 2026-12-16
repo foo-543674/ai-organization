@@ -11,7 +11,7 @@ for (const role of ROLE_IDS) {
     "decision-recorded",
   ] as const) {
     for (const same of [true, false]) {
-      it.each(["claim", "report", "escalate", "add-context"] as const)(
+      it.each(["claim", "report", "escalate", "publish", "add-context"] as const)(
         role + " on " + trigger + (same ? " same" : " other") + " target %s",
         (kind) => {
           const identity = { agentId: "a" as AgentId, role, trigger: { ...facts, kind: trigger } };

@@ -20,6 +20,12 @@ import { openDatabase } from "../../infrastructure/sqlite/open-database.js";
 import { sqliteTaskRepository } from "../../infrastructure/sqlite/sqlite-task-repository.js";
 import { createOwnerListener, createAgentListener } from "./create-request-listener.js";
 import { BODY_LIMIT_BYTES } from "./read-json-body.js";
+import type {
+  CodePublication,
+  CommitMade,
+  PublicationRefused,
+} from "../../application/code-publication.js";
+import { err, ok, type Result } from "../../domain/result.js";
 let agentServer: Server;
 let socketPath: string;
 const executor = (name = "agent-a", target = "t-1"): AgentIdentity => ({
@@ -43,6 +49,35 @@ let onLookup: () => void;
 
 const auth = { authorization: "Bearer secret" };
 
+let published: string[] = [];
+let commitOutcome: Result<CommitMade, PublicationRefused> = ok({ commit: "c1", parent: "p1" });
+/** Records what reached the publication port; the port itself is tested with real git. */
+const fakePublication = (): CodePublication => ({
+  commit: (work, message, replaceUnpushed) => {
+    published.push(`commit ${work.taskId} ${work.agentId} ${message} ${String(replaceUnpushed)}`);
+    return Promise.resolve(commitOutcome);
+  },
+  push: (work) => {
+    published.push(`push ${work.taskId}`);
+    return Promise.resolve(ok({ branch: `aiorg/${work.taskId}`, commit: "c1" }));
+  },
+  openPullRequest: (work, pr) => {
+    published.push(`pr ${work.taskId} ${pr.title} ${String(pr.draft)} ${String(pr.autoMerge)}`);
+    return Promise.resolve(
+      ok({
+        number: 7,
+        url: "https://example.test/pull/7",
+        created: true,
+        autoMerge: { kind: "not-requested" },
+      }),
+    );
+  },
+  readChecks: (work) => {
+    published.push(`checks ${work.taskId}`);
+    return Promise.resolve(ok({ commit: "c1", state: "success", checks: [] }));
+  },
+});
+
 let server: Server;
 let baseUrl: string;
 let allowedHosts: string[] = [];
@@ -59,6 +94,8 @@ beforeEach(async () => {
   let question = 0;
   let next = 0;
   allowedHosts = [];
+  published = [];
+  commitOutcome = ok({ commit: "c1", parent: "p1" });
   const deps = {
     contextStore: fileContextStore({
       organization: join(root, "organization"),
@@ -79,6 +116,7 @@ beforeEach(async () => {
       issue: () => `e-${String(++event)}` as EventId,
     },
     clock: { now: () => new Date("2026-12-14T00:00:00Z") },
+    publication: fakePublication(),
     organizationId: "org" as OrganizationId,
     allowedHosts,
     webRoot,
@@ -193,6 +231,65 @@ it("ignores forged ids and rejects a reassigned uid on keep-alive", async () => 
   } finally {
     agent.destroy();
   }
+});
+describe("publishing a task's code (ADR 0007)", () => {
+  it("passes the claimed task's commit, push, pull request and checks to the publication", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    const commit = await agentPost("/api/tasks/t-1/commits", {
+      message: "Fix it\r\n",
+      replaceUnpushed: true,
+    });
+    expect(commit.status).toBe(201);
+    expect(await commit.json()).toEqual({ commit: "c1", parent: "p1" });
+    expect((await agentPost("/api/tasks/t-1/push", {})).status).toBe(201);
+    const pr = await agentPost("/api/tasks/t-1/pull-request", {
+      title: "Fix it",
+      body: "",
+      draft: true,
+    });
+    expect(pr.status).toBe(201);
+    expect(await pr.json()).toMatchObject({ number: 7, created: true });
+    const checks = await agentPost("/api/tasks/t-1/checks", {});
+    expect(checks.status).toBe(200);
+    expect(await checks.json()).toMatchObject({ state: "success" });
+    expect(published).toEqual([
+      "commit t-1 agent-a Fix it true",
+      "push t-1",
+      "pr t-1 Fix it true false",
+      "checks t-1",
+    ]);
+  });
+  it("refuses an unclaimed task, another agent's task and invalid text before publishing", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    expect((await agentPost("/api/tasks/t-1/push", {})).status).toBe(409);
+    await agentPost("/api/tasks/t-1/claim", {});
+    identity = executor("other");
+    expect((await agentPost("/api/tasks/t-1/push", {})).status).toBe(409);
+    identity = executor("agent-a", "t-2");
+    expect((await agentPost("/api/tasks/t-1/push", {})).status).toBe(403);
+    identity = curator;
+    expect((await agentPost("/api/tasks/t-1/push", {})).status).toBe(403);
+    identity = executor();
+    expect((await agentPost("/api/tasks/t-1/commits", { message: " " })).status).toBe(400);
+    const twoLines = { title: "a\nb", body: "" };
+    expect((await agentPost("/api/tasks/t-1/pull-request", twoLines)).status).toBe(400);
+    expect((await agentPost("/api/tasks/t-9/push", {})).status).toBe(403);
+    expect(published).toEqual([]);
+  });
+  it("answers refused content with its locations only", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    commitOutcome = err({
+      kind: "content-refused",
+      findings: [{ what: "business-term", where: "commit 0123456789ab path" }],
+    });
+    const res = await agentPost("/api/tasks/t-1/commits", { message: "x" });
+    expect(res.status).toBe(422);
+    const text = await res.text();
+    expect(text).toContain("a business term in commit 0123456789ab path");
+    expect(text).toContain("--replace-unpushed");
+  });
 });
 // fetch normalizes "..", so a raw request is needed to send a traversal path as-is.
 const rawGet = (path: string): Promise<{ status: number; body: string }> =>

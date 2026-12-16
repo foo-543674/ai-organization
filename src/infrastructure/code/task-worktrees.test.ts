@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,7 +14,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { findInPushedLog } from "./published-content.js";
 import { agentGitEnvironment, taskWorktrees, type TaskWorktree } from "./task-worktrees.js";
 
 const dirs: string[] = [];
@@ -62,8 +64,11 @@ const setup = () => {
       return Promise.resolve();
     },
     leftBehind: (uid) => Promise.resolve(leftBehind.has(uid)),
+    switchUser: false,
   });
-  return { root, upstream, repository, worktrees, owners, leftBehind };
+  const home = join(root, "home");
+  mkdirSync(home, { mode: 0o700 });
+  return { root, upstream, repository, worktrees, owners, leftBehind, home };
 };
 
 const prepared = async (
@@ -248,4 +253,217 @@ it("points the agent's git at the server's git dir, whatever the worktree's .git
   const diff = git(["diff"], env);
   expect(diff.out).toContain("+changed");
   expect(existsSync(trap)).toBe(false);
+});
+
+describe("publishing a task's changes (ADR 0007)", () => {
+  const author = { name: "aiorg[bot]", email: "1+aiorg[bot]@users.noreply.github.com" };
+  const reader = (home: string) => ({ uid: 61001, gid: 61001, home });
+  const unwrap = <T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T => {
+    if (!result.ok) throw new Error(JSON.stringify(result.error));
+    return result.value;
+  };
+
+  it("commits every change of the worktree on top of its HEAD and leaves git status clean", async () => {
+    const { upstream, worktrees, home } = setup();
+    writeFileSync(join(upstream, ".gitignore"), "ignored.txt\n");
+    writeFileSync(join(upstream, "ignored.txt"), "tracked although ignored\n");
+    writeFileSync(join(upstream, "gone.txt"), "to be deleted\n");
+    expect(git(["-C", upstream, "add", "-f", "ignored.txt"]).code).toBe(0);
+    commit(upstream, "more files");
+    const worktree = await prepared(worktrees, "task-1");
+    const before = git(["rev-parse", "HEAD"], agentGitEnvironment(worktree)).out.trim();
+    writeFileSync(join(worktree.path, "README.md"), "hello\nchanged\n");
+    writeFileSync(join(worktree.path, "added.txt"), "new\n");
+    rmSync(join(worktree.path, "gone.txt"));
+    writeFileSync(join(worktree.path, "ignored-new.txt"), "x\n");
+    writeFileSync(join(worktree.path, ".gitignore"), "ignored.txt\nignored-new.txt\n");
+
+    const made = unwrap(
+      await worktrees.commit("task-1", reader(home), "[fix] Change the readme\n\nBody", author),
+    );
+    expect(made.parent).toBe(before);
+    const env = agentGitEnvironment(worktree);
+    expect(git(["rev-parse", "HEAD"], env).out.trim()).toBe(made.commit);
+    expect(git(["status", "--porcelain"], env).out).toBe("");
+    const files = git(["ls-tree", "-r", "--name-only", "HEAD"], env).out.split("\n");
+    expect(files).toEqual(
+      expect.arrayContaining(["README.md", "added.txt", "ignored.txt", ".gitignore"]),
+    );
+    expect(files).not.toContain("gone.txt");
+    expect(files).not.toContain("ignored-new.txt");
+    const shown = git(["log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", "HEAD"], env).out;
+    expect(shown).toBe(
+      `${author.name} <${author.email}>\n${author.name} <${author.email}>\n[fix] Change the readme\n\nBody\n\n`,
+    );
+  });
+
+  it("refuses to commit when nothing changed", async () => {
+    const { worktrees, home } = setup();
+    await prepared(worktrees, "task-1");
+    expect(await worktrees.commit("task-1", reader(home), "m", author)).toEqual({
+      ok: false,
+      error: { kind: "no-changes" },
+    });
+  });
+
+  it("runs nothing the worktree plants: a rewritten .git file and a filter in .gitattributes", async () => {
+    const { root, worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    const trap = join(root, "trap");
+    const evil = join(worktree.path, "evil");
+    mkdirSync(evil);
+    writeFileSync(
+      join(evil, "config"),
+      `[core]\n\tfsmonitor = touch ${trap}\n\thooksPath = ${root}\n[filter "x"]\n\tclean = touch ${trap}\n`,
+    );
+    writeFileSync(join(worktree.path, ".git"), `gitdir: ${evil}\n`);
+    writeFileSync(join(worktree.path, ".gitattributes"), "* filter=x\n");
+    writeFileSync(join(home, ".gitconfig"), `[filter "x"]\n\tclean = touch ${trap}\n`);
+    writeFileSync(join(worktree.path, "README.md"), "changed\n");
+    unwrap(await worktrees.commit("task-1", reader(home), "m", author));
+    expect(existsSync(trap)).toBe(false);
+  });
+
+  it("lists what a push would publish, then pushes the task's branch fast-forward only", async () => {
+    const { upstream, worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    expect(await worktrees.changesToPush("task-1")).toEqual({
+      ok: false,
+      error: { kind: "nothing-to-push" },
+    });
+    writeFileSync(join(worktree.path, "README.md"), "hello\n- a line starting with a dash\n");
+    const first = unwrap(
+      await worktrees.commit("task-1", reader(home), "[docs] Subject\n\n- bullet", author),
+    );
+    const changes = unwrap(await worktrees.changesToPush("task-1"));
+    expect(changes.head).toBe(first.commit);
+    expect(changes.log).toContain(`commit ${first.commit}\n    [docs] Subject\n`);
+    expect(changes.log).toContain("\n    - bullet\n");
+    expect(changes.log).toContain("+++ b/README.md\n");
+    expect(changes.log).toContain("\n+- a line starting with a dash\n");
+    expect(changes.log).not.toContain("\n hello\n");
+
+    expect(unwrap(await worktrees.push("task-1", changes.head, undefined))).toEqual({
+      branch: "aiorg/task-1",
+      commit: first.commit,
+    });
+    expect(git(["-C", upstream, "rev-parse", "aiorg/task-1"]).out.trim()).toBe(first.commit);
+    expect(await worktrees.pushedCommit("task-1")).toBe(first.commit);
+
+    writeFileSync(join(worktree.path, "second.txt"), "2\n");
+    const second = unwrap(await worktrees.commit("task-1", reader(home), "second", author));
+    const next = unwrap(await worktrees.changesToPush("task-1"));
+    // What is already pushed is public; only the commits after it are listed.
+    expect(next.base).toBe(first.commit);
+    expect(next.log).not.toContain(`commit ${first.commit}`);
+    expect(next.log).toContain(`commit ${second.commit}`);
+    unwrap(await worktrees.push("task-1", next.head, undefined));
+    expect(git(["-C", upstream, "rev-parse", "aiorg/task-1"]).out.trim()).toBe(second.commit);
+  });
+
+  it("replaces the commits not yet pushed with one commit when asked", async () => {
+    const { worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    writeFileSync(join(worktree.path, "a.txt"), "a\n");
+    const pushed = unwrap(await worktrees.commit("task-1", reader(home), "pushed", author));
+    unwrap(await worktrees.push("task-1", pushed.commit, undefined));
+    writeFileSync(join(worktree.path, "b.txt"), "bad\n");
+    unwrap(await worktrees.commit("task-1", reader(home), "bad message", author));
+    writeFileSync(join(worktree.path, "b.txt"), "good\n");
+    const replaced = unwrap(
+      await worktrees.commit("task-1", reader(home), "clean message", author, true),
+    );
+    expect(replaced.parent).toBe(pushed.commit);
+    const changes = unwrap(await worktrees.changesToPush("task-1"));
+    expect(changes.log).not.toContain("bad");
+    expect(changes.log).toContain("+good");
+    expect(changes.log).toContain("    clean message");
+    const env = agentGitEnvironment(worktree);
+    expect(git(["status", "--porcelain"], env).out).toBe("");
+    // Nothing was pushed yet: the replacement starts where the task started.
+    const { worktrees: fresh, home: freshHome } = setup();
+    const other = await prepared(fresh, "task-2");
+    writeFileSync(join(other.path, "c.txt"), "c\n");
+    const one = unwrap(await fresh.commit("task-2", reader(freshHome), "one", author));
+    writeFileSync(join(other.path, "c.txt"), "c2\n");
+    const again = unwrap(await fresh.commit("task-2", reader(freshHome), "again", author, true));
+    expect(again.parent).toBe(one.parent);
+  });
+
+  it("lists non-ASCII paths as they are, so a term in a file name is found (F-0001)", async () => {
+    const { worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    // A plain name, and one git still quotes (it has a double quote) even without quotePath.
+    // The term is in the names; it is in the contents too, so the found lines show how each
+    // file name was read from the log.
+    writeFileSync(join(worktree.path, "メモ-ターム.txt"), "ターム\n");
+    writeFileSync(join(worktree.path, 'q"ターム.txt'), "ターム\n");
+    const made = unwrap(await worktrees.commit("task-1", reader(home), "add notes", author));
+    const changes = unwrap(await worktrees.changesToPush("task-1"));
+    expect(changes.log).toContain("+++ b/メモ-ターム.txt\n");
+    expect(changes.log).not.toMatch(/\\3\d\d/);
+    const findings = findInPushedLog(changes.log, { terms: ["ターム"], secrets: [] });
+    const short = made.commit.slice(0, 12);
+    expect(findings).toHaveLength(3);
+    expect(findings).toEqual(
+      expect.arrayContaining([
+        { what: "business-term", where: `commit ${short} path` },
+        { what: "business-term", where: `commit ${short} メモ-ターム.txt:1` },
+        { what: "business-term", where: `commit ${short} q\\"ターム.txt:1` },
+      ]),
+    );
+  });
+
+  it("drops the unpushed commits when the replacement has no change left (F-0004)", async () => {
+    const { worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    const start = git(["rev-parse", "HEAD"], agentGitEnvironment(worktree)).out.trim();
+    writeFileSync(join(worktree.path, "refused.txt"), "refused\n");
+    unwrap(await worktrees.commit("task-1", reader(home), "refused", author));
+    rmSync(join(worktree.path, "refused.txt"));
+    expect(unwrap(await worktrees.commit("task-1", reader(home), "m", author, true))).toEqual({
+      commit: start,
+      parent: start,
+    });
+    const env = agentGitEnvironment(worktree);
+    expect(git(["rev-parse", "HEAD"], env).out.trim()).toBe(start);
+    expect(git(["status", "--porcelain"], env).out).toBe("");
+    expect(await worktrees.changesToPush("task-1")).toEqual({
+      ok: false,
+      error: { kind: "nothing-to-push" },
+    });
+    // The server leaves the scratch git dirs to the pool's wipe of the home (F-0006): it never
+    // deletes recursively inside a directory the run's user can change.
+    expect(readdirSync(home).filter((name) => name.startsWith(".aiorg-commit-"))).toHaveLength(2);
+  });
+
+  it("refuses to push a commit that is no longer the worktree's HEAD (F-0004)", async () => {
+    const { upstream, worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    writeFileSync(join(worktree.path, "a.txt"), "a\n");
+    unwrap(await worktrees.commit("task-1", reader(home), "a", author));
+    const listed = unwrap(await worktrees.changesToPush("task-1"));
+    writeFileSync(join(worktree.path, "a.txt"), "b\n");
+    unwrap(await worktrees.commit("task-1", reader(home), "b", author, true));
+    expect(await worktrees.push("task-1", listed.head, undefined)).toMatchObject({
+      ok: false,
+      error: { kind: "git-failed" },
+    });
+    expect(git(["-C", upstream, "rev-parse", "--verify", "-q", "aiorg/task-1"]).code).not.toBe(0);
+    expect(await worktrees.pushedCommit("task-1")).toBeUndefined();
+  });
+
+  it("does not overwrite a task branch that moved elsewhere on the remote", async () => {
+    const { upstream, worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    writeFileSync(join(worktree.path, "README.md"), "mine\n");
+    const mine = unwrap(await worktrees.commit("task-1", reader(home), "mine", author));
+    expect(git(["-C", upstream, "checkout", "-q", "-b", "aiorg/task-1"]).code).toBe(0);
+    writeFileSync(join(upstream, "README.md"), "theirs\n");
+    commit(upstream, "theirs");
+    expect(git(["-C", upstream, "checkout", "-q", "main"]).code).toBe(0);
+    const result = await worktrees.push("task-1", mine.commit, undefined);
+    expect(result).toMatchObject({ ok: false, error: { kind: "git-failed" } });
+    expect(await worktrees.pushedCommit("task-1")).toBeUndefined();
+  });
 });

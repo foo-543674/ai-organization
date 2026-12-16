@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { chmod, lchown, lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { err, ok, type Result } from "../../domain/result.js";
@@ -26,7 +27,76 @@ export interface TaskWorktrees {
   takeBack(worktree: TaskWorktree): Promise<void>;
   /** Removes every worktree except those of the given tasks (startup cleanup). */
   removeExcept(keepTaskIds: ReadonlySet<string>): Promise<void>;
+  /**
+   * Commits every change in the task's worktree on top of its HEAD (ADR 0007). Git reads the
+   * worktree as the run's user, writing into a scratch git dir in that user's home; the server
+   * only takes the new objects as a pack through a pipe and moves the worktree's HEAD.
+   */
+  commit(
+    taskId: string,
+    reader: WorktreeReader,
+    message: string,
+    author: CommitAuthor,
+    /**
+     * Parent the commit on the last pushed commit (or the start of the task) instead of HEAD,
+     * so the commits not yet pushed are replaced by this one. When the worktree then has no
+     * change from that commit, the unpushed commits are dropped and that commit is returned as
+     * both `commit` and `parent`.
+     */
+    replaceUnpushed?: boolean,
+  ): Promise<Result<{ readonly commit: string; readonly parent: string }, CommitRefused>>;
+  /**
+   * What pushing the task's branch would publish: the commits after the last pushed one (or
+   * after the branch it started from).
+   */
+  changesToPush(taskId: string): Promise<Result<ChangesToPush, PushRefused>>;
+  /**
+   * Pushes `head` (from changesToPush) to the task's branch of the repository, fast-forward only.
+   * `authorization` is an HTTP Authorization header value for https remotes.
+   */
+  push(
+    taskId: string,
+    head: string,
+    authorization: string | undefined,
+  ): Promise<Result<{ readonly branch: string; readonly commit: string }, PushRefused>>;
+  /** The commit last pushed for the task, if any. */
+  pushedCommit(taskId: string): Promise<string | undefined>;
 }
+
+/** The run the worktree is lent to: git reads the worktree as this user, from this home. */
+export interface WorktreeReader extends GitUser {
+  readonly home: string;
+}
+
+export interface CommitAuthor {
+  readonly name: string;
+  readonly email: string;
+}
+
+export type CommitRefused =
+  { readonly kind: "no-changes" } | { readonly kind: "git-failed"; readonly reason: string };
+
+export type PushRefused =
+  { readonly kind: "nothing-to-push" } | { readonly kind: "git-failed"; readonly reason: string };
+
+export interface ChangesToPush {
+  readonly head: string;
+  /** The last public commit: the last pushed one, or where the task started from the branch. */
+  readonly base: string;
+  /**
+   * `git log -p` of base..head: each commit starts with a `commit <sha>` line, its message lines
+   * are indented by four spaces, and the patch (as text, no context lines) follows.
+   */
+  readonly log: string;
+}
+
+/** The branch a task's commits are pushed to. The server chooses it; agents cannot. */
+export const taskBranch = (taskId: string): string => `aiorg/${taskId}`;
+
+const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+/** Upper bounds: the pack of one commit, and the text of everything a push publishes. */
+const PACK_LIMIT = 200 * 1024 * 1024;
+const LOG_LIMIT = 64 * 1024 * 1024;
 
 interface Options {
   /** Changes an entry's owner without following symlinks. Tests replace it (they run as non-root). */
@@ -37,6 +107,11 @@ interface Options {
    * `leftBehind`: only a user taken out of the pool without its processes stopped).
    */
   readonly leftBehind: (uid: number) => Promise<boolean>;
+  /**
+   * Whether git that reads a worktree switches to the reader's user. Only tests, which run as
+   * one non-root user, turn it off.
+   */
+  readonly switchUser?: boolean;
 }
 
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -55,6 +130,20 @@ const SERVER_GIT_CONFIG = [
   "protocol.allow=never",
   "protocol.https.allow=always",
   "protocol.file.allow=always",
+] as const;
+
+/**
+ * Added for the git that reads a worktree as the run's user to commit it (ADR 0007). The admin
+ * dir is the server's, so ownership is not a reason to refuse; nothing signs; the index stays a
+ * plain file in the scratch git dir.
+ */
+const READER_GIT_CONFIG = [
+  "safe.directory=*",
+  "core.trustctime=false",
+  "core.checkStat=minimal",
+  "commit.gpgSign=false",
+  "core.untrackedCache=false",
+  "core.splitIndex=false",
 ] as const;
 
 const AGENT_GIT_CONFIG = [
@@ -97,47 +186,150 @@ const isMissing = (error: unknown): boolean =>
 const describeError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-/**
- * Runs git for the server: argv without a shell, and an environment that holds none of the
- * server's variables (they include the box's secrets).
- */
-const runGit = (
-  args: readonly string[],
-  home: string,
-  timeoutMs: number,
-): Promise<Result<void, string>> =>
+/** An OS user git runs as instead of the server (the run that the worktree is lent to). */
+export interface GitUser {
+  readonly uid: number;
+  readonly gid: number;
+}
+
+interface GitRun {
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly timeoutMs: number;
+  /** Added to the base environment (which holds none of the server's variables). */
+  readonly env?: Readonly<Record<string, string>>;
+  readonly user?: GitUser;
+  readonly input?: string;
+  /** Collects stdout up to this many bytes; more fails the run. Without it stdout is dropped. */
+  readonly stdoutLimit?: number;
+}
+
+const BASE_PATH = "/usr/local/bin:/usr/bin:/bin";
+
+/** `git <subcommand>`: the first word that is neither an option nor the value of -c / --git-dir. */
+const describeGit = (args: readonly string[]): string =>
+  `git ${
+    args.find(
+      (arg, index) =>
+        !arg.startsWith("-") && args[index - 1] !== "--git-dir" && args[index - 1] !== "-c",
+    ) ?? ""
+  }`;
+
+/** Starts git: argv without a shell, the fixed config, and nothing of the server's environment. */
+const startGit = (run: GitRun, stdoutMode: "ignore" | "pipe") =>
+  spawn("git", [...SERVER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...run.args], {
+    cwd: run.cwd,
+    env: {
+      PATH: BASE_PATH,
+      HOME: run.cwd,
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      ...run.env,
+    },
+    ...(run.user === undefined ? {} : { uid: run.user.uid, gid: run.user.gid }),
+    shell: false,
+    stdio: [run.input === undefined ? "ignore" : "pipe", stdoutMode, "pipe"],
+    timeout: run.timeoutMs,
+    killSignal: "SIGKILL",
+  });
+
+/** Collects the end of a process's stderr and turns its exit into a Result. */
+const settle = (
+  child: ReturnType<typeof startGit>,
+  command: string,
+  stdout: () => Result<string, string>,
+): Promise<Result<string, string>> =>
   new Promise((resolve) => {
-    const child = spawn("git", [...SERVER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...args], {
-      cwd: home,
-      env: {
-        PATH: "/usr/local/bin:/usr/bin:/bin",
-        HOME: home,
-        LC_ALL: "C",
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_TERMINAL_PROMPT: "0",
-      },
-      shell: false,
-      stdio: ["ignore", "ignore", "pipe"],
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
-    });
     let output = "";
-    child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr?.on("data", (chunk: Buffer) => {
       output = (output + chunk.toString("utf8")).slice(-OUTPUT_TAIL);
     });
-    const command = `git ${(args[0] === "--git-dir" ? args[2] : args[0]) ?? ""}`;
     child.on("error", (error) => {
       resolve(err(`${command} could not start: ${error.message}`));
     });
     child.on("close", (code, signal) => {
-      if (code === 0) resolve(ok(undefined));
+      if (code === 0) resolve(stdout());
       else {
         const how = signal ?? `exit ${String(code)}`;
         resolve(err(`${command} failed (${how}): ${output.trim()}`));
       }
     });
   });
+
+/**
+ * Runs git: as the server, unless a user is given (then git reads only what that user can).
+ * Returns stdout when a limit for it is given.
+ */
+const git = (run: GitRun): Promise<Result<string, string>> => {
+  const command = describeGit(run.args);
+  const limit = run.stdoutLimit;
+  const child = startGit(run, limit === undefined ? "ignore" : "pipe");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let overflow = false;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (limit !== undefined && size > limit) {
+      overflow = true;
+      child.kill("SIGKILL");
+    } else chunks.push(chunk);
+  });
+  child.stdin?.on("error", () => undefined);
+  child.stdin?.end(run.input);
+  return settle(child, command, () => ok(Buffer.concat(chunks).toString("utf8"))).then((result) =>
+    overflow ? err(`${command} printed more than ${String(limit)} bytes`) : result,
+  );
+};
+
+/** Runs git for the server in the given directory; only success matters. */
+const runGit = async (
+  args: readonly string[],
+  home: string,
+  timeoutMs: number,
+): Promise<Result<void, string>> => {
+  const result = await git({ args, cwd: home, timeoutMs });
+  return result.ok ? ok(undefined) : result;
+};
+
+/**
+ * Pipes the stdout of one git (as `from.user`) into the stdin of another (as the server), with a
+ * byte limit, so the server takes data, not files, from the user's side.
+ */
+const pipeGit = (from: GitRun, to: GitRun, limit: number): Promise<Result<void, string>> => {
+  const producer = startGit(from, "pipe");
+  const consumer = startGit({ ...to, input: "" }, "ignore");
+  let size = 0;
+  let overflow = false;
+  consumer.stdin?.on("error", () => undefined);
+  producer.stdin?.on("error", () => undefined);
+  producer.stdin?.end(from.input);
+  producer.stdout?.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > limit) {
+      overflow = true;
+      producer.kill("SIGKILL");
+      consumer.kill("SIGKILL");
+      return;
+    }
+    if (consumer.stdin?.write(chunk) === false) {
+      producer.stdout?.pause();
+      consumer.stdin.once("drain", () => producer.stdout?.resume());
+    }
+  });
+  producer.stdout?.on("end", () => consumer.stdin?.end());
+  const tooLarge = `the commit's objects are larger than ${String(limit)} bytes`;
+  return Promise.all([
+    settle(producer, describeGit(from.args), () => ok("")),
+    settle(consumer, describeGit(to.args), () => ok("")),
+  ]).then(([produced, consumed]) => {
+    if (overflow) return err(tooLarge);
+    if (!produced.ok) return produced;
+    if (!consumed.ok) return consumed;
+    return ok(undefined);
+  });
+};
 
 /**
  * Keeps one clone of the Organization's code repository and a worktree per task (ADR 0006).
@@ -348,5 +540,271 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
       if (!pruned.ok) throw new Error(pruned.error);
     });
 
-  return { prepare, lend, takeBack, removeExcept };
+  const validTaskId = (taskId: string): boolean => TASK_ID.test(taskId) && !taskId.includes("..");
+
+  /** Runs git as the server in the clone's parent; returns stdout. */
+  const asServer = (args: readonly string[], stdoutLimit = 64 * 1024, timeoutMs = timeouts.local) =>
+    git({ args, cwd: home, timeoutMs, stdoutLimit });
+
+  const objectId = async (gitDir: string, revision: string): Promise<string | undefined> => {
+    const result = await asServer([
+      "--git-dir",
+      gitDir,
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      revision,
+    ]);
+    const id = result.ok ? result.value.trim() : "";
+    return OBJECT_ID.test(id) ? id : undefined;
+  };
+
+  /**
+   * The first commit of the task's branch that is not public yet comes after this one: the last
+   * pushed commit if HEAD still descends from it, else where the task started from the branch.
+   */
+  const publishedStart = async (taskId: string, head: string): Promise<Result<string, string>> => {
+    const pushed = await objectId(cloneDir, `refs/aiorg/pushed/${taskId}^{commit}`);
+    if (pushed !== undefined) {
+      const descends = await asServer([
+        "--git-dir",
+        cloneDir,
+        "merge-base",
+        "--is-ancestor",
+        pushed,
+        head,
+      ]);
+      if (descends.ok) return ok(pushed);
+    }
+    const merged = await asServer([
+      "--git-dir",
+      cloneDir,
+      "merge-base",
+      head,
+      `refs/heads/${repository.branch}`,
+    ]);
+    if (!merged.ok) return merged;
+    const base = merged.value.trim();
+    return OBJECT_ID.test(base) ? ok(base) : err("git merge-base printed no commit id");
+  };
+
+  /** Moves the worktree's HEAD (and its index) from `from` to `to`; no files are touched. */
+  const moveHead = async (adminDir: string, to: string, from: string) => {
+    for (const args of [
+      ["--git-dir", adminDir, "update-ref", "--no-deref", "HEAD", to, from],
+      // Rebuilds the worktree's index from the commit (no files are read or written).
+      ["--git-dir", adminDir, "read-tree", to],
+    ]) {
+      const step = await runGit(args, home, timeouts.local);
+      if (!step.ok) return step;
+    }
+    return ok(undefined);
+  };
+
+  const commit = (
+    taskId: string,
+    reader: WorktreeReader,
+    message: string,
+    author: CommitAuthor,
+    replaceUnpushed = false,
+  ): Promise<Result<{ readonly commit: string; readonly parent: string }, CommitRefused>> =>
+    inTurn(async () => {
+      // The scratch git dir lives in the run's home, where the run's user writes anyway. Its
+      // config is never read: GIT_DIR stays the server's admin dir (and the clone's config), and
+      // only the index and objects go here. The server never removes it: a recursive delete by
+      // root inside a home the run's user can change could be steered through a swapped-in
+      // symlink (review F-0006). It holds one commit's new objects and an index, and goes when
+      // the pool wipes the home as the run's user goes back.
+      const scratch = join(reader.home, `.aiorg-commit-${randomUUID()}`);
+      return commitIn(scratch, taskId, reader, message, author, replaceUnpushed);
+    });
+
+  const commitIn = async (
+    scratch: string,
+    taskId: string,
+    reader: WorktreeReader,
+    message: string,
+    author: CommitAuthor,
+    replaceUnpushed: boolean,
+  ): Promise<Result<{ readonly commit: string; readonly parent: string }, CommitRefused>> => {
+    const failed = (reason: string) => err({ kind: "git-failed", reason } as const);
+    if (!validTaskId(taskId)) return failed("task id cannot name a worktree");
+    const adminDir = join(cloneDir, "worktrees", taskId);
+    const head = await objectId(adminDir, "HEAD^{commit}");
+    if (head === undefined) return failed("the task's worktree has no commit checked out");
+    const start = replaceUnpushed ? await publishedStart(taskId, head) : ok(head);
+    if (!start.ok) return failed(start.error);
+    const parent = start.value;
+    const user = options.switchUser === false ? undefined : { uid: reader.uid, gid: reader.gid };
+    const readerRun = (args: readonly string[], extra?: Partial<GitRun>): GitRun => ({
+      args: [...READER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...args],
+      cwd: reader.home,
+      timeoutMs: timeouts.network,
+      ...(user === undefined ? {} : { user }),
+      env: {
+        GIT_DIR: adminDir,
+        GIT_WORK_TREE: join(worktreesDir, taskId),
+        GIT_INDEX_FILE: join(scratch, "index"),
+        GIT_OBJECT_DIRECTORY: join(scratch, "objects"),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: join(cloneDir, "objects"),
+      },
+      ...extra,
+    });
+    const initialized = await git({
+      args: ["init", "--quiet", "--bare", "--template=", scratch],
+      cwd: reader.home,
+      timeoutMs: timeouts.local,
+      ...(user === undefined ? {} : { user }),
+    });
+    if (!initialized.ok) return failed(initialized.error);
+    for (const args of [
+      ["read-tree", head],
+      ["add", "--all"],
+    ]) {
+      const step = await git(readerRun(args));
+      if (!step.ok) return failed(step.error);
+    }
+    const written = await git(readerRun(["write-tree"], { stdoutLimit: 1024 }));
+    if (!written.ok) return failed(written.error);
+    const tree = written.value.trim();
+    if (!OBJECT_ID.test(tree)) return failed("git write-tree printed no tree id");
+    if (tree === (await objectId(cloneDir, `${parent}^{tree}`))) {
+      if (parent === head) return err({ kind: "no-changes" });
+      // Replacing, and the worktree is back to the last public commit: the unpushed commits
+      // are dropped and nothing new is made (else a refused commit could never be removed).
+      const moved = await moveHead(adminDir, parent, head);
+      return moved.ok ? ok({ commit: parent, parent }) : failed(moved.error);
+    }
+    const identity = {
+      GIT_AUTHOR_NAME: author.name,
+      GIT_AUTHOR_EMAIL: author.email,
+      GIT_COMMITTER_NAME: author.name,
+      GIT_COMMITTER_EMAIL: author.email,
+    };
+    const base = readerRun([]);
+    const committed = await git(
+      readerRun(["commit-tree", "--no-gpg-sign", tree, "-p", parent], {
+        env: { ...base.env, ...identity },
+        input: `${message}\n`,
+        stdoutLimit: 1024,
+      }),
+    );
+    if (!committed.ok) return failed(committed.error);
+    const created = committed.value.trim();
+    if (!OBJECT_ID.test(created)) return failed("git commit-tree printed no commit id");
+    // The server takes only a pack of the new objects, through a pipe, and checks it.
+    const imported = await pipeGit(
+      readerRun(["pack-objects", "--stdout", "--revs", "--quiet"], {
+        input: `${created}\n^${parent}\n`,
+      }),
+      {
+        args: ["--git-dir", cloneDir, "unpack-objects", "-q", "--strict"],
+        cwd: home,
+        timeoutMs: timeouts.network,
+      },
+      PACK_LIMIT,
+    );
+    if (!imported.ok) return failed(imported.error);
+    const header = await asServer(["--git-dir", cloneDir, "cat-file", "commit", created]);
+    if (!header.ok) return failed(header.error);
+    const lines = header.value.split("\n");
+    const parents = lines.filter((line) => line.startsWith("parent ")).map((line) => line.slice(7));
+    if (lines[0] !== `tree ${tree}` || parents.length !== 1 || parents[0] !== parent)
+      return failed("the imported commit is not the one the worktree's changes made");
+    const connected = await asServer(
+      ["--git-dir", cloneDir, "rev-list", "--objects", created, "--not", parent],
+      LOG_LIMIT,
+    );
+    if (!connected.ok) return failed(connected.error);
+    const moved = await moveHead(adminDir, created, head);
+    return moved.ok ? ok({ commit: created, parent }) : failed(moved.error);
+  };
+
+  const changesToPush = (taskId: string): Promise<Result<ChangesToPush, PushRefused>> =>
+    inTurn(async () => {
+      const failed = (reason: string) => err({ kind: "git-failed", reason } as const);
+      if (!validTaskId(taskId)) return failed("task id cannot name a worktree");
+      const head = await objectId(join(cloneDir, "worktrees", taskId), "HEAD^{commit}");
+      if (head === undefined) return failed("the task's worktree has no commit checked out");
+      const start = await publishedStart(taskId, head);
+      if (!start.ok) return failed(start.error);
+      const base = start.value;
+      if (base === head) return err({ kind: "nothing-to-push" });
+      const log = await asServer(
+        [
+          // Paths as they are (UTF-8), not octal escapes, so terms in file names are found.
+          "-c",
+          "core.quotePath=false",
+          "--git-dir",
+          cloneDir,
+          "log",
+          "--reverse",
+          "--patch",
+          "--text",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+          "--no-renames",
+          "--unified=0",
+          "--format=commit %H%n%w(0,4,4)%B",
+          `${base}..${head}`,
+        ],
+        LOG_LIMIT,
+      );
+      if (!log.ok) return failed(log.error);
+      return ok({ head, base, log: log.value });
+    });
+
+  const push = (
+    taskId: string,
+    head: string,
+    authorization: string | undefined,
+  ): Promise<Result<{ readonly branch: string; readonly commit: string }, PushRefused>> =>
+    inTurn(async () => {
+      const failed = (reason: string) => err({ kind: "git-failed", reason } as const);
+      if (!validTaskId(taskId) || !OBJECT_ID.test(head)) return failed("invalid task or commit");
+      // Only what changesToPush listed and the caller checked may go out, and only while it is
+      // still the worktree's HEAD: a commit replaced in between would leave the recorded push
+      // off HEAD's history and every later push non-fast-forward.
+      const current = await objectId(join(cloneDir, "worktrees", taskId), "HEAD^{commit}");
+      if (current !== head) return failed("the task's commits changed while pushing; push again");
+      const branch = taskBranch(taskId);
+      // The token goes in the environment of this git only (argv is readable by every user).
+      const credentials =
+        authorization === undefined
+          ? {}
+          : {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `Authorization: ${authorization}`,
+            };
+      const pushed = await git({
+        args: [
+          "--git-dir",
+          cloneDir,
+          "push",
+          "--quiet",
+          repository.url,
+          `${head}:refs/heads/${branch}`,
+        ],
+        cwd: home,
+        timeoutMs: timeouts.network,
+        env: credentials,
+      });
+      if (!pushed.ok) return failed(pushed.error);
+      const recorded = await runGit(
+        ["--git-dir", cloneDir, "update-ref", `refs/aiorg/pushed/${taskId}`, head],
+        home,
+        timeouts.local,
+      );
+      if (!recorded.ok) return failed(recorded.error);
+      return ok({ branch, commit: head });
+    });
+
+  const pushedCommit = (taskId: string): Promise<string | undefined> =>
+    validTaskId(taskId)
+      ? objectId(cloneDir, `refs/aiorg/pushed/${taskId}^{commit}`)
+      : Promise.resolve(undefined);
+
+  return { prepare, lend, takeBack, removeExcept, commit, changesToPush, push, pushedCommit };
 };

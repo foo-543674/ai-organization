@@ -197,6 +197,98 @@ describe("codeRepository", () => {
   });
 });
 
+describe("codeRepository.publish", () => {
+  const url = "https://github.com/example/repo.git";
+  const publish = {
+    github: { repository: "example/repo", appId: 123 },
+    author: { name: "example-app[bot]", email: "1+example-app[bot]@users.noreply.github.com" },
+  };
+  const parse = (overrides: Record<string, unknown>, repositoryUrl = url) =>
+    parseConfig(
+      { codeRepository: { url: repositoryUrl, publish: { ...publish, ...overrides } } },
+      "/etc/aiorg",
+      defaults,
+    );
+
+  it("defaults the key file, the API and the waits, and splits the repository", () => {
+    expect(parse({ businessTermsFile: "terms" })).toMatchObject({
+      ok: true,
+      value: {
+        codeRepository: {
+          publish: {
+            github: {
+              owner: "example",
+              repository: "repo",
+              appId: "123",
+              privateKeyFile: "/run/secrets/github_app_key",
+              apiUrl: "https://api.github.com",
+            },
+            author: publish.author,
+            businessTermsFile: "/etc/aiorg/terms",
+            checksWaitMs: 90_000,
+            checksPollMs: 15_000,
+          },
+        },
+      },
+    });
+  });
+
+  it("leaves the term list unset when not configured (pushes are then refused)", () => {
+    const result = parse({});
+    expect(result.ok && "businessTermsFile" in (result.value.codeRepository?.publish ?? {})).toBe(
+      false,
+    );
+  });
+
+  it("refuses an https remote that is not the App's repository", () => {
+    expect(parse({}, "https://github.com/other/repo.git").ok).toBe(false);
+    expect(parse({}, "https://github.com/example/repo").ok).toBe(true);
+    expect(parse({}, "file:///srv/upstream").ok).toBe(true);
+  });
+
+  it("refuses an https remote on another host than the API's GitHub (pushes carry a token)", () => {
+    expect(parse({}, "https://gitlab.example.com/example/repo.git").ok).toBe(false);
+    const enterprise = { ...publish.github, apiUrl: "https://ghe.example.com/api/v3" };
+    expect(parse({ github: enterprise }, "https://ghe.example.com/example/repo.git").ok).toBe(true);
+    expect(parse({ github: enterprise }, url).ok).toBe(false);
+  });
+
+  it.each([
+    "http://api.example.com",
+    "https://user:pw@api.github.com",
+    "https://api.github.com?x=1",
+    "ftp://api.github.com",
+  ])("refuses the API root %j", (apiUrl) => {
+    expect(parse({ github: { ...publish.github, apiUrl } }).ok).toBe(false);
+  });
+
+  it("accepts a loopback API root for tests and drops a trailing slash", () => {
+    const loopback = { ...publish.github, apiUrl: "http://127.0.0.1:9/" };
+    expect(parse({ github: loopback }, "file:///srv/upstream")).toMatchObject({
+      ok: true,
+      value: { codeRepository: { publish: { github: { apiUrl: "http://127.0.0.1:9" } } } },
+    });
+  });
+
+  it.each([
+    { name: "bot\nInjected: x", email: "a@b" },
+    { name: "bot <x>", email: "a@b" },
+    { name: "bot", email: "not-an-email" },
+    { name: "", email: "a@b" },
+  ])("refuses the author %j", (author) => {
+    expect(parse({ author }).ok).toBe(false);
+  });
+
+  // Above 110 s, one `aiorg checks` could outlive Claude Code's default 2-minute Bash timeout.
+  it.each([0, 110_001])("refuses a checks wait of %d ms", (checksWaitMs) => {
+    expect(parse({ checksWaitMs }).ok).toBe(false);
+  });
+
+  it("refuses an invalid repository name", () => {
+    expect(parse({ github: { ...publish.github, repository: "no-slash" } }).ok).toBe(false);
+  });
+});
+
 it.each([{ firstUid: 0 }, { count: 1 }, { count: 2.5 }, { firstUid: 2147483647 }])(
   "rejects invalid pool %j",
   (users) => {

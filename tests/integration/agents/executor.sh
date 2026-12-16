@@ -35,6 +35,33 @@ case "$request" in
     aiorg report --artifact-file "$HOME/artifact.md"
     exit 0
     ;;
+  *publish-probe*)
+    # Publishes through the server (ADR 0007): a commit with a business term is refused at push
+    # and replaced, CI fails on "BROKEN" and the fix passes. The report quotes what aiorg said.
+    aiorg claim >/dev/null
+    out="$HOME/publish.txt"
+    readme="$AIORG_WORKTREE/README.md"
+    printf 'Add a line to the README\n\nFirst try.\n' >"$HOME/commit-message.md"
+    printf 'The %s is here\n' "$(printf 'zorblax unit')" >>"$readme"
+    aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+    if aiorg push >>"$out" 2>&1; then echo "push-was-not-refused" >>"$out"; fi
+    printf '# fixture\nBROKEN\n' >"$readme"
+    aiorg commit --message-file "$HOME/commit-message.md" --replace-unpushed >>"$out"
+    aiorg push >>"$out"
+    printf 'Adds a line.\n' >"$HOME/pull-request.md"
+    aiorg pr --title 'Add a line to the README' --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg checks >>"$out"
+    printf '# fixture\nfixed\n' >"$readme"
+    printf 'Fix the README\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+    aiorg push >>"$out"
+    aiorg checks >>"$out"
+    aiorg pr --title 'Add a line to the README' --body-file "$HOME/pull-request.md" >>"$out"
+    env >"$HOME/env.txt"
+    if grep -q 'ghs_' "$HOME/env.txt"; then echo "token-in-environment" >>"$out"; fi
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *identity-probe*) ;;
   *)
     printf '%s\n' "$request" | sh "$1"

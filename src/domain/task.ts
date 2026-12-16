@@ -80,6 +80,25 @@ export const claimTask = (
     ? ok({ ...task, state: "claimed", claimedBy: agentId, claimedAt: at })
     : err({ kind: "already-claimed", claimedBy: task.claimedBy });
 
+/**
+ * The task, if the agent is still working on it: claimed by that agent and neither completed nor
+ * abandoned. Only then may the agent act on the task's work (publish its code changes).
+ */
+export const heldBy = (task: Task, agentId: AgentId): Result<ClaimedTask, CompletionRefused> => {
+  switch (task.state) {
+    case "unclaimed":
+      return err({ kind: "not-claimed" });
+    case "completed":
+      return err({ kind: "already-completed" });
+    case "abandoned":
+      return err({ kind: "abandoned" });
+    case "claimed":
+      return task.claimedBy === agentId
+        ? ok(task)
+        : err({ kind: "claimed-by-another-agent", claimedBy: task.claimedBy });
+  }
+};
+
 /** Records the artifact of a task. Only the agent that claimed the task can complete it, once. */
 export const completeTask = (
   task: Task,

@@ -148,7 +148,57 @@ NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ�
 
 観測したら、ADR 0006 の NOTE を観測の結果に置き換える。
 
-## 7. 止める・起こし直す
+設定の例の `codeRepository.publish` を残したままだと、遂行役は差分を成果で報告する代わりに、7 の形でコミット・push・PR を出そうとする。6 だけを確かめるなら、写した設定から `publish` を消す。
+
+## 7. 遂行役にコミット・push・PR を出させる (計画の a2・a3)
+
+設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログを読んで直す。トークンは本体だけが持つ。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
+
+NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0007「引き受けること」の NOTE)。箱の compose に App の鍵と業務の語の一覧を渡す配線は、まだ `docker/box.compose.yaml` に入っていない (計画の「a2・a3 (試す、push と PR) の範囲」の 3)。入るまでは、下の 2 の環境変数を設定しても箱に届かず、`aiorg push` は断られる。
+
+1. Organization の GitHub App を用意する (最初の 1 回。オーナーの作業)。権限は Repository permissions の Contents: Read and write、Pull requests: Read and write、Checks: Read-only、Actions: Read-only (Metadata: Read-only は自動で付く)。作業先のリポジトリ (まず ai-organization) にだけインストールする。秘密鍵 (PEM) を作ってダウンロードし、App の id と、App の bot のユーザーの id を控える (`https://api.github.com/users/<App の slug>%5Bbot%5D` の `id`)。個人の Organization と仕事の Organization で App を共有しない (ADR 0002 決定 2)
+
+2. 鍵と業務の語の一覧を、リポジトリの外の自分だけが読めるファイルに置く。一覧は 1 行 1 語 (空の行と `#` で始まる行は無視。大文字小文字は区別しない)。一覧が無い・空なら、本体は push も PR も断る
+
+   ```sh
+   install -m 600 ~/Downloads/<App の鍵>.pem "$HOME/.aiorg/default/github-app.pem"
+   install -m 600 /dev/null "$HOME/.aiorg/default/business-terms"
+   ```
+
+   `business-terms` を自分のエディタで開いて語を書く (この手順書・リポジトリ・判断依頼に語を書かない)。2 の後に、2 の短縮に次の 2 行を足す (箱の compose がこの 2 つを読む。配線が入るまでは効かない)
+
+   ```sh
+   export AIORG_BOX_GITHUB_APP_KEY="$HOME/.aiorg/default/github-app.pem"
+   export AIORG_BOX_BUSINESS_TERMS="$HOME/.aiorg/default/business-terms"
+   ```
+
+3. 設定を写して、`codeRepository.publish` の `github.appId` に App の id を、`author.name` に `<App の slug>[bot]` を、`author.email` に `<bot のユーザーの id>+<App の slug>[bot]@users.noreply.github.com` を書く。`github.repository` は `codeRepository.url` と同じリポジトリ (`owner/name`) にする (違うと本体が起動しない)
+
+   ```sh
+   cp config/box-claude-agents.example.json "$HOME/.aiorg/default/agents.json"
+   export AIORG_BOX_CONFIG="$HOME/.aiorg/default/agents.json"
+   box up -d --build
+   ```
+
+4. 小さな依頼を出す。遂行役は CI を待つので、完了まで数分〜数十分かかる (起動の上限は 60 分)
+
+   ```sh
+   curl -s -H "authorization: Bearer $KEY" -H 'content-type: application/json' -d '{"text":"README の誤字を直して PR を出して"}' http://127.0.0.1:8787/api/requests
+   ```
+
+5. 次を見る
+   - 画面の成果に、PR の URL、CI の最後の状態 (`success` か、3 回直しても落ちた `failure`)、変更の要約が出る
+   - GitHub の PR が `aiorg/<Task の id>` のブランチから出ていて、コミットの作者が App の bot で、コミットメッセージと PR の形が作業先の規則 (ai-organization なら `.agents/rules/writing.md` のコミット規約) に合っている。ai-organization では、規則に従って自動マージが予約されている
+   - ai-organization への PR では、受け入れの判定 (`aiorg/acceptance`) が台帳のスナップショットの無いことで落ちたままになる。箱の外のレビュー主体 (ホストの AI) がレビューしてスナップショットを出すまでマージされない (ADR 0007「引き受けること」。誰が引き取るかは基準ファイルの変更 `docs/a3-ruling-c-rules` の裁定で決まる)
+   - `box logs box` にトークンの値が出ていない。遂行役の成果・PR の本文に、業務の語と箱の秘密が出ていない
+
+6. 業務の語で断られることを確かめる。一覧にある語を 1 つ選び、その語を README に 1 行足す依頼を出す (依頼の文は画面から入れ、手順書やシェルの履歴に残さない)。成果に `aiorg: refused (content-refused)` と場所 (`a business term in commit ...`) が出て、遂行役が消して作り直した push だけが GitHub に出ていること (ブランチの履歴にその語が無いこと) を見る
+
+7. 次のどれかになったら、`box logs box` の `agent run ended with ...`・`task <id> abandoned` の行と、画面の成果・出力の末尾を判断依頼に書く (業務の語は書かない): `github-failed` (App の権限・インストール・鍵の誤り。理由の文に GitHub の答えが出る)、`content-check-unavailable` (一覧が無い・読めない・空・他のユーザーが読める)、遂行役が規則のコマンド (`./dev` 等) を打とうとして許可で断られ続ける、CI のログを読んでも直せずに止まる
+
+観測したら、ADR 0007 の NOTE を観測の結果に置き換える。
+
+## 8. 止める・起こし直す
 
 ```sh
 box stop
