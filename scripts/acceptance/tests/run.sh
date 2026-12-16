@@ -101,9 +101,9 @@ run_case() {
   printf 'PASS %s\n' "$name"
 }
 
-make_case "all conditions met => success, still states that it only warns"
+make_case "all conditions met => success, and states that it is a required check"
 write_snapshot
-run_case 0 "GitHub はマージを止めません"
+run_case 0 "main の必須のチェックです"
 
 make_case "case 1a: no snapshot => failure"
 run_case 1 "スナップショットが提出されていません"

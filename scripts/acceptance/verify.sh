@@ -268,7 +268,7 @@ grep -q '^- 人間の確認が必要' "$human" && state=failure
     printf '# 受け入れ判定: 条件を満たしていません\n\n'
   fi
   printf '対象: HEAD %s / base %s / merge-base %s\n\n' "$head_sha" "$base_sha" "$merge_base_sha"
-  printf '> この構成は PR に警告を出すだけで、GitHub はマージを止めません (docs/remote-acceptance.md「マージを止められるか」)。\n'
+  printf '> この判定は main の必須のチェックです。base が main の PR は、これが成功していなければ、GitHub が例外 (管理者の bypass) を使わないマージを止めます (docs/remote-acceptance.md「マージを止められるか」)。\n'
   printf '> 機械的な検証が成功しても、人間の承認と受け入れ保証は別の項目です。\n\n'
   printf '## 機械的な検証\n\n'
   if [ -s "$mech" ]; then cat "$mech"; else printf -- '- すべて成功しました (決定的ゲート、レビュー台帳のスナップショット)。\n'; fi
@@ -284,7 +284,7 @@ mech_count=$(grep -c '^- ' "$mech" || true)
 pending_count=$(grep -c '^- ' "$pending" || true)
 if grep -q '^- 人間の確認が必要' "$human"; then human_needed=要; else human_needed=不要; fi
 if [ "$state" = success ]; then
-  printf '受け入れ条件を満たしています (警告のみの構成)\n' >"$out/description"
+  printf '受け入れ条件を満たしています\n' >"$out/description"
 else
   printf '不合格: 機械的な検証 %s 件 / 判断待ち %s 件 / 人間の確認 %s\n' \
     "$mech_count" "$pending_count" "$human_needed" >"$out/description"
