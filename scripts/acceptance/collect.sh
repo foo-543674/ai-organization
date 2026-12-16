@@ -72,6 +72,29 @@ gh api --paginate "repos/$repo/pulls/$pr/files?per_page=100" \
   --jq '.[] | .filename, (.previous_filename // empty)' \
   >"$out/changed_files.txt" || fail "listing changed files failed"
 
+# The review contract at the PR's HEAD: a PR that changes the contract is reviewed under the
+# contract it brings (verify.sh). Only the blob SHA is read, never the content, and nothing from
+# the pull request runs. "-" when the HEAD has no blob at that path (deleted or renamed away; a
+# directory there gives an object without an oid). Observed 2026-12-16: "<sha>:<path>" gives the
+# same oid as git rev-parse, null for a missing path, and also null (exit 0) when the commit
+# itself cannot be resolved; so the HEAD commit is looked up as well and its absence fails the
+# collection instead of reading as "no contract". NOTE: unverified for a PR from a fork (this
+# repository has none); check by running the query with a fork PR's head SHA.
+# shellcheck disable=SC2016 # $owner, $name, $head and $expr are GraphQL variables, not shell expansions
+gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -f head="$head_sha" \
+  -f expr="$head_sha:docs/review-contract.md" \
+  -f query='query($owner: String!, $name: String!, $head: String!, $expr: String!) {
+    repository(owner: $owner, name: $name) {
+      head: object(expression: $head) { oid }
+      contract: object(expression: $expr) { ... on Blob { oid } } } }' \
+  >"$out/.head-contract.json" || fail "reading the review contract of the PR head failed"
+jq -er --arg head "$head_sha" '.data.repository
+  | if . == null then error("no repository")
+    elif .head.oid != $head then error("the PR head commit cannot be resolved")
+    else (.contract.oid // "-") end' \
+  "$out/.head-contract.json" >"$out/head_contract_blob" || fail "reading the review contract of the PR head failed"
+rm -f "$out/.head-contract.json"
+
 gh api --paginate "repos/$repo/pulls/$pr/reviews?per_page=100" \
   --jq '.[] | {id: .id, user: .user.login, author_association: .author_association, state: .state,
     commit_id: .commit_id, submitted_at: .submitted_at}' >"$out/.reviews.jsonl" ||

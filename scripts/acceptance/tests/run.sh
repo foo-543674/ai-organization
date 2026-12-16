@@ -16,6 +16,7 @@ BASE=3333333333333333333333333333333333333333
 NEW_BASE=4444444444444444444444444444444444444444
 LATER_BASE=8888888888888888888888888888888888888888
 CONTRACT=5555555555555555555555555555555555555555
+PR_CONTRACT=9999999999999999999999999999999999999999
 DIFF=6666666666666666666666666666666666666666
 TAB=$(printf '\t')
 
@@ -48,8 +49,9 @@ make_case() {
     head_sha: $h, status: "completed", conclusion: "success",
     jobs: [{name: "gates", status: "completed", conclusion: "success"}]}]' >"$dir/in/runs.json"
   printf 'src/domain/task.ts\nweb/app.tsx\n' >"$dir/in/changed_files.txt"
-  printf '# protected\n/AGENTS.md @owner\n/scripts/checks/ @owner\n/.github/workflows/ @owner\n*.cjs @owner\n' >"$dir/in/codeowners"
+  printf '# protected\n/AGENTS.md @owner\n/docs/review-contract.md @owner\n/scripts/checks/ @owner\n/.github/workflows/ @owner\n*.cjs @owner\n' >"$dir/in/codeowners"
   printf '%s\n' "$CONTRACT" >"$dir/in/contract_blob"
+  printf '%s\n' "$CONTRACT" >"$dir/in/head_contract_blob"
   printf '[]\n' >"$dir/in/reviews.json"
   printf '# 判断依頼\n\n## DR-0001: pending\n\n- 状態: open\n\n## DR-0002: done\n\n- 状態: answered\n' >"$dir/in/decision-requests.md"
   snap_head=$HEAD
@@ -303,6 +305,72 @@ make_case "case 9: review contract changed after the snapshot => failure"
 snap_contract=7777777777777777777777777777777777777777
 write_snapshot
 run_case 1 "レビュー契約の版"
+
+make_case "case 9f: PR changes the contract, reviewed under the PR's contract (and approved) => success"
+printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
+snap_contract=$PR_CONTRACT
+write_snapshot
+reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
+run_case 0 "条件を満たしています"
+
+make_case "case 9g: PR changes the contract, reviewed under the default branch's contract => failure"
+printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
+write_snapshot
+reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
+run_case 1 "レビュー契約の版が PR の HEAD の docs/review-contract.md と違います"
+
+make_case "case 9h: PR changes the contract without approval => still needs the human check"
+printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
+snap_contract=$PR_CONTRACT
+write_snapshot
+run_case 1 "人間の確認が必要、受け入れ保証なし: 基準ファイルが変更されています (docs/review-contract.md"
+
+make_case "case 9i: PR leaves the contract alone (HEAD has an older one) => held to the default branch's"
+# The default branch changed the contract after the PR branched off; the PR did not touch it.
+printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
+snap_contract=$PR_CONTRACT
+write_snapshot
+run_case 1 "レビュー契約の版が既定ブランチの docs/review-contract.md と違います"
+
+make_case "case 9j: PR leaves the contract alone (HEAD has an older one), reviewed under the default branch's => success"
+printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
+write_snapshot
+run_case 0 "条件を満たしています"
+
+make_case "case 9k: PR deletes the contract => held to the default branch's contract"
+printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf -- '-\n' >"$dir/in/head_contract_blob"
+write_snapshot
+reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
+run_case 0 "条件を満たしています"
+
+make_case "case 9l: PR deletes the contract, snapshot claims another contract => failure"
+printf 'docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf -- '-\n' >"$dir/in/head_contract_blob"
+snap_contract=$PR_CONTRACT
+write_snapshot
+reviews "$(review 1 reviewer OWNER APPROVED "$HEAD")"
+run_case 1 "レビュー契約の版が既定ブランチの docs/review-contract.md と違います"
+
+make_case "case 9m: a file whose path only contains the contract's path does not count as changing it"
+printf 'old/docs/review-contract.md\n' >>"$dir/in/changed_files.txt"
+printf '%s\n' "$PR_CONTRACT" >"$dir/in/head_contract_blob"
+snap_contract=$PR_CONTRACT
+write_snapshot
+run_case 1 "レビュー契約の版が既定ブランチの docs/review-contract.md と違います"
+
+make_case "case 8c: no head_contract_blob input => verification path broken"
+write_snapshot
+rm "$dir/in/head_contract_blob"
+run_case 2 "検証経路の故障"
+
+make_case "case 8d: malformed head_contract_blob => verification path broken"
+write_snapshot
+printf 'not-a-sha\n' >"$dir/in/head_contract_blob"
+run_case 2 "head_contract_blob の形"
 
 make_case "case 10a: depends on an open decision request => pending and failure"
 snap_decisions="DR-0001 DR-0002"

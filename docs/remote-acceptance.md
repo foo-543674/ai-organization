@@ -78,7 +78,11 @@ content_hash: <下の rounds と findings の部分の git hash-object>
 - `head` が PR の現在の HEAD と一致する
 - `merge_base` が PR の現在の merge-base (base ブランチの先頭と HEAD の merge-base。API の compare で読む) と一致する。PR の base ブランチではない base でレビューしたスナップショット (`ledger snapshot --base <別の ref>`、古い `AIORG_REVIEW_BASE`、積んだ下のブランチ) を不合格にする
 - `base` は照合しない (レビューしたときの記録として残す)
-- `contract` が既定ブランチの `docs/review-contract.md` の blob ハッシュと一致する
+- `contract` が、照合先の `docs/review-contract.md` の blob ハッシュと一致する。照合先は、PR が `docs/review-contract.md` を変えているか (変更されたファイルの一覧に、そのパスがリネームの元として入っている場合を含む) で決まる
+  - 変えていない: 既定ブランチの `docs/review-contract.md`。PR の HEAD にある契約が既定ブランチより古くても、既定ブランチの今の契約で照合する
+  - 変えている: PR の HEAD にある `docs/review-contract.md`。契約を変える PR は、変えた後の契約が求める観点で見るため、その契約でレビューする。既定ブランチの契約と照合すると、`ledger snapshot` は作業ツリーの契約の blob を書くので、契約を変える PR はどれも構造上通れない。契約の変更そのものを受け入れてよいかは、下の「保護する基準ファイル」の人間の承認で別に判定する
+  - 変えているが PR の HEAD にファイルが無い (消した、リネームで移した): 新しい契約が無いので、既定ブランチの `docs/review-contract.md` で照合する。`ledger snapshot` は作業ツリーの契約の blob を書くので、このときは既定ブランチの作業ツリーから `--head <PR の HEAD>` を付けて作る
+  - PR の HEAD の契約は、判定の処理が API (`object(expression: "<HEAD>:docs/review-contract.md")`) で blob ハッシュだけを読む。PR のコードは checkout も実行もしない
 - `content_hash` が内容と一致する
 - `rounds` に `diff_hash` の `push` の回 (`completed`) がある
 - `findings` が「完了の判定」を満たす。`escalated` は「人間の判断待ち」として列挙し、受け入れは不合格にする
@@ -119,6 +123,10 @@ PR の base (`main`) が進んでも、PR の HEAD が同じなら、前のス�
 | 7b  | approve の後に同じレビュアーが変更を要求した                      | 承認を数えない (6 と同じ表示)                    |
 | 8   | 判定の入力が取れない・判定処理の失敗                              | 「検証経路の故障」                               |
 | 9   | HEAD は同じで契約の版だけが進んだ後の古いスナップショット         | 不合格                                           |
+| 9f  | 契約を変える PR を、PR の HEAD の契約でレビュー                   | 合格 (基準ファイルの承認は 6 のとおり別に要る)   |
+| 9g  | 契約を変える PR を、既定ブランチの契約でレビュー                  | 不合格                                           |
+| 9i  | 契約を変えない PR を、PR の HEAD にある (古い) 契約でレビュー     | 不合格 (既定ブランチの契約で照合する)            |
+| 9k  | 契約を消す PR を、既定ブランチの契約でレビュー                    | 合格 (基準ファイルの承認は 6 のとおり別に要る)   |
 | 9a  | HEAD は同じで base だけが進んだ (PR は base を取り込んでいない)   | 合格 (base への追従を求めない)                   |
 | 9b  | PR が base を取り込み (merge-base も変わる)、その HEAD でレビュー | 合格                                             |
 | 9c  | PR が base を取り込んだが、スナップショットは取り込む前の HEAD    | 不合格 (2 と同じ)                                |
