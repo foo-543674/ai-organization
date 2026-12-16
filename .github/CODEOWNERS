@@ -41,7 +41,7 @@
 
 # --- stops a fatal loss (leak, security hole, escape from the box) -----------------------------
 # The box's isolation is protected through its checks, not its implementation: the launcher, the
-# user pool, main.ts and the startup probe are left out, because breaking a property fails the
+# user pool, the task worktrees, main.ts and the startup probe are left out, because breaking a property fails the
 # checks below in CI. vitest.config.ts decides which tests (so whether these checks) run.
 /scripts/push/check-business-terms               @foo-543674
 /docker/box.Dockerfile                           @foo-543674
