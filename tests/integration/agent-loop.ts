@@ -29,6 +29,8 @@ export let socketPath: string;
 export let dbPath: string;
 export let keyFile: string;
 export let rendezvous: string;
+/** Where the server keeps each task's worktree of the fixture repository. */
+export let worktreesDir: string;
 
 export const run = (
   command: string,
@@ -137,6 +139,38 @@ const start = async (identity: boolean) => {
       timeoutMs: 180_000,
     };
   };
+  // The Organization's code repository: a local upstream the server clones by file URL.
+  const upstream = join(workDir, "upstream");
+  worktreesDir = join(workDir, "worktrees");
+  const fixture = [
+    ["init", "-q", "-b", "main", upstream],
+    ["-C", upstream, "add", "README.md"],
+    [
+      "-C",
+      upstream,
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-q",
+      "-m",
+      "fixture",
+    ],
+  ];
+  mkdirSync(upstream);
+  writeFileSync(join(upstream, "README.md"), "# fixture\n");
+  for (const args of fixture) {
+    const step = await run("git", args, {
+      PATH: process.env["PATH"],
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+    });
+    if (step.code !== 0) throw new Error(`creating the fixture repository failed:\n${step.output}`);
+  }
+
   const configPath = join(workDir, "config.json");
   writeFileSync(
     configPath,
@@ -145,6 +179,11 @@ const start = async (identity: boolean) => {
       agentUsers: { firstUid: 61000, count: 4, homes: join(workDir, "homes") },
       agents: { "context-curator": agent("context-curator"), executor: agent("executor") },
       cliBinDir: binDir,
+      codeRepository: {
+        url: `file://${upstream}`,
+        clone: join(workDir, "code", "repo.git"),
+        worktrees: worktreesDir,
+      },
       dispatchIntervalMs: 100,
     }),
   );

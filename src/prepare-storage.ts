@@ -32,6 +32,21 @@ export const prepareStorage = async (mode: "serve" | "check") => {
       throw new Error("Context must be outside the database directory");
     await prepareContextDirectory(dir);
   }
+  const code = config.value.codeRepository;
+  if (code !== undefined) {
+    const homes = config.value.agentUsers.homes;
+    const within = (path: string, dir: string) => path === dir || path.startsWith(dir + "/");
+    for (const dir of [code.cloneDir, code.worktreesDir]) {
+      if (within(dir, dataDir) || within(dataDir, dir))
+        throw new Error("Code repository must be outside the database directory");
+      if (within(dir, homes) || within(homes, dir))
+        throw new Error("Code repository must be outside the agent homes");
+      if (contexts.some((context) => within(dir, context) || within(context, dir)))
+        throw new Error("Code repository must be outside the contexts");
+    }
+    if (within(code.cloneDir, code.worktreesDir) || within(code.worktreesDir, code.cloneDir))
+      throw new Error("Clone and worktrees must be separate directories");
+  }
   const db = openDatabase(dbPath);
   const hasAgents = Object.keys(config.value.agents).length > 0;
   if (mode === "check" || isolation.value === "always" || hasAgents) {

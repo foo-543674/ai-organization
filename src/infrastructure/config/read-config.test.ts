@@ -114,6 +114,89 @@ describe("parseConfig", () => {
   });
 });
 
+describe("codeRepository", () => {
+  const url = "https://github.com/example/repo.git";
+
+  it("is absent unless configured, so executors get no worktree", () => {
+    const result = parseConfig({}, "/etc/aiorg", defaults);
+    expect(result.ok && "codeRepository" in result.value).toBe(false);
+  });
+
+  it("defaults the branch and the box paths under the working directory", () => {
+    expect(parseConfig({ codeRepository: { url } }, "/etc/aiorg", defaults)).toMatchObject({
+      ok: true,
+      value: {
+        codeRepository: {
+          url,
+          branch: "main",
+          cloneDir: "/srv/app/code/repository.git",
+          worktreesDir: "/srv/app/worktrees",
+        },
+      },
+    });
+  });
+
+  it("resolves relative clone and worktree paths against the config directory", () => {
+    const raw = { codeRepository: { url, branch: "dev/x", clone: "c.git", worktrees: "../w" } };
+    expect(parseConfig(raw, "/etc/aiorg", defaults)).toMatchObject({
+      ok: true,
+      value: {
+        codeRepository: {
+          branch: "dev/x",
+          cloneDir: "/etc/aiorg/c.git",
+          worktreesDir: "/etc/w",
+        },
+      },
+    });
+  });
+
+  it("accepts the claude box's repository", () => {
+    const raw: unknown = JSON.parse(readFileSync("config/box-claude-agents.example.json", "utf8"));
+    expect(parseConfig(raw, "/etc/aiorg", defaults)).toMatchObject({
+      ok: true,
+      value: {
+        codeRepository: {
+          url: "https://github.com/foo-543674/ai-organization.git",
+          branch: "main",
+          cloneDir: "/box/code/ai-organization.git",
+          worktreesDir: "/box/worktrees",
+        },
+      },
+    });
+  });
+
+  it.each(["file:///srv/upstream", "https://example.com/r.git"])("accepts %s", (value) => {
+    expect(parseConfig({ codeRepository: { url: value } }, "/", defaults).ok).toBe(true);
+  });
+
+  it.each([
+    "http://example.com/r.git",
+    "https://user:token@example.com/r.git",
+    "https://token@example.com/r.git",
+    "ssh://git@example.com/r.git",
+    "git@example.com:r.git",
+    "ext::sh -c touch% /tmp/x",
+    "file://host/srv/r",
+    "file:relative",
+    "/srv/upstream",
+    "",
+  ])("rejects the url %j", (value) => {
+    expect(parseConfig({ codeRepository: { url: value } }, "/", defaults).ok).toBe(false);
+  });
+
+  it.each(["-main", "a..b", "main.lock", "main/", "a//b", "main.", "", "a b", "a:b", "a~1"])(
+    "rejects the branch %j",
+    (branch) => {
+      expect(parseConfig({ codeRepository: { url, branch } }, "/", defaults).ok).toBe(false);
+    },
+  );
+
+  it("rejects unknown keys", () => {
+    const raw = { codeRepository: { url, token: "x" } };
+    expect(parseConfig(raw, "/", defaults).ok).toBe(false);
+  });
+});
+
 it.each([{ firstUid: 0 }, { count: 1 }, { count: 2.5 }, { firstUid: 2147483647 }])(
   "rejects invalid pool %j",
   (users) => {

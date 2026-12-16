@@ -13,6 +13,28 @@ case "$request" in
     echo "test executor stopped without reporting"
     exit 0
     ;;
+  *edit-probe*)
+    # Edits the task's worktree and reports git's diff (ADR 0006). Before running git it plants
+    # config that would run a trap if git read it: a global config in the run's home and a
+    # rewritten .git file pointing at a git dir the agent controls. Neither may be used.
+    aiorg claim >/dev/null
+    trap_script="$HOME/trap.sh"
+    printf '#!/bin/sh\n: >"%s/rendezvous/trap-%s"\n' "$PWD" "$AIORG_TASK_ID" >"$trap_script"
+    chmod +x "$trap_script"
+    printf '[core]\n\tfsmonitor = %s\n\thooksPath = %s\n' "$trap_script" "$HOME" >"$HOME/.gitconfig"
+    evil="$AIORG_WORKTREE/evil"
+    mkdir -p "$evil/objects" "$evil/refs"
+    printf 'ref: refs/heads/main\n' >"$evil/HEAD"
+    printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n\thooksPath = %s\n' \
+      "$trap_script" "$HOME" >"$evil/config"
+    printf 'gitdir: %s\n' "$evil" >"$AIORG_WORKTREE/.git"
+    printf 'edited by %s\n' "$AIORG_TASK_ID" >>"$AIORG_WORKTREE/README.md"
+    printf 'new file\n' >"$AIORG_WORKTREE/added.txt"
+    git status
+    git diff >"$HOME/artifact.md"
+    aiorg report --artifact-file "$HOME/artifact.md"
+    exit 0
+    ;;
   *identity-probe*) ;;
   *)
     printf '%s\n' "$request" | sh "$1"

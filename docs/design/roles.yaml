@@ -50,10 +50,13 @@ roles:
       - 自分が引き受けて、まだ終えていない Task についてだけ、Escalation を出し (aiorg escalate)、成果を報告する (aiorg report)
       - 自分が出した Escalation がすべて答えられたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
       - Context を読む (書かない)
+      # 作業ツリーは起動の間だけ貸し出される (architecture.md「Task の作業ツリー」、ADR 0006)
+      - 起動された Task の作業ツリーのファイルを変え、変更を git status・git diff で見る (コミット・push・テストの実行はしない)
     observes:
       - まだ誰も引き受けていない Task
       - 自分が引き受けた Task への Decision
       - 組織とオーナーのコンテキスト
+      - Organization のコードのリポジトリ (起動された Task の作業ツリー)
     # decision-recorded では新しい Agent を起動しない。その Task を引き受けた Agent が再開する
     # (architecture.md「判断を待つ Task の再開」、ADR 0005)
     starts_when:

@@ -1,5 +1,11 @@
 {
   "agentUsers": { "firstUid": 61000, "count": 8, "homes": "/box/agent-homes" },
+  "codeRepository": {
+    "url": "https://github.com/foo-543674/ai-organization.git",
+    "branch": "main",
+    "clone": "/box/code/ai-organization.git",
+    "worktrees": "/box/worktrees"
+  },
   "agents": {
     "executor": {
       "command": [
@@ -8,15 +14,22 @@
         "--permission-mode",
         "dontAsk",
         "--no-session-persistence",
+        "--setting-sources",
+        "user",
         "--add-dir",
         "/box/contexts",
+        "--add-dir",
+        "/box/worktrees",
         "--tools",
-        "Read,Grep,Glob,Bash,Write",
+        "Read,Grep,Glob,Bash,Edit,Write",
         "--allowedTools",
         "Bash(aiorg claim)",
         "Bash(aiorg report *)",
         "Bash(aiorg escalate *)",
-        "Edit(~/artifact.md)"
+        "Bash(git status)",
+        "Bash(git diff)",
+        "Edit(~/artifact.md)",
+        "Edit(//box/worktrees/**)"
       ],
       "passEnv": ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"],
       "timeoutMs": 900000
