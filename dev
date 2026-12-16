@@ -171,6 +171,9 @@ run_in_image() {
   # A linked worktree's .git points to the main repository's git directory by its host path.
   # Mount that directory read-only at the same path so git works inside (the push gate diffs
   # against origin/main, scripts/checks/approval-split.sh).
+  # NOTE: unverified. Not run from a linked worktree since this was reapplied. To check: in a
+  # worktree made with `git worktree add`, run ./dev check push and see the step "protected and
+  # other paths are not mixed" pass; with the mount removed it must stop (exit 2), never pass.
   if [ -n "$git_common_dir" ]; then set -- "$@" -v "$git_common_dir:$git_common_dir:ro"; fi
   if [ -t 0 ] && [ -t 1 ]; then set -- "$@" -t; fi
   if [ "$engine" = docker ]; then
