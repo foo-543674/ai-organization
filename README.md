@@ -30,4 +30,4 @@ Node・pnpm などの言語ツールはホストに入れない。すべて開�
 
 `./dev` を一度実行すると git hook (`.githooks/`) が有効になる。commit と push は、決定的ゲート (format・lint・型検査・テスト・アーキテクチャテスト・ビルド) と、別のコンテキストのレビュー主体によるレビューの記録 (`scripts/review/ledger`) がそろうまで止まる。手順は AGENTS.md「レビューゲート」、規則は [`docs/review-contract.md`](docs/review-contract.md)。
 
-リモート (GitHub) の受け入れ判定は [`docs/remote-acceptance.md`](docs/remote-acceptance.md)。`main` は ruleset で直接の変更を止め、基準ファイル (`.github/CODEOWNERS` のパス) を変える PR のマージにオーナーの approve を要する (admin は PR のマージのときだけ例外)。CI の `gates` と受け入れの判定 `aiorg/acceptance` は `main` の必須のチェックで、満たされない PR はマージできない。判定は受け入れの判定だけに使う GitHub App のトークンで書く (発行元と、必須のチェックの発行元の固定は `docs/remote-acceptance.md`「判定の発行元」)。
+リモート (GitHub) の受け入れ判定は [`docs/remote-acceptance.md`](docs/remote-acceptance.md)。`main` は ruleset で直接の変更を止め、基準ファイル (`.github/CODEOWNERS` のパス) を変える PR のマージにオーナーの approve を要する (admin は PR のマージのときだけ例外)。CI の `gates` と受け入れの判定 `aiorg/acceptance` は `main` の必須のチェックで、満たされない PR はマージできない。判定は受け入れの判定だけに使う GitHub App のトークンで書き、必須のチェック `aiorg/acceptance` の発行元はその App に固定してある (理由と戻し方は `docs/remote-acceptance.md`「判定の発行元」)。
