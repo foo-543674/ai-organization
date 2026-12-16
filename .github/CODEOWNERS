@@ -40,23 +40,18 @@
 /.gemini/                                        @foo-543674
 
 # --- stops a fatal loss (leak, security hole, escape from the box) -----------------------------
+# The box's isolation is protected through its checks, not its implementation: the launcher, the
+# user pool, main.ts and the startup probe are left out, because breaking a property fails the
+# checks below in CI. vitest.config.ts decides which tests (so whether these checks) run.
 /scripts/push/check-business-terms               @foo-543674
 /docker/box.Dockerfile                           @foo-543674
 /docker/box.compose.yaml                         @foo-543674
 /.dockerignore                                   @foo-543674
-/bin/aiorg-check-isolation                       @foo-543674
-/src/check-agent-isolation.ts                    @foo-543674
-/src/prepare-storage.ts                          @foo-543674
-/src/infrastructure/agents/check-agent-isolation.ts       @foo-543674
-/src/infrastructure/agents/check-agent-isolation.test.ts  @foo-543674
-/src/infrastructure/agents/command-agent-launcher.ts      @foo-543674
-/src/infrastructure/agents/command-agent-launcher.test.ts @foo-543674
-/src/infrastructure/agents/agent-user-pool.ts             @foo-543674
-/src/infrastructure/agents/agent-user-pool.test.ts        @foo-543674
-/src/main.ts                                     @foo-543674
-/scripts/box/smoke.sh                            @foo-543674
+/tests/integration/agent-isolation.test.ts       @foo-543674
+/tests/integration/agents/isolation-probe.sh     @foo-543674
+/tests/agent-process-paths.test.ts               @foo-543674
+/vitest.config.ts                                @foo-543674
 /scripts/box/integration.sh                      @foo-543674
-/tests/integration/agent-identity.test.ts        @foo-543674
 /docker/dev.Dockerfile                           @foo-543674
 /docker/dev-image.env                            @foo-543674
 

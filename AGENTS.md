@@ -17,6 +17,18 @@
 | 自然言語の使用範囲、コミット規約                                                                                                   | [`.agents/rules/writing.md`](.agents/rules/writing.md)                       |
 | レビューの手順                                                                                                                     | [`.agents/skills/code-review/SKILL.md`](.agents/skills/code-review/SKILL.md) |
 
+レビューの手順以外は、次の import で読み込ませる。Claude Code (`CLAUDE.md` の `@AGENTS.md` から) と Gemini CLI (`GEMINI.md` の `@AGENTS.md` から) は、import した文書の中の import も読む (公式文書で確かめた、2026-12-16。Claude Code は import した文書から見た相対パスで 4 段まで、Gemini CLI は既定で 5 段まで。ここは 2 段目。NOTE: 実際に読み込まれたかは、どちらのツールでも起動して確かめていない。確かめ方: Claude Code の `/memory` に規則のファイルが並ぶことを見る)。Codex のように import を読まないツールは、作業を始める前に上の表のファイルを自分で開いて読む。レビューの手順は、レビューする主体がレビューのときに読む。
+
+@./.agents/rules/project.md
+
+@./.agents/rules/development.md
+
+@./.agents/rules/artifacts.md
+
+@./.agents/rules/workflow.md
+
+@./.agents/rules/writing.md
+
 ## 秘密の扱い
 
 - 秘密情報 (鍵、トークン、`.env*`、`secrets/`) をログ・コンテキストのリポジトリ・画面・PR・判断依頼・コミットに出さない。読む必要の無い秘密のファイルを開かない
