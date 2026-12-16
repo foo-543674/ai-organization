@@ -25,6 +25,14 @@ const ALLOWED: Readonly<Record<string, string>> = {
     "the startup probe: sleep, id, cat, ls, kill as agent users, with a fixed environment",
   "src/infrastructure/peer-credentials/read-peer-credentials.ts":
     "perl reading SO_PEERCRED of the agent socket; gets the socket, runs no agent input",
+  "src/infrastructure/code/task-worktrees.ts":
+    "the server's own git (clone, fetch, worktree add and prune) as root: argv without a shell, " +
+    "an environment holding none of the server's variables, no hooks, fsmonitor or credential " +
+    "helper, the server-owned clone as its repository (never a worktree's .git), and no agent " +
+    "input but a validated task id (URL and branch come from the config). It starts no " +
+    "agent. It also builds the git environment the launcher gives executors; that the " +
+    "executor's git status and git diff run nothing the agent planted is checked by " +
+    "tests/integration/agent-isolation.test.ts",
 };
 
 /** Ways for Node code to start a process or run code outside the main thread. */

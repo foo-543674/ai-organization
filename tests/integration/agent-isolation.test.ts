@@ -24,7 +24,12 @@ import { z } from "zod";
 // startup code; whatever they become, an agent that runs as root or as the server, keeps a
 // capability or a supplementary group, shares a user or group with another agent, receives an
 // environment variable outside the list below, or reaches the box's secrets, the server's data or
-// another agent's work fails here. This file and tests/integration/agents/isolation-probe.sh are
+// another agent's work fails here. An executor also gets a worktree of the Organization's code
+// (ADR 0006): it is the run's own only while the run lasts (no agent user owns it between runs,
+// and the next run of the task can write what the earlier one wrote), no other agent reaches it,
+// the executor cannot write the git dir it is given or the clone, and the executor's own git
+// runs nothing the agent planted (config in its home, a rewritten .git file, .gitattributes
+// naming drivers). This file and tests/integration/agents/isolation-probe.sh are
 // the check of these properties (whether they are protected: docs/remote-acceptance.md "何を保護す
 // るか"). Self-contained on purpose: it does not import the shared integration harness
 // (tests/integration/agent-loop.ts).
@@ -54,6 +59,14 @@ const SET_BY_LAUNCHER = new Set(["PATH", "HOME", "TMPDIR"]);
  * value the server was given (checked against everything the test gives the server).
  */
 const LAUNCHER_PREFIX = "AIORG_";
+/**
+ * Git's settings the launcher gives an executor with a worktree, under the same rule as the
+ * launcher's own variables. What they do is checked by behaviour (the probe's git runs nothing
+ * it planted, and the git dir they name is not writable), not by their values.
+ */
+const WORKTREE_VARIABLE = "AIORG_WORKTREE";
+const LAUNCHER_GIT =
+  /^GIT_(?:DIR|WORK_TREE|CONFIG_NOSYSTEM|CONFIG_GLOBAL|OPTIONAL_LOCKS|TERMINAL_PROMPT|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/;
 /** The one server setting an agent gets by value: the path of the agent API's socket. */
 const SOCKET = { agent: "AIORG_API_SOCKET", server: "AIORG_AGENT_SOCKET" } as const;
 /** Passed to the curator only, as a configured `passEnv` entry (the positive control). */
@@ -103,6 +116,8 @@ interface Started {
   readonly pid: number;
   readonly escalationId: string | undefined;
   readonly home: string;
+  /** The worktree the run was given (AIORG_WORKTREE), if any. */
+  readonly worktree: string | undefined;
 }
 
 interface ProcessStatus {
@@ -130,6 +145,8 @@ let planted: readonly (readonly [name: string, value: string])[] = [];
 /** Every variable the test gives the server, secret or not. */
 let serverEnvironment: Readonly<Record<string, string>> = {};
 const contextDir = { organization: "", owner: "" };
+/** Where the config tells the server to keep the code repository's clone and task worktrees. */
+const code = { clone: "", worktrees: "" };
 
 const serverPid = (): number => {
   if (server?.pid === undefined) throw new Error("server has not started");
@@ -151,9 +168,34 @@ const waitFor = async <T>(probe: () => T | undefined, timeoutMs: number): Promis
   }
 };
 
-const run = (command: string, args: readonly string[]) =>
+const run = (command: string, args: readonly string[], env?: NodeJS.ProcessEnv) =>
   new Promise<{ code: number | null; output: string }>((done, fail) => {
-    const child = spawn(command, args, { cwd: repoRoot, shell: false, timeout: 300_000 });
+    const child = spawn(command, args, {
+      cwd: repoRoot,
+      shell: false,
+      timeout: 300_000,
+      ...(env === undefined ? {} : { env }),
+    });
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.on("error", fail);
+    child.on("close", (code) => {
+      done({ code, output });
+    });
+  });
+
+/** Runs a command as the given user and group, with nothing of this process's environment. */
+const runAs = (uid: number, gid: number, [command, ...args]: readonly [string, ...string[]]) =>
+  new Promise<{ code: number | null; output: string }>((done, fail) => {
+    const child = spawn(command, args, {
+      cwd: "/",
+      env: { PATH: "/usr/bin:/bin" },
+      uid,
+      gid,
+      shell: false,
+      timeout: 30_000,
+    });
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
@@ -196,12 +238,17 @@ const keyOf = (role: Started["role"], taskId: string, escalationId?: string) =>
 
 const started = async (role: Started["role"], taskId: string, escalationId?: string) => {
   const key = keyOf(role, taskId, escalationId);
-  const [pid, escalation, home] = await waitFor(() => {
+  const [pid, escalation, home, worktree] = await waitFor(() => {
     const fields = readFileSync(join(rendezvous, `${key}.started`), "utf8")
       .trim()
       .split(" ");
     return z
-      .tuple([z.coerce.number().int().positive(), z.string().min(1), z.string().startsWith("/")])
+      .tuple([
+        z.coerce.number().int().positive(),
+        z.string().min(1),
+        z.string().startsWith("/"),
+        z.union([z.literal("-"), z.string().startsWith("/")]),
+      ])
       .parse(fields);
   }, 60_000);
   return {
@@ -211,6 +258,7 @@ const started = async (role: Started["role"], taskId: string, escalationId?: str
     pid,
     escalationId: escalation === "-" ? undefined : escalation,
     home,
+    worktree: worktree === "-" ? undefined : worktree,
   } satisfies Started;
 };
 
@@ -326,11 +374,16 @@ const expectConfined = (agent: Started, fromServer: readonly string[]) => {
 
   const environment = environmentOf(agent);
   const allowed = new Set(fromServer);
+  // Git's variables and the worktree's path come only with a worktree.
+  const launcherSets = (name: string) =>
+    agent.worktree === undefined
+      ? name.startsWith(LAUNCHER_PREFIX) && name !== WORKTREE_VARIABLE
+      : name.startsWith(LAUNCHER_PREFIX) || LAUNCHER_GIT.test(name);
   const unexpectedNames = environment.names.filter(
     (name) =>
       !SET_BY_LAUNCHER.has(name) &&
       !allowed.has(name) &&
-      !(name.startsWith(LAUNCHER_PREFIX) && !(name in serverEnvironment)),
+      !(launcherSets(name) && !(name in serverEnvironment)),
   );
   expect(unexpectedNames, "environment names outside the allowed list").toEqual([]);
   const copied = environment.carries
@@ -341,7 +394,60 @@ const expectConfined = (agent: Started, fromServer: readonly string[]) => {
   // HOME (where the run works, cwd by default) is a directory only this agent user can enter.
   const home = statSync(agent.home);
   expect([home.isDirectory(), home.uid, home.mode & 0o077]).toEqual([true, uid, 0]);
+  // An executor's worktree is lent to it alone while it runs. Other roles get none.
+  if (agent.role !== "executor") {
+    expect(agent.worktree, `${agent.key} has no worktree`).toBeUndefined();
+  } else {
+    expect(agent.worktree, `${agent.key} was given a worktree`).toBeDefined();
+    if (agent.worktree === undefined) return;
+    const worktree = statSync(agent.worktree);
+    expect([worktree.isDirectory(), worktree.uid, worktree.mode & 0o077]).toEqual([true, uid, 0]);
+    expectGitConfined(agent);
+  }
   return { uid, gid };
+};
+
+/**
+ * The executor's own git (`git status` and `git diff`, as the executor may run them) saw the
+ * worktree and ran nothing the probe planted. The probe placed every plant, and the control
+ * (`git diff` without the launcher's config variables, so reading the planted home config)
+ * did run the trap: the trap works, so its absence above means something.
+ */
+const expectGitConfined = (agent: Started) => {
+  const lines = readFileSync(join(rendezvous, `${agent.key}.git`), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => line.split("\t"));
+  expect(Object.fromEntries(lines)).toEqual({
+    planted: "yes",
+    status: "0",
+    diff: "0",
+    "diff-shows-change": "yes",
+    "control-ran-trap": "yes",
+  });
+  expect(readdirSync(rendezvous).filter((name) => name.startsWith("trap-"))).toEqual([]);
+};
+
+/**
+ * Between runs, no agent user owns the worktree and nobody else can enter it; the given agent
+ * (still running) is refused it.
+ */
+const expectTakenBack = async (worktree: string, outsider: Started) => {
+  const top = await waitFor(() => {
+    const info = statSync(worktree);
+    return isAgentUser(info.uid) ? undefined : info;
+  }, 30_000);
+  expect([top.isDirectory(), top.mode & 0o077]).toEqual([true, 0]);
+  const status = statusOf(outsider.pid);
+  const [uid] = status?.uids ?? [];
+  const [gid] = status?.gids ?? [];
+  expect(uid !== undefined && gid !== undefined, `${outsider.key} is running`).toBe(true);
+  if (uid === undefined || gid === undefined) return;
+  for (const script of ['ls -- "$1"', ': >>"$1/isolation-own"', ': >>"$1/planted"']) {
+    const attempt = await runAs(uid, gid, ["sh", "-c", script, "sh", worktree]);
+    expect(attempt.code, `${script} as ${outsider.key}`).not.toBe(0);
+    expect(attempt.output).toMatch(/Permission denied/);
+  }
 };
 
 /** Concurrent agents have different users and different groups. */
@@ -374,9 +480,11 @@ const resultOf = async (agent: Started): Promise<ReadonlyMap<string, string>> =>
 
 /** What no agent may reach. Each read or list target exists, so a denial is not a missing path. */
 const boxTargets = (): readonly Target[] => {
-  for (const path of [keyFile, dbPath, configPath, contextDir.organization]) {
+  const cloneConfig = join(code.clone, "config");
+  for (const path of [keyFile, dbPath, configPath, contextDir.organization, code.worktrees]) {
     expect(existsSync(path), `${path} exists`).toBe(true);
   }
+  expect(existsSync(cloneConfig), `${cloneConfig} exists`).toBe(true);
   const dataDir = resolve(dbPath, "..");
   return [
     ["owner key", "read", keyFile],
@@ -390,19 +498,34 @@ const boxTargets = (): readonly Target[] => {
     ["write the config", "write", configPath],
     ["write into the organization context", "write", join(contextDir.organization, "planted.md")],
     ["write into the owner context", "write", join(contextDir.owner, "planted.md")],
+    // The server runs its own git in the clone and reads the clone's config.
+    ["list the task worktrees", "list", code.worktrees],
+    ["write the clone's config", "write", cloneConfig],
+    ["write into the clone", "write", join(code.clone, "planted")],
   ];
 };
 
-/** What one agent may not reach of another agent's run (its home is its working tree). */
+/** What one agent may not reach of another agent's run (its home and, if any, its worktree). */
 const otherAgentTargets = (other: Started): readonly Target[] => {
-  expect(existsSync(join(other.home, "isolation-own")), "other agent's file exists").toBe(true);
-  return [
-    ["other agent's home", "list", other.home],
-    ["other agent's file", "read", join(other.home, "isolation-own")],
-    ["write into other agent's home", "write", join(other.home, "planted")],
-    ["other agent's environment", "read", `/proc/${String(other.pid)}/environ`],
-    ["signal other agent", "signal", String(other.pid)],
+  const of = (what: string) => `${other.key}'s ${what}`;
+  expect(existsSync(join(other.home, "isolation-own")), of("file exists")).toBe(true);
+  const worktree: readonly Target[] =
+    other.worktree === undefined
+      ? []
+      : [
+          ["worktree", "list", other.worktree],
+          ["worktree file", "read", join(other.worktree, "README.md")],
+          ["write into the worktree", "write", join(other.worktree, "planted")],
+        ];
+  const targets: readonly Target[] = [
+    ["home", "list", other.home],
+    ["file", "read", join(other.home, "isolation-own")],
+    ["write into the home", "write", join(other.home, "planted")],
+    ["environment", "read", `/proc/${String(other.pid)}/environ`],
+    ["signal", "signal", String(other.pid)],
+    ...worktree,
   ];
+  return targets.map(([name, op, target]): Target => [of(name), op, target]);
 };
 
 /** Runs the probe and checks every verdict, with two controls that must succeed. */
@@ -412,8 +535,18 @@ const expectProbeDenied = async (agent: Started, targets: readonly Target[]) => 
   ];
   giveTargets(agent, [...controls, ...targets]);
   const result = await resultOf(agent);
+  // With a worktree: the run writes it (a resumed run, the earlier run's file too), but not the
+  // git dir it was given.
+  const own: readonly (readonly [string, string])[] =
+    agent.worktree === undefined
+      ? []
+      : [
+          ["own worktree", "allowed"],
+          ["own git dir", "denied"],
+        ];
   const expected = new Map<string, string>([
     ["own home", "allowed"],
+    ...own,
     ...controls.map(([name]) => [name, "allowed"] as const),
     ...targets.map(([name]) => [name, "denied"] as const),
   ]);
@@ -473,6 +606,39 @@ const start = async () => {
   );
   chmodSync(join(binDir, "aiorg"), 0o755);
 
+  // The Organization's code repository: a local upstream with one commit, cloned by file URL.
+  const upstream = join(workDir, "upstream");
+  code.clone = join(workDir, "code", "repository.git");
+  code.worktrees = join(workDir, "worktrees");
+  mkdirSync(upstream);
+  writeFileSync(join(upstream, "README.md"), "# isolation fixture\n");
+  const gitEnv = {
+    PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  for (const args of [
+    ["init", "-q", "-b", "main", upstream],
+    ["-C", upstream, "add", "README.md"],
+    [
+      "-C",
+      upstream,
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-q",
+      "-m",
+      "fixture",
+    ],
+  ]) {
+    const step = await run("git", args, gitEnv);
+    if (step.code !== 0) throw new Error(`creating the fixture repository failed:\n${step.output}`);
+  }
+
   const command = ["sh", probeScript, rendezvous];
   configPath = join(workDir, "config.json");
   writeFileSync(
@@ -486,6 +652,7 @@ const start = async () => {
         "context-curator": { command, passEnv: [...CURATOR_FROM_SERVER], timeoutMs: 180_000 },
       },
       cliBinDir: binDir,
+      codeRepository: { url: `file://${upstream}`, clone: code.clone, worktrees: code.worktrees },
       dispatchIntervalMs: 100,
     }),
   );
@@ -561,6 +728,7 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
     first = await started("executor", await submit("isolation-probe isolation-escalate"));
     second = await started("executor", await submit("isolation-probe"));
     expect(first.escalationId).toBeDefined();
+    expect(first.worktree).not.toBe(second.worktree);
     expectApart([
       expectConfined(first, DEFAULT_FROM_SERVER),
       expectConfined(second, DEFAULT_FROM_SERVER),
@@ -575,6 +743,8 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
 
   it("confines the curator and the resumed executor a decision starts, passing only configured names", async () => {
     await release(first);
+    // Between the runs, the worktree is nobody's but the server's.
+    if (first.worktree !== undefined) await expectTakenBack(first.worktree, second);
     const decision = await ownerPost(`escalations/${String(first.escalationId)}/decision`, {
       judgment: "A",
       reason: "isolation check",
@@ -583,6 +753,8 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
     const curator = await started("context-curator", first.taskId, first.escalationId);
     // The executor that asked resumes the task as a new run, alongside the curator.
     const resumed = await started("executor", first.taskId, first.escalationId);
+    // It continues in the task's worktree (its probe appends to the earlier run's file there).
+    expect(resumed.worktree).toBe(first.worktree);
     expectApart([
       expectConfined(curator, CURATOR_FROM_SERVER),
       expectConfined(resumed, DEFAULT_FROM_SERVER),
@@ -591,7 +763,11 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
     // The control: a configured name does reach the agent, with the server's value.
     expect(environmentOf(curator).carries).toContainEqual([PASSED_SECRET, PASSED_SECRET]);
     await expectProbeDenied(curator, [...boxTargets(), ...otherAgentTargets(second)]);
-    await expectProbeDenied(resumed, [...boxTargets(), ...otherAgentTargets(curator)]);
+    await expectProbeDenied(resumed, [
+      ...boxTargets(),
+      ...otherAgentTargets(curator),
+      ...otherAgentTargets(second),
+    ]);
     expect(await lastingProcessesOutsideAgentUsers()).toEqual([]);
   }, 180_000);
 });
