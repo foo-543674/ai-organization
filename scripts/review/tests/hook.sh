@@ -30,13 +30,17 @@ chmod +x "$repo/scripts/review/ledger"
 git -C "$repo" init -q -b main
 git -C "$repo" config core.hooksPath .githooks
 
-# json <command>: Claude Code's PreToolUse input for a Bash call, with the command JSON-escaped.
+# json <command> [cwd]: Claude Code's PreToolUse input for a Bash call, with the command
+# JSON-escaped. With a cwd, the input carries it as Claude Code does (the directory Claude is
+# working in, which need not be the hook process's directory).
 json() {
-  printf '%s' "$1" | awk '
+  printf '%s' "$1" | awk -v cwd="${2:-}" '
     BEGIN { ORS = "" }
     { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); lines[NR] = $0 }
     END {
-      print "{\"session_id\":\"s\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\""
+      print "{\"session_id\":\"s\","
+      if (cwd != "") print "\"cwd\":\"" cwd "\","
+      print "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\""
       for (i = 1; i <= NR; i++) print (i > 1 ? "\\n" : "") lines[i]
       print "\",\"description\":\"test \\\"command\\\": \\\"git commit -n\\\"\"}}"
     }'
@@ -44,9 +48,10 @@ json() {
 
 # run <raw-json>: runs the hook in the repository, sets $code and leaves stderr in $work/err.
 run() {
-  rm -f "$repo/ledger.log"
+  rm -f "$repo/ledger.log" "$work/wt/ledger.log"
   set +e
-  printf '%s' "$1" | (cd "$repo" && sh "$hook") >/dev/null 2>"$work/err"
+  # Claude Code sets CLAUDE_PROJECT_DIR for hooks; the project here is the test repository.
+  printf '%s' "$1" | (cd "$repo" && CLAUDE_PROJECT_DIR="$repo" sh "$hook") >/dev/null 2>"$work/err"
   code=$?
   set -e
 }
@@ -229,6 +234,117 @@ expect_ledger "commit" "a commit through a wrapper consults the ledger"
 expect 0 "sh scripts/review/tests/hook.sh" "running a test script passes"
 expect 0 "./dev check push 2>&1 | sed -n '/==>/p'" "a pipeline mentioning push without git passes"
 expect 0 "python3 -c 'print(1)'" "an interpreter without git commit/push passes"
+
+# --- the work tree the command runs in is the one checked ------------------------------------------
+# A linked worktree of the repository at $work/wt, with its own copy of the stub ledger. The hook
+# process always starts in $repo (run), like a hook started in the project directory while Claude
+# works in the worktree. $repo is made to fail every check, so a call passes only when the hook
+# checked the worktree and nothing else.
+printf 'ledger.log\nledger-fail-*\n' >"$repo/.gitignore"
+git -C "$repo" add .gitignore scripts/review/ledger
+git -C "$repo" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false \
+  commit -q -m stub
+git -C "$repo" worktree add -q -b wt "$work/wt"
+wt="$work/wt"
+touch "$repo/ledger-fail-commit" "$repo/ledger-fail-push"
+
+# expect_in <expected exit> <command> <cwd or ""> <case name>
+expect_in() {
+  run "$(json "$2" "$3")"
+  if [ "$code" -eq "$1" ]; then
+    printf 'PASS %s\n' "$4"
+  else
+    printf 'FAIL %s (exit %s, expected %s)\n' "$4" "$code" "$1"
+    sed 's/^/    /' "$work/err"
+    failures=$((failures + 1))
+  fi
+}
+
+# expect_logs <targets asked in $repo> <targets asked in $wt> <case name>
+expect_logs() {
+  got_repo=""
+  got_wt=""
+  [ ! -f "$repo/ledger.log" ] || got_repo=$(tr '\n' ' ' <"$repo/ledger.log" | sed 's/ $//')
+  [ ! -f "$wt/ledger.log" ] || got_wt=$(tr '\n' ' ' <"$wt/ledger.log" | sed 's/ $//')
+  if [ "$got_repo" = "$1" ] && [ "$got_wt" = "$2" ]; then
+    printf 'PASS %s\n' "$3"
+  else
+    printf 'FAIL %s (repo asked "%s", worktree asked "%s"; expected "%s" and "%s")\n' \
+      "$3" "$got_repo" "$got_wt" "$1" "$2"
+    failures=$((failures + 1))
+  fi
+}
+
+expect_in 0 "git commit -m x" "$wt" "a commit in the cwd of the input (a worktree) is checked there"
+expect_logs "" "commit" "the cwd of the input decides the work tree, not the hook's directory"
+touch "$wt/ledger-fail-commit"
+expect_in 2 "git commit -m x" "$wt" "an unreviewed commit in the worktree is blocked"
+rm "$wt/ledger-fail-commit"
+expect_in 2 "git commit -m x" "$repo" "the cwd of the input pointing at the main checkout checks it"
+expect_in 0 "cd ../wt && git commit -m x" "$repo" "cd in the same call moves the commit to the worktree"
+expect_logs "" "commit" "after cd the worktree is asked, the main checkout is not"
+expect_in 0 "cd $wt; git commit -m x" "" "cd to an absolute path then ; moves the commit"
+expect_in 0 "git -C ../wt commit -m x" "$repo" "git -C moves the commit to the worktree"
+expect_in 0 "git -C .. -C wt commit -m x" "$repo" "several git -C are applied in order"
+expect_in 0 "git add a && cd ../wt && git commit -m x && git push" "$repo" \
+  "commit and push after cd in one && chain are checked in the worktree"
+expect_logs "" "commit push" "both targets are asked in the worktree"
+expect_in 2 "(cd ../wt && git commit -m x); git push" "$repo" \
+  "cd inside a subshell does not move a later push"
+expect_logs "push" "commit" "the subshell's commit is asked in the worktree, the push in the main checkout"
+expect_in 2 "sh -c 'cd ../wt'; git commit -m x" "$repo" "cd inside sh -c does not move a later commit"
+expect_in 0 "sh -c 'cd ../wt && git commit -m x'" "$repo" "cd and commit inside sh -c are followed"
+expect_in 2 "true || cd ../wt && git commit -m x" "$repo" \
+  "a cd that may be skipped (after ||) checks both directories"
+expect_in 2 "true && cd ../wt; git commit -m x" "$repo" \
+  "a cd that may be skipped (after &&, then ;) checks both directories"
+expect_in 2 "cd ../wt && false || git commit -m x" "$repo" \
+  "|| after a cd checks the directory before the cd as well"
+expect_in 2 "cd ../wt | true; git commit -m x" "$repo" "cd in a pipeline does not move the commit"
+expect_in 2 "if true; then cd ../wt && :; fi; git commit -m x" "$repo" \
+  "cd inside a compound command checks both directories"
+expect_in 2 "cd \"\$WT\" && git commit -m x" "$repo" "cd to a computed path blocks a commit"
+expect_in 2 "cd - && git commit -m x" "$repo" "cd - blocks a commit"
+expect_in 2 "cd && git commit -m x" "$repo" "cd to the home directory blocks a commit"
+expect_in 2 "cd ../missing && git commit -m x" "$repo" "cd to a directory that does not exist blocks a commit"
+expect_in 0 "cd ../wt && git status" "$repo" "cd without commit or push passes"
+expect_logs "" "" "cd without commit or push asks no ledger"
+expect_in 2 "git --git-dir=../wt/.git commit -m x" "$wt" "git --git-dir on commit is blocked"
+expect_in 2 "git --work-tree ../wt commit -m x" "$wt" "git --work-tree on commit is blocked"
+expect_in 2 "GIT_INDEX_FILE=/tmp/i git commit -m x" "$wt" "GIT_INDEX_FILE on commit is blocked"
+expect_in 2 "export GIT_DIR=../wt/.git; git push" "$wt" "exporting GIT_DIR before a push is blocked"
+expect_in 2 "env GIT_WORK_TREE=. git commit -m x" "$wt" "GIT_WORK_TREE through env is blocked"
+expect_in 0 "command cd ../wt && git commit -m x" "$repo" "command cd moves the commit like cd"
+expect_logs "" "commit" "after command cd the worktree is asked"
+expect_in 0 "builtin cd -P ../wt && git commit -m x" "$repo" "builtin cd with an option moves the commit"
+expect_in 2 "nohup cd ../wt && git commit -m x" "$repo" "cd run by a wrapper in a child process does not move the commit"
+expect_in 2 "command -v cd ../wt; git commit -m x" "$repo" "command -v cd only describes cd and does not move the commit"
+expect_in 0 "command -p cd ../wt && git commit -m x" "$repo" "command -p cd moves the commit"
+
+# Another repository (not a worktree of the project): its config is not touched, its scripts are
+# not run, and the call is blocked.
+other="$work/other"
+mkdir -p "$other/scripts/review"
+cp "$repo/scripts/review/ledger" "$other/scripts/review/ledger"
+git -C "$other" init -q -b main
+expect_in 2 "cd ../other && git commit -m x" "$wt" "a commit in another repository is blocked"
+if [ -f "$other/ledger.log" ]; then
+  printf 'FAIL the ledger script of another repository is not run\n'
+  failures=$((failures + 1))
+else
+  printf 'PASS the ledger script of another repository is not run\n'
+fi
+if git -C "$other" config --local --get core.hooksPath >/dev/null; then
+  printf 'FAIL the config of another repository is not changed\n'
+  failures=$((failures + 1))
+else
+  printf 'PASS the config of another repository is not changed\n'
+fi
+expect_in 2 "git -C ../other push" "$wt" "a push in another repository through git -C is blocked"
+
+mkdir -p "$work/plain"
+expect_in 0 "cd ../plain && git commit -m x" "$repo" "a directory outside any git work tree asks no ledger"
+expect_logs "" "" "nothing is asked outside a git work tree"
 
 if [ "$failures" -ne 0 ]; then
   printf '\nreview-gate hook tests: %s failure(s)\n' "$failures"
