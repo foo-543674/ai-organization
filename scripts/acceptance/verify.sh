@@ -40,7 +40,7 @@ broken() {
   exit 2
 }
 
-for f in pr.json runs.json changed_files.txt codeowners contract_blob; do
+for f in pr.json runs.json changed_files.txt codeowners contract_blob head_contract_blob; do
   [ -f "$in/$f" ] || broken "必要な入力 $f がありません"
 done
 jq -e 'type == "object" and (.head_sha | type == "string") and (.base_sha | type == "string") and
@@ -60,6 +60,22 @@ base_sha=$(jq -r '.base_sha' "$in/pr.json")
 merge_base_sha=$(jq -r '.merge_base_sha' "$in/pr.json")
 author=$(jq -r '.author' "$in/pr.json")
 contract_blob=$(tr -d ' \n' <"$in/contract_blob")
+head_contract_blob=$(tr -d ' \n' <"$in/head_contract_blob")
+printf '%s' "$head_contract_blob" | grep -Eq '^([0-9a-f]{40}|-)$' ||
+  broken "head_contract_blob の形が想定と違います"
+
+# The contract the review must have followed. A PR that changes the contract is reviewed under
+# the contract it brings, so that the review looks at what the new contract asks for; whether the
+# change itself is accepted is the human approval of protected files (step 3), which still
+# applies. A PR that deletes or renames the contract away brings none, so the default-branch
+# contract stays the one in force. Any other PR is held to the default-branch contract.
+if grep -Fqx 'docs/review-contract.md' "$in/changed_files.txt" && [ "$head_contract_blob" != "-" ]; then
+  expected_contract=$head_contract_blob
+  contract_mismatch="スナップショットのレビュー契約の版が PR の HEAD の docs/review-contract.md と違います。この PR はレビュー契約を変えているので、PR の HEAD の契約でレビューし直してください。"
+else
+  expected_contract=$contract_blob
+  contract_mismatch="スナップショットのレビュー契約の版が既定ブランチの docs/review-contract.md と違います。既定ブランチの今の契約でレビューし直してください。"
+fi
 decisions_file="$in/decision-requests.md"
 
 note_mech() { printf -- '- %s\n' "$*" >>"$mech"; }
@@ -141,8 +157,8 @@ if [ "$snapshot_ok" = yes ]; then
   if [ "$(field merge_base)" != "$merge_base_sha" ]; then
     note_mech "レビュー台帳: スナップショットの merge_base ($(field merge_base)) が PR の merge-base ($merge_base_sha) と違います。PR の base ブランチを base にしてレビューし直し、スナップショットを出し直してください。"
   fi
-  if [ "$(field contract)" != "$contract_blob" ]; then
-    note_mech "レビュー台帳: スナップショットのレビュー契約の版が既定ブランチの docs/review-contract.md と違います。現在の契約でレビューし直してください。"
+  if [ "$(field contract)" != "$expected_contract" ]; then
+    note_mech "レビュー台帳: $contract_mismatch"
   fi
   body="$out/.snapshot-body"
   sed -n '/^--- rounds$/,/^<!-- \/aiorg-review-snapshot -->$/p' "$snap" | sed '$d' >"$body"
