@@ -1,59 +1,8 @@
 # 判断依頼
 
-オーナーが戻ったときに最初に見る場所 (AGENTS.md「判断を求めるとき」)。影響の大きい順に並べる。各依頼の見出しは `## DR-xxxx: 題名`、状態の行は `- 状態: open | answered | withdrawn` (レビュー台帳のゲートがこの形を読む)。
+オーナーが戻ったときに最初に見る場所 (AGENTS.md「判断を求めるとき」)。影響の大きい順に並べる。答えの出た依頼 (answered・withdrawn) は open の依頼の後ろに置く。各依頼の見出しは `## DR-xxxx: 題名`、状態の行は `- 状態: open | answered | withdrawn` (レビュー台帳のゲートがこの形を読む)。
 
 返事は、依頼ごとに「選んだ案と理由」を書いてもらえれば足りる。理由はコンテキストの更新に使う。
-
-## DR-0015: 受け入れの判定の App を、複数のリポジトリで共用し続けるか
-
-- 状態: open
-- 問い: 受け入れの判定の App `foo-543674-acceptance-agent` (6243094) は、オーナーの指示で全てのリポジトリで共用し、鍵をリポジトリごとに分ける (DR-0013)。しかし鍵は App のもので、どの鍵からでも App がインストールされた全てのリポジトリのトークンを作れる (DR-0013「鍵を分けても届く範囲は分かれない」)。必須のチェック `aiorg/acceptance` の発行元をこの App に固定すると、鍵を置いた全てのリポジトリの `main` の workflow (と、その environment の守り) が、このリポジトリの判定を出せる主体になる。2 つ目のリポジトリで使う前に、共用を続けるか
-- 止めた理由: 共用はオーナーの指示で、変えるのはオーナーが決めた形を変えること。どちらを取るかは、App を増やす手間と、リポジトリの間で守りを分けることの価値判断 (AGENTS.md「判断を求めるとき」の 1 つ目)。App の作成はオーナーの資格情報が要る (同 2 つ目)
-- 判断してほしい観点: リポジトリを足すたびの手間 (App を 1 つ作るか、鍵を 1 本足すか) と、あるリポジトリの `main` か environment の守りが崩れたときに、他のリポジトリの判定まで偽れるようになること、のどちらを重く見るか
-- 選択肢:
-  - A. 共用を続ける。鍵を置くリポジトリの条件 (environment を `main` だけに制限、`main` の ruleset で直接 push を止める、`acceptance.yml` 以外の workflow に鍵の environment を使わせない) を、新しいリポジトリで使うときの手順に入れ、守りの弱いリポジトリに鍵を置かない
-  - B. **判定の App をリポジトリごとに作る (同じ権限の App を、使うリポジトリだけにインストールする)** (推奨)
-  - C. 共用の App を、守りの水準が同じリポジトリの組ごとに分ける (例: 公開と非公開で分ける)
-- 推奨: B。理由: App のインストール先を 1 つのリポジトリにすれば、そのリポジトリの鍵が漏れても他のリポジトリには届かず、鍵をリポジトリごとに分けた狙い (個別に失効できる) が、届く範囲でも成り立つ。App を作る手間は 1 リポジトリにつき数分で、workflow は変数 `ACCEPTANCE_APP_ID` が違うだけで同じものを使える。A は手順で守るだけで、どれか 1 つの崩れが全体に及ぶ。C は A と B の中間で、組の中では A と同じ
-- 暫定で進めた内容: このリポジトリは今の App のまま進める (いま鍵を置くのはこのリポジトリだけなので、どの案でも今の形と同じ)。`docs/remote-acceptance.md` の「新しいリポジトリで使うとき」に、この依頼の裁定までは 2 つ目のリポジトリに鍵を置かないと書く (ブランチ `feat/acceptance-app-status`)
-- 差し替えの費用: B なら、このリポジトリはそのまま (今の App のインストール先をこのリポジトリだけにしておけばよい)。手順の文書の数行。A なら手順に条件を足す数行
-- 裁定を待っているもの: 2 つ目のリポジトリで受け入れの判定を使い始めること (今の App をそのリポジトリにインストールすること、鍵を発行すること)
-- 依頼の前提: GitHub App の秘密鍵は App ごとで、どの鍵でも同じ App として認証されること (公式文書、DR-0013 の URL)。いま App の鍵を置く予定のリポジトリがこのリポジトリだけであること (2026-12-16 のオーナーの依頼による)
-
-## DR-0013: 必須のチェック `aiorg/acceptance` を、ブランチの workflow が偽って出せる穴を塞ぐか
-
-- 状態: answered
-- 裁定: **B** (2026-12-16、オーナーの答え「B」)
-- 裁定の理由: オーナーは理由を添えていない。下の「推奨」の理由 (発行元をこの判定だけの App に固定すれば、どのブランチの run でも同じ発行元になる `GITHUB_TOKEN` では `aiorg/acceptance` を満たせなくなり、穴そのものが閉じる。App に workflow を直す仕事を残せて、オーナーの資格情報なしでマージが回る形も崩れない) を採る
-- 作ったもの (2026-12-16、オーナーの指示で、ホストの AI がオーナーの資格情報で作った):
-  - GitHub App `foo-543674-acceptance-agent` (App ID 6243094)。権限は Commit statuses の read and write、Contents・Pull requests・Actions の read、Metadata の read (必須)。Workflows・Administration・Secrets・Checks・Issues は与えていない。Webhook は無効。インストールできるのは foo-543674 のアカウントだけ
-  - 共用と鍵の分け方 (オーナーの指示): この App は、受け入れの判定を使う全てのリポジトリで共用する (リポジトリごとに App を作らない)。秘密鍵はリポジトリごとに 1 つ発行し、そのリポジトリの environment にだけ置く。1 本の鍵だけを失効・入れ替えできる
-  - 鍵を分けても届く範囲は分かれない: 秘密鍵は App のもので (1 つの App に最大 25 本)、どの鍵で署名しても同じ App として認証され、App がインストールされた全てのリポジトリのインストールのトークンを作れる。どのリポジトリのトークンにするかはトークンを求める側が決める (公式文書: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps 、https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)。そのため発行元を App 6243094 に固定した後は、このリポジトリの `aiorg/acceptance` を、鍵を置いた他のリポジトリの `main` の workflow からも出せる。このリポジトリの守りは、鍵を持つリポジトリのうち `main` と environment の守りが一番弱いところで決まる。いま鍵を置くのはこのリポジトリだけなので、2 つ目のリポジトリに鍵を置くまでは効かない。共用を続けるかは DR-0015
-  - このリポジトリの environment `acceptance`。Deployment branches and tags は `main` だけ。environment の変数 `ACCEPTANCE_APP_ID` = 6243094 (秘密ではない)。秘密鍵は environment の secret `ACCEPTANCE_APP_PRIVATE_KEY` に置く (まだ置いていない。下の「オーナーの残りの作業」)
-  - 案 B の本文との違い: 判定はチェックラン (Checks API) ではなく、これまでどおりコミットのステータス (context `aiorg/acceptance`) で出す。そのため App には Checks ではなく Commit statuses の write を与えた。切り替えの間に 2 つの形を並べて出すこともしない (context が同じなので、発行元が変わるだけ)。スナップショットのコメントなどの入力の収集は、これまでどおり `GITHUB_TOKEN` で読む予定 (理由: App のトークンは判定を書くことだけに絞れる。`GITHUB_TOKEN` は既に読む権限を持ち、このリポジトリに限られ、今の判定と同じ値を読む。App には Issues の read が無く、PR のコメントの読み取りが同じ結果になるかを確かめていない)
-- オーナーの残りの作業 (2026-12-16 の時点で済んでいない。順に):
-  1. App の秘密鍵を作り、environment `acceptance` の secret `ACCEPTANCE_APP_PRIVATE_KEY` に置く。置いたら、ダウンロードされた鍵のファイル (PEM) を手元の PC から消す (手元の PC ではホストの AI がオーナーの資格情報で動き、残った鍵からもこのリポジトリの判定を書くトークンを作れる)。鍵はこのリポジトリのファイル・判断依頼・PR に書かない
-  2. App をこのリポジトリ (`foo-543674/ai-organization`) にインストールする (1 と 2 は順不同)
-  3. 1・2 の後で、workflow の変更の PR (ブランチ `feat/acceptance-app-status`) を approve する (`.github/` と `docs/remote-acceptance.md` の変更なので基準ファイル)。1・2 の前にマージすると、判定のステータスを書けずに全ての PR が止まる
-  4. マージの後、新しい App の名前 (`foo-543674-acceptance-agent`) で `aiorg/acceptance` が PR に 1 回出たのを確かめてから、ruleset の画面で必須のチェック `aiorg/acceptance` の発行元を App 6243094 に固定する (今は 15368 GitHub Actions)。手順と戻し方は `docs/remote-acceptance.md` (ブランチ `feat/acceptance-app-status` で入る)。NOTE: 未確認。ステータスだけを出す App を発行元に選べるか。ブランチ保護の公式文書は「最近そのチェックを出した App を選べる」と書き、ruleset の公式文書は選ぶ App が `statuses:write` を持ち「最近チェックランを出した」ことを求めるように書く。画面に App が出なければ、REST API で `integration_id` に 6243094 を入れる (手順は同じ文書)
-- AI がすること (ブランチ `feat/acceptance-app-status`):
-  - `.github/workflows/acceptance.yml` を書き換える: `verdict` ジョブに environment `acceptance` を付け、App の鍵でこのリポジトリだけに絞ったインストールのトークンを作り、そのトークンで判定をコミットのステータス (context `aiorg/acceptance`) として出す。`GITHUB_TOKEN` の `statuses: write` は外す。トークンを作るアクションは新しい外部依存として `docs/design/architecture.md`「外部技術の隔離」に足す
-  - `docs/remote-acceptance.md` に、判定の発行元、穴の塞ぎ方、起動の経路ごとに鍵が渡るか、鍵が無いときの見え方、移行の手順、ruleset の変更と戻し方、新しいリポジトリで使うときに要ることを書く
-  - `gates` の発行元は GitHub Actions のままにする。`gates` の偽物だけでは通らないため: `aiorg/acceptance` の検証器 (`scripts/acceptance/verify.sh`) は `gates` という名前のチェックやステータスを読まず、workflow のパス `.github/workflows/ci.yml`・event `pull_request`・HEAD の SHA で選んだ Actions の run のジョブの結論を Actions API から読む。`pull_request` の run は PR 側の `ci.yml` で動くが、`ci.yml` を変える PR は基準ファイル (`/.github/`) の変更なので、オーナーの approve が要る。この理由を `docs/remote-acceptance.md` に書く
-- 裁定を待っているもの: なし。`feat/acceptance-app-status` のマージは、裁定ではなくオーナーの残りの作業 1・2 を待つ
-- 問い (裁定の前の記録): `main` の ruleset は `gates` と `aiorg/acceptance` を必須のチェックにしたが、発行元は `integration_id` 15368 (GitHub Actions) としか固定していない。15368 はどの workflow の run の `GITHUB_TOKEN` でも同じで、`push`・`pull_request` の run は push されたブランチの workflow のファイルで承認の前に動く。ai-box の App は workflow のファイルを push できると推定している (下の「依頼の前提」)。そのため、ブランチに `statuses: write` を与えた workflow を置くと、別の PR の HEAD に `aiorg/acceptance` の success を出し、その PR を判定なしでマージさせうる (未確認。`docs/remote-acceptance.md`「主体ごとに止まるもの」の NOTE。その記述はブランチ `docs/merge-path-2` で入る)。仕組みで塞ぐか。塞ぐならどう塞ぐか
-- 止めた理由: 塞ぐには App の権限か ruleset か判定の出し方を変える必要があり、どれもこのリポジトリの外の設定 (オーナーの資格情報が要る) か基準ファイルの改訂で、AI に権限が無い (AGENTS.md「判断を求めるとき」の 2 つ目と 4 つ目)。どれを選ぶかは、App にさせる仕事の幅 (workflow を直せるか)・オーナーの手間・守りの強さの価値判断 (同 1 つ目)
-- 判断してほしい観点: App (いずれは組織の中の主体) が CI の workflow を直せること、オーナーの資格情報なしでマージが回ること (`docs/remote-acceptance.md`「マージを止められるか」の「理由」)、必須のチェックを偽れないこと、の 3 つのうちどれを重く見るか
-- 選択肢:
-  - A. App の権限から Workflows を外す。workflow のファイルを変える仕事は、オーナーのアカウントか別の主体に回す。穴があるかを先に確かめてから外してもよい (下の「穴の確かめ方」)
-  - B. **受け入れの判定だけに使う別の GitHub App を作り、その鍵は `main` で走る workflow だけが使えるようにし、必須のチェック `aiorg/acceptance` の発行元をその App に固定する** (推奨)
-  - C. approve の必要数を 1 に戻す (全ての PR に、作成者以外で書き込み権限を持つ主体の approve を 1 件要する)。偽ったチェックだけではマージできなくなるが、偽ること自体は止めない
-- 推奨: B。理由: 発行元をこの判定だけの App に固定すれば、GitHub Actions の `GITHUB_TOKEN` (どのブランチの run でも同じ発行元) では `aiorg/acceptance` を満たせなくなり、穴そのものが閉じる。App は workflow を直す仕事を続けられ、オーナーの資格情報なしでマージが回る形も崩れない。A は設定 1 つで済むが、App が CI を直せなくなり、仕事を組織に移す方向とぶつかる。また A が効くのは、ブランチで動く既存の workflow (`ci.yml` は `contents: read`・`packages: read`、`acceptance-on-review.yml` は `permissions: {}`) が `statuses: write` を持たない間だけで、`main` の側で足されると崩れる。C は穴を閉じない (偽ったチェックに approve 1 件を足させるだけ)。App が作った PR にはオーナーの approve が要るので、「人間の承認なしでマージしてよい変更」(DR-0002) の経路が実質なくなる。一方、ホストの AI がオーナーのアカウントで作った PR は、App の approve で 1 件を満たせるなら、偽ったチェックと合わせてオーナーなしでマージされうる (NOTE: 未確認。App の approve が数に入るかは `docs/remote-acceptance.md`「主体ごとに止まるもの」の NOTE で未確認)。オーナーは 2026-12-15 に「B かなと思う」と言い、2026-12-16 に B に決めた
-- NOTE: 未確認。environment の branch の制限が、ブランチを ref にした `workflow_dispatch` や `pull_request` の run から鍵を読むことを止めること。公式文書は、ルールを run の `GITHUB_REF` に当てると書く (経路ごとの整理は `docs/remote-acceptance.md`、ブランチ `feat/acceptance-app-status` で入る)。このリポジトリでは試していない。確かめ方: 鍵を置いた後に、試しのブランチを ref にして environment を使う job を走らせ、job が拒否されるか secret が空かを見る
-- 穴の確かめ方 (どの案でも、塞ぐ要否の証拠になる): ai-box の中の AI が App の資格情報で、このリポジトリに使い捨てのブランチを 2 本 push する。1 本は PR にし、もう 1 本には `push` で動き `statuses: write` を持つ workflow を置いて、PR の HEAD に必須でない名前 (`aiorg/forgery-probe` 等) のステータスを出させる。PR のコミットにそのステータスが GitHub Actions (15368) の発行として付けば穴はある。必須でない名前なのでマージには効かない。後でブランチと PR を閉じる。push は外への作用なので、この依頼の作業では行っていない
-- 試しの push (穴の確かめ方) を AI に許すかは、裁定で答えられていない。B で発行元を固定した後は、試しで穴があっても必須のチェックには効かないので、確かめる要否は下がる
-- 暫定で進めた内容 (裁定の前): ブランチ `docs/merge-path-2` で `docs/remote-acceptance.md` に、穴があること (未確認) とこの依頼で扱うことだけを書いた。設定は変えていない。`docs/merge-path-2` はこの依頼を参照するので、この依頼のブランチを先にマージする
-- 依頼の前提: ruleset の `required_status_checks` の発行元が `integration_id` 15368 であること (2026-12-16 に `GET /repos/foo-543674/ai-organization/rules/branches/main` で読み直した)。App に Workflows の書き込みがあること (推定。PR #10 で `.github/workflows/ci.yml` を変えたコミット `eaac13b` の作成者が App。App の権限そのものは読み戻していない)。ai-box の App に Secrets・Environments の権限が無いこと (ai-box の規則、`docs/remote-acceptance.md`「主体ごとに止まるもの」の下の項目)。B の鍵を ai-box の App が読めないのはこれによる
 
 ## DR-0009: 箱の外向きの通信を、許した宛先だけに絞るか
 
@@ -86,6 +35,65 @@
 - 差し替えの費用: B・C は、イメージにパッケージを足し、compose の守りを変え、CI で動くことを確かめる。1 日程度 (緩めが端末ごとに違えば、それ以上)
 - 裁定を待っているもの: 遂行役に本物の作業 (ファイルを作る・テストを走らせる) をさせる段 (まだ計画に無い)。このブランチの受け入れは待たない
 - 依頼の前提: 今の段の遂行役の道具は `Read,Grep,Glob` と `aiorg` だけ (ADR 0004 決定 8)
+
+## DR-0015: 受け入れの判定の App を、複数のリポジトリで共用し続けるか
+
+- 状態: answered
+- 裁定: **1. 判定の App を共用し続ける。ただし App は、`main` の守りが ai-organization と同じリポジトリにだけインストールする** (2026-12-16、オーナーの答え「1」)。同じ守りとは、`main` への変更に PR を必須にし、workflow など基準ファイル (CODEOWNERS のパス) の変更にオーナーの approve を要すること。選択肢の A (共用を続け、守りの弱いリポジトリに入れない) に当たる。A の本文は鍵を置く条件 (environment・ruleset・workflow) を挙げていたが、裁定はインストールする先の条件として決めた
+- 裁定の理由: オーナーは理由を書いていない
+- 条件 (オーナーの裁定): App をあるリポジトリにインストールする前に、そのリポジトリの `main` (既定ブランチ) の ruleset が同じ守りかを確かめる。守りが違うリポジトリには入れない
+- AI の補い (オーナーは言っていない。裁定ではなく、条件を運用するための AI の案): 確かめ方は、`GET /repos/<owner>/<repo>/rules/branches/<既定ブランチ>` で `pull_request` のルール (`require_code_owner_review` が true) と、直接 push・force push・削除を止めるルールがあることを読み、`.github/CODEOWNERS` が `/.github/` を含む基準ファイルをオーナーに割り当てていることを読む。インストールの後に守りを弱めたリポジトリからは App を外す
+- インストールできる主体: App をインストールできるのは foo-543674 のアカウントだけ (DR-0013「作ったもの」)。インストールはオーナーの操作で、上の確かめはその前に行う
+- 反映先: この依頼と `.contexts/bootstrap-decisions.md`「リモートの受け入れ」の行。手順の正本 `docs/remote-acceptance.md`「判定の発行元」は基準ファイルなので、このブランチでは変えていない。そこには「共用を続けるかは DR-0015 (open)」と、「新しいリポジトリで使うとき」の「DR-0015 の裁定までは、2 つ目のリポジトリに今の App の鍵を置かない」が残る。手順に条件を足す (インストールの前に守りを確かめる手順を 1 の前に置く、4 の守りを「PR 必須、基準ファイルの変更にオーナーの approve」に揃える) 改訂は、オーナーの承認を経る別の PR で行う。「裁定までは置かない」は裁定が出たので効力を失った。その PR がマージされる前に 2 つ目のリポジトリで使うときは、この依頼の条件を確かめてから、「新しいリポジトリで使うとき」の 1〜6 を行う
+- 裁定を待っているもの: なし。2 つ目のリポジトリで使い始めることは、上の条件の確かめと `docs/remote-acceptance.md` の改訂を待つ
+- 問い (裁定の前の記録): 受け入れの判定の App `foo-543674-acceptance-agent` (6243094) は、オーナーの指示で全てのリポジトリで共用し、鍵をリポジトリごとに分ける (DR-0013)。しかし鍵は App のもので、どの鍵からでも App がインストールされた全てのリポジトリのトークンを作れる (DR-0013「鍵を分けても届く範囲は分かれない」)。必須のチェック `aiorg/acceptance` の発行元をこの App に固定すると、鍵を置いた全てのリポジトリの `main` の workflow (と、その environment の守り) が、このリポジトリの判定を出せる主体になる。2 つ目のリポジトリで使う前に、共用を続けるか
+- 止めた理由: 共用はオーナーの指示で、変えるのはオーナーが決めた形を変えること。どちらを取るかは、App を増やす手間と、リポジトリの間で守りを分けることの価値判断 (AGENTS.md「判断を求めるとき」の 1 つ目)。App の作成はオーナーの資格情報が要る (同 2 つ目)
+- 判断してほしい観点: リポジトリを足すたびの手間 (App を 1 つ作るか、鍵を 1 本足すか) と、あるリポジトリの `main` か environment の守りが崩れたときに、他のリポジトリの判定まで偽れるようになること、のどちらを重く見るか
+- 選択肢:
+  - A. 共用を続ける。鍵を置くリポジトリの条件 (environment を `main` だけに制限、`main` の ruleset で直接 push を止める、`acceptance.yml` 以外の workflow に鍵の environment を使わせない) を、新しいリポジトリで使うときの手順に入れ、守りの弱いリポジトリに鍵を置かない
+  - B. **判定の App をリポジトリごとに作る (同じ権限の App を、使うリポジトリだけにインストールする)** (推奨)
+  - C. 共用の App を、守りの水準が同じリポジトリの組ごとに分ける (例: 公開と非公開で分ける)
+- 推奨: B。理由: App のインストール先を 1 つのリポジトリにすれば、そのリポジトリの鍵が漏れても他のリポジトリには届かず、鍵をリポジトリごとに分けた狙い (個別に失効できる) が、届く範囲でも成り立つ。App を作る手間は 1 リポジトリにつき数分で、workflow は変数 `ACCEPTANCE_APP_ID` が違うだけで同じものを使える。A は手順で守るだけで、どれか 1 つの崩れが全体に及ぶ。C は A と B の中間で、組の中では A と同じ
+- 暫定で進めた内容: このリポジトリは今の App のまま進める (いま鍵を置くのはこのリポジトリだけなので、どの案でも今の形と同じ)。`docs/remote-acceptance.md` の「新しいリポジトリで使うとき」に、この依頼の裁定までは 2 つ目のリポジトリに鍵を置かないと書く (ブランチ `feat/acceptance-app-status`)
+- 差し替えの費用: B なら、このリポジトリはそのまま (今の App のインストール先をこのリポジトリだけにしておけばよい)。手順の文書の数行。A なら手順に条件を足す数行
+- 裁定を待っていたもの: 2 つ目のリポジトリで受け入れの判定を使い始めること (今の App をそのリポジトリにインストールすること、鍵を発行すること)
+- 依頼の前提: GitHub App の秘密鍵は App ごとで、どの鍵でも同じ App として認証されること (公式文書、DR-0013 の URL)。いま App の鍵を置く予定のリポジトリがこのリポジトリだけであること (2026-12-16 のオーナーの依頼による)
+
+## DR-0013: 必須のチェック `aiorg/acceptance` を、ブランチの workflow が偽って出せる穴を塞ぐか
+
+- 状態: answered
+- 裁定: **B** (2026-12-16、オーナーの答え「B」)
+- 裁定の理由: オーナーは理由を添えていない。下の「推奨」の理由 (発行元をこの判定だけの App に固定すれば、どのブランチの run でも同じ発行元になる `GITHUB_TOKEN` では `aiorg/acceptance` を満たせなくなり、穴そのものが閉じる。App に workflow を直す仕事を残せて、オーナーの資格情報なしでマージが回る形も崩れない) を採る
+- 作ったもの (2026-12-16、オーナーの指示で、ホストの AI がオーナーの資格情報で作った):
+  - GitHub App `foo-543674-acceptance-agent` (App ID 6243094)。権限は Commit statuses の read and write、Contents・Pull requests・Actions の read、Metadata の read (必須)。Workflows・Administration・Secrets・Checks・Issues は与えていない。Webhook は無効。インストールできるのは foo-543674 のアカウントだけ
+  - 共用と鍵の分け方 (オーナーの指示): この App は、受け入れの判定を使う全てのリポジトリで共用する (リポジトリごとに App を作らない)。秘密鍵はリポジトリごとに 1 つ発行し、そのリポジトリの environment にだけ置く。1 本の鍵だけを失効・入れ替えできる
+  - 鍵を分けても届く範囲は分かれない: 秘密鍵は App のもので (1 つの App に最大 25 本)、どの鍵で署名しても同じ App として認証され、App がインストールされた全てのリポジトリのインストールのトークンを作れる。どのリポジトリのトークンにするかはトークンを求める側が決める (公式文書: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps 、https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)。そのため発行元を App 6243094 に固定した後は、このリポジトリの `aiorg/acceptance` を、鍵を置いた他のリポジトリの `main` の workflow からも出せる。このリポジトリの守りは、鍵を持つリポジトリのうち `main` と environment の守りが一番弱いところで決まる。いま鍵を置くのはこのリポジトリだけなので、2 つ目のリポジトリに鍵を置くまでは効かない。共用を続けるかは DR-0015 (2026-12-16 の裁定: 共用を続け、`main` の守りがこのリポジトリと同じリポジトリにだけインストールする)
+  - このリポジトリの environment `acceptance`。Deployment branches and tags は `main` だけ。environment の変数 `ACCEPTANCE_APP_ID` = 6243094 (秘密ではない)。秘密鍵は environment の secret `ACCEPTANCE_APP_PRIVATE_KEY` に置く (置かれた。下の「進み」)
+  - 案 B の本文との違い: 判定はチェックラン (Checks API) ではなく、これまでどおりコミットのステータス (context `aiorg/acceptance`) で出す。そのため App には Checks ではなく Commit statuses の write を与えた。切り替えの間に 2 つの形を並べて出すこともしない (context が同じなので、発行元が変わるだけ)。スナップショットのコメントなどの入力の収集は、これまでどおり `GITHUB_TOKEN` で読む予定 (理由: App のトークンは判定を書くことだけに絞れる。`GITHUB_TOKEN` は既に読む権限を持ち、このリポジトリに限られ、今の判定と同じ値を読む。App には Issues の read が無く、PR のコメントの読み取りが同じ結果になるかを確かめていない)
+- オーナーの残りの作業 (2026-12-16 の時点で済んでいない。順に):
+  1. App の秘密鍵を作り、environment `acceptance` の secret `ACCEPTANCE_APP_PRIVATE_KEY` に置く。置いたら、ダウンロードされた鍵のファイル (PEM) を手元の PC から消す (手元の PC ではホストの AI がオーナーの資格情報で動き、残った鍵からもこのリポジトリの判定を書くトークンを作れる)。鍵はこのリポジトリのファイル・判断依頼・PR に書かない
+  2. App をこのリポジトリ (`foo-543674/ai-organization`) にインストールする (1 と 2 は順不同)
+  3. 1・2 の後で、workflow の変更の PR (ブランチ `feat/acceptance-app-status`) を approve する (`.github/` と `docs/remote-acceptance.md` の変更なので基準ファイル)。1・2 の前にマージすると、判定のステータスを書けずに全ての PR が止まる
+  4. マージの後、新しい App の名前 (`foo-543674-acceptance-agent`) で `aiorg/acceptance` が PR に 1 回出たのを確かめてから、ruleset の画面で必須のチェック `aiorg/acceptance` の発行元を App 6243094 に固定する (今は 15368 GitHub Actions)。手順と戻し方は `docs/remote-acceptance.md` (ブランチ `feat/acceptance-app-status` で入る)。NOTE: 未確認。ステータスだけを出す App を発行元に選べるか。ブランチ保護の公式文書は「最近そのチェックを出した App を選べる」と書き、ruleset の公式文書は選ぶ App が `statuses:write` を持ち「最近チェックランを出した」ことを求めるように書く。画面に App が出なければ、REST API で `integration_id` に 6243094 を入れる (手順は同じ文書)
+- 進み (2026-12-16、ホストの AI が読み戻した。secret は読んでいない): 1〜3 は済んだ。PR #19 (`feat/acceptance-app-status`、HEAD `c231e29`) は 2026-12-16T04:20:13Z にマージされ、その後 `c231e29` の `aiorg/acceptance` を `foo-543674-acceptance-agent[bot]` が書いた (2026-12-16T04:20:55Z、`GET /repos/foo-543674/ai-organization/commits/c231e29…/statuses`)。App のトークンが作れたので、鍵が置かれ App がインストールされたと読む。4 は済んでいない: `GET /repos/foo-543674/ai-organization/rules/branches/main` では `aiorg/acceptance` と `gates` の発行元はどちらも 15368 のまま。NOTE: 未確認の推論。4 が済むまでは App の書いた `aiorg/acceptance` が数えられず、新しい PR は必須のチェックを満たせない見込み (確かめ方: 次の PR で `gh pr view <番号> --json mergeStateStatus` と必須のチェックの表示を見る)。ダウンロードした鍵のファイルを手元の PC から消したかは確かめていない
+- AI がすること (ブランチ `feat/acceptance-app-status`):
+  - `.github/workflows/acceptance.yml` を書き換える: `verdict` ジョブに environment `acceptance` を付け、App の鍵でこのリポジトリだけに絞ったインストールのトークンを作り、そのトークンで判定をコミットのステータス (context `aiorg/acceptance`) として出す。`GITHUB_TOKEN` の `statuses: write` は外す。トークンを作るアクションは新しい外部依存として `docs/design/architecture.md`「外部技術の隔離」に足す
+  - `docs/remote-acceptance.md` に、判定の発行元、穴の塞ぎ方、起動の経路ごとに鍵が渡るか、鍵が無いときの見え方、移行の手順、ruleset の変更と戻し方、新しいリポジトリで使うときに要ることを書く
+  - `gates` の発行元は GitHub Actions のままにする。`gates` の偽物だけでは通らないため: `aiorg/acceptance` の検証器 (`scripts/acceptance/verify.sh`) は `gates` という名前のチェックやステータスを読まず、workflow のパス `.github/workflows/ci.yml`・event `pull_request`・HEAD の SHA で選んだ Actions の run のジョブの結論を Actions API から読む。`pull_request` の run は PR 側の `ci.yml` で動くが、`ci.yml` を変える PR は基準ファイル (`/.github/`) の変更なので、オーナーの approve が要る。この理由を `docs/remote-acceptance.md` に書く
+- 裁定を待っているもの: なし。`feat/acceptance-app-status` は PR #19 でマージされた。残りはオーナーの作業 4 (発行元の固定)
+- 問い (裁定の前の記録): `main` の ruleset は `gates` と `aiorg/acceptance` を必須のチェックにしたが、発行元は `integration_id` 15368 (GitHub Actions) としか固定していない。15368 はどの workflow の run の `GITHUB_TOKEN` でも同じで、`push`・`pull_request` の run は push されたブランチの workflow のファイルで承認の前に動く。ai-box の App は workflow のファイルを push できると推定している (下の「依頼の前提」)。そのため、ブランチに `statuses: write` を与えた workflow を置くと、別の PR の HEAD に `aiorg/acceptance` の success を出し、その PR を判定なしでマージさせうる (未確認。`docs/remote-acceptance.md`「主体ごとに止まるもの」の NOTE。その記述はブランチ `docs/merge-path-2` で入る)。仕組みで塞ぐか。塞ぐならどう塞ぐか
+- 止めた理由: 塞ぐには App の権限か ruleset か判定の出し方を変える必要があり、どれもこのリポジトリの外の設定 (オーナーの資格情報が要る) か基準ファイルの改訂で、AI に権限が無い (AGENTS.md「判断を求めるとき」の 2 つ目と 4 つ目)。どれを選ぶかは、App にさせる仕事の幅 (workflow を直せるか)・オーナーの手間・守りの強さの価値判断 (同 1 つ目)
+- 判断してほしい観点: App (いずれは組織の中の主体) が CI の workflow を直せること、オーナーの資格情報なしでマージが回ること (`docs/remote-acceptance.md`「マージを止められるか」の「理由」)、必須のチェックを偽れないこと、の 3 つのうちどれを重く見るか
+- 選択肢:
+  - A. App の権限から Workflows を外す。workflow のファイルを変える仕事は、オーナーのアカウントか別の主体に回す。穴があるかを先に確かめてから外してもよい (下の「穴の確かめ方」)
+  - B. **受け入れの判定だけに使う別の GitHub App を作り、その鍵は `main` で走る workflow だけが使えるようにし、必須のチェック `aiorg/acceptance` の発行元をその App に固定する** (推奨)
+  - C. approve の必要数を 1 に戻す (全ての PR に、作成者以外で書き込み権限を持つ主体の approve を 1 件要する)。偽ったチェックだけではマージできなくなるが、偽ること自体は止めない
+- 推奨: B。理由: 発行元をこの判定だけの App に固定すれば、GitHub Actions の `GITHUB_TOKEN` (どのブランチの run でも同じ発行元) では `aiorg/acceptance` を満たせなくなり、穴そのものが閉じる。App は workflow を直す仕事を続けられ、オーナーの資格情報なしでマージが回る形も崩れない。A は設定 1 つで済むが、App が CI を直せなくなり、仕事を組織に移す方向とぶつかる。また A が効くのは、ブランチで動く既存の workflow (`ci.yml` は `contents: read`・`packages: read`、`acceptance-on-review.yml` は `permissions: {}`) が `statuses: write` を持たない間だけで、`main` の側で足されると崩れる。C は穴を閉じない (偽ったチェックに approve 1 件を足させるだけ)。App が作った PR にはオーナーの approve が要るので、「人間の承認なしでマージしてよい変更」(DR-0002) の経路が実質なくなる。一方、ホストの AI がオーナーのアカウントで作った PR は、App の approve で 1 件を満たせるなら、偽ったチェックと合わせてオーナーなしでマージされうる (NOTE: 未確認。App の approve が数に入るかは `docs/remote-acceptance.md`「主体ごとに止まるもの」の NOTE で未確認)。オーナーは 2026-12-15 に「B かなと思う」と言い、2026-12-16 に B に決めた
+- NOTE: 未確認。environment の branch の制限が、ブランチを ref にした `workflow_dispatch` や `pull_request` の run から鍵を読むことを止めること。公式文書は、ルールを run の `GITHUB_REF` に当てると書く (経路ごとの整理は `docs/remote-acceptance.md`、ブランチ `feat/acceptance-app-status` で入る)。このリポジトリでは試していない。確かめ方: 鍵を置いた後に、試しのブランチを ref にして environment を使う job を走らせ、job が拒否されるか secret が空かを見る
+- 穴の確かめ方 (どの案でも、塞ぐ要否の証拠になる): ai-box の中の AI が App の資格情報で、このリポジトリに使い捨てのブランチを 2 本 push する。1 本は PR にし、もう 1 本には `push` で動き `statuses: write` を持つ workflow を置いて、PR の HEAD に必須でない名前 (`aiorg/forgery-probe` 等) のステータスを出させる。PR のコミットにそのステータスが GitHub Actions (15368) の発行として付けば穴はある。必須でない名前なのでマージには効かない。後でブランチと PR を閉じる。push は外への作用なので、この依頼の作業では行っていない
+- 試しの push (穴の確かめ方) を AI に許すかは、裁定で答えられていない。B で発行元を固定した後は、試しで穴があっても必須のチェックには効かないので、確かめる要否は下がる
+- 暫定で進めた内容 (裁定の前): ブランチ `docs/merge-path-2` で `docs/remote-acceptance.md` に、穴があること (未確認) とこの依頼で扱うことだけを書いた。設定は変えていない。`docs/merge-path-2` はこの依頼を参照するので、この依頼のブランチを先にマージする
+- 依頼の前提: ruleset の `required_status_checks` の発行元が `integration_id` 15368 であること (2026-12-16 に `GET /repos/foo-543674/ai-organization/rules/branches/main` で読み直した)。App に Workflows の書き込みがあること (推定。PR #10 で `.github/workflows/ci.yml` を変えたコミット `eaac13b` の作成者が App。App の権限そのものは読み戻していない)。ai-box の App に Secrets・Environments の権限が無いこと (ai-box の規則、`docs/remote-acceptance.md`「主体ごとに止まるもの」の下の項目)。B の鍵を ai-box の App が読めないのはこれによる
 
 ## DR-0011: 仮の遂行役を判断の後の再開に対応させ、再開と止まった Task を受け入れ基準に足すか
 
