@@ -1,7 +1,11 @@
 # Remote acceptance verdict (docs/remote-acceptance.md).
-# Runs from the DEFAULT branch only (workflow_run / issue_comment / workflow_dispatch) and never
-# checks out or executes code from the pull request, so a PR cannot change its own verdict.
-# Current configuration: warn only. The verdict is a commit status, not a required check.
+# workflow_run and issue_comment run the DEFAULT branch's file; workflow_dispatch runs the file
+# of the ref it is started on, and only main gets the App key (below). Never checks out or
+# executes code from the pull request, so a PR cannot change its own verdict.
+# The verdict is the commit status aiorg/acceptance, written with an installation token of the
+# acceptance GitHub App, not with GITHUB_TOKEN. The App's key is a secret of the environment
+# "acceptance", whose deployment branch policy allows main only, so a run on any other ref
+# cannot write the status (docs/remote-acceptance.md "判定の発行元").
 # Triggers: ci completed (pull_request), a review submitted or dismissed (acceptance-on-review,
 # pull_request_review), a snapshot comment, or a manual dispatch.
 name: acceptance
@@ -18,11 +22,12 @@ on:
         description: Pull request number
         required: true
 
+# GITHUB_TOKEN only reads the inputs (collect.sh). It must not write statuses: the status is
+# written with the acceptance App's token (the "Publish the commit status" step).
 permissions:
   contents: read
   pull-requests: read
   actions: read
-  statuses: write
 
 # One verdict at a time per PR, newest wins, so an older run cannot overwrite a newer status.
 concurrency:
@@ -36,10 +41,14 @@ jobs:
         (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review')) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request) ||
       github.event_name == 'workflow_dispatch'
+    # The environment holds the App's key and allows main only. A run whose GITHUB_REF is not
+    # main (a branch dispatch, a branch's own workflow) does not get the key.
+    environment: acceptance
     runs-on: ubuntu-latest
     steps:
       - name: Check out the default branch (criteria and verifier, never the PR)
-        uses: actions/checkout@v4
+        # Every action in this job runs before the App key is used, so each is pinned to a commit.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -92,17 +101,33 @@ jobs:
 
       - name: Keep the evidence used for this verdict
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acceptance-pr-${{ steps.pr.outputs.number }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/in
             ${{ runner.temp }}/out
 
-      - name: Publish the commit status
+      # DO NOT REMOVE OR WEAKEN: the required check aiorg/acceptance is to be pinned to this App
+      # (docs/remote-acceptance.md "移行の手順"), so the status must come from its token. Without the key (or the installation) this step fails,
+      # no status is written and the PR stays blocked; never fall back to GITHUB_TOKEN.
+      # app-id is deprecated in v3 in favour of client-id but still accepted. No owner input: with
+      # an owner and empty repositories the token would cover every repository of the owner;
+      # without one it is limited to this repository's owner and the listed repositories.
+      - name: Create the acceptance App token
+        id: app-token
         if: always() && steps.verify.outputs.state != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ACCEPTANCE_APP_ID }}
+          private-key: ${{ secrets.ACCEPTANCE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-statuses: write
+
+      - name: Publish the commit status
+        if: always() && steps.verify.outputs.state != '' && steps.app-token.outcome == 'success'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           head_sha=$(jq -r '.head_sha' "$RUNNER_TEMP/in/pr.json" 2>/dev/null || true)
           [ -n "$head_sha" ] && [ "$head_sha" != "null" ] || { echo "head SHA unknown; status not published"; exit 1; }

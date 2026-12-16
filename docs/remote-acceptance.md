@@ -45,11 +45,95 @@ PR を受け入れてよいかを、リモート (GitHub) でどの経路で確�
 ## 検証の経路
 
 - PR のコードを実行する CI (`.github/workflows/ci.yml`、`pull_request`) と、証跡を検証して結果を出す処理 (`.github/workflows/acceptance.yml`) を分ける。
-- `acceptance.yml` は `workflow_run` (CI の完了と、レビューの提出・取り消し)・`issue_comment` (スナップショットの提出)・`workflow_dispatch` で動く。どれも既定ブランチの workflow と検証器で動き、PR のコードを checkout も実行もしない。PR が検証器を書き換えても、その PR の判定には効かない。
+- `acceptance.yml` は `workflow_run` (CI の完了と、レビューの提出・取り消し)・`issue_comment` (スナップショットの提出)・`workflow_dispatch` で動く。`workflow_run` と `issue_comment` は既定ブランチの workflow で動き、`workflow_dispatch` は起動するときに選んだ ref の workflow で動く。どの経路でも検証器は既定ブランチを checkout して使い、PR のコードを checkout も実行もしない。PR が検証器を書き換えても、その PR の判定には効かない。`main` 以外の ref で動いた run は判定を書けない (下の「判定の発行元」)。
 - CI の結果として信頼するのは、既定ブランチの `.github/workflows/ci.yml` から作られた run の `gates` ジョブだけ。workflow のパス・イベント・対象の HEAD SHA・ジョブの結論 (`success`) を照合する。base は照合しない。`pull_request` の run は HEAD と、そのときの base の先頭を合成した merge で走り、run の HEAD SHA は PR の HEAD になる。base が進んだ後も、HEAD が同じならその run を採る (下の「base への追従を求めない」)。
-- 判定の結果はコミットステータス `aiorg/acceptance` と、その説明 (どの条件に落ちたか、なぜか、何をすれば通るか) で出す。判定処理それ自身が壊れたとき (入力が取れない、スクリプトのエラー) は、受け入れ条件の不合格ではなく「検証経路の故障」として区別して出す。
+- 判定の結果はコミットステータス `aiorg/acceptance` (受け入れの判定の App が書く。下の「判定の発行元」) と、その説明 (どの条件に落ちたか、なぜか、何をすれば通るか) で出す。判定処理それ自身が壊れたとき (入力が取れない、スクリプトのエラー) は、受け入れ条件の不合格ではなく「検証経路の故障」として区別して出す。
 - 判定の結果は「機械的な検証」と「人間の承認・受け入れ保証」と「人間の判断待ち」を別の項目として出す。
 - レビューの提出・取り消し (approve・変更の要求・dismiss) では判定が走り直す。`pull_request_review` の workflow は PR 側の版が動くので、判定そのものはそこで行わない。`.github/workflows/acceptance-on-review.yml` は何も checkout せず権限も持たない (`permissions: {}`) で終わるだけで、その完了を `workflow_run` で受けた既定ブランチの `acceptance.yml` が、レビューを API から読み直して判定する。PR がこの小さな workflow を書き換えても、判定は既定ブランチの処理と API の値で決まるので、偽の判定は出せない。PR にできるのは、判定を余分に走らせることと、この workflow を消す・変える・壊すことで走り直しを止め、前の判定を残すこと (approve の後の変更の要求・dismiss でも、前の success が残りうる) だけ。走り直さないのは、PR がこの workflow を消した・変えたとき、PR 番号が取れなかったとき (下の NOTE)、マージコンフリクトがあるとき (NOTE: 未検証。公式文書は `pull_request` についてはコンフリクトがあると動かないと書くが、`pull_request_review` については書いていない) で、そのときは `workflow_dispatch` か PR へのコメントで出し直す。NOTE: 未検証。`pull_request_review` で動いた run の `workflow_run.pull_requests` に PR が入ることは、GitHub の公式文書に書かれておらず (REST API の workflow run の `pull_requests` は型だけ)、`pull_request` の run で入ることだけを観測している。入らないと `acceptance.yml` は「no pull request number」で失敗し、前の判定が残る。確かめ方: マージの後、PR に approve か変更の要求を出し、`acceptance` の run が `workflow_run` で動いて `aiorg/acceptance` が出し直されることを見る。
+
+## 判定の発行元
+
+`aiorg/acceptance` のステータスは、受け入れの判定だけに使う GitHub App のトークンで書く (オーナーの裁定 2026-12-16、`.contexts/decision-requests.md` DR-0013 の B)。
+
+### 何を塞ぐか
+
+必須のチェックは発行元 (`integration_id`) で固定できる。GitHub Actions (15368) に固定していた間は、どのブランチの run の `GITHUB_TOKEN` も同じ発行元なので、ブランチに `statuses: write` を与えた workflow を置けば、別の PR の HEAD に `aiorg/acceptance` の success を書けうる (NOTE: 未確認。通しで試していない。DR-0013「穴の確かめ方」)。次の 3 つで塞ぐ:
+
+1. 判定は App のインストールのトークンで書く。`acceptance.yml` の `GITHUB_TOKEN` は `statuses: write` を持たない
+2. App の鍵は environment `acceptance` の secret に置き、environment の Deployment branches and tags を `main` だけにする。`main` 以外の ref で動いた run には鍵が渡らない (下の「起動の経路ごとに鍵が渡るか」)
+3. ruleset の必須のチェック `aiorg/acceptance` の発行元を App に固定する。固定した後は、ブランチの workflow が `GITHUB_TOKEN` で同じ context のステータスを書いても数えられない (公式文書: "If the status is set by any other person or integration, merging won't be allowed." https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
+
+これで `aiorg/acceptance` を書けるのは、`main` の workflow のうち environment `acceptance` を使う job だけになる。`main` の workflow を変えるのは `/.github/` の変更 (基準ファイル) で、オーナーの approve が要る。`acceptance.yml` 以外の workflow で environment `acceptance` を使わない。
+
+`gates` の発行元は GitHub Actions のままにする。`gates` の偽物だけでは通らないため: 検証器 (`scripts/acceptance/verify.sh`) は `gates` という名前のチェックやステータスを読まず、workflow のパス `.github/workflows/ci.yml`・event `pull_request`・HEAD の SHA で選んだ Actions の run のジョブの結論を Actions API から読む。`pull_request` の run は PR 側の `ci.yml` で動くが、`ci.yml` を変える PR は基準ファイル (`/.github/`) の変更なので、オーナーの approve が要る。
+
+### App と置き場所
+
+| 項目                 | 値                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App                  | `foo-543674-acceptance-agent` (App ID 6243094)。2026-12-16 にオーナーの指示でホストの AI が作った                                                                                                                                                                                                                                                                                                                                                                           |
+| App の権限           | Commit statuses: read and write。Contents・Pull requests・Actions: read。Metadata: read (必須)。Checks・Issues・Workflows・Administration・Secrets は持たない。Webhook は無効                                                                                                                                                                                                                                                                                               |
+| インストールできる先 | foo-543674 のアカウントだけ                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| environment          | `acceptance`。Deployment branches and tags は `main` だけ                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 変数                 | environment の変数 `ACCEPTANCE_APP_ID` = 6243094 (秘密ではない)                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 鍵                   | environment の secret `ACCEPTANCE_APP_PRIVATE_KEY`。このリポジトリのファイル・判断依頼・PR・ログに書かない                                                                                                                                                                                                                                                                                                                                                                  |
+| トークン             | `actions/create-github-app-token` (コミット SHA で固定) で、このリポジトリだけ (`repositories`) と `statuses: write` だけ (`permission-statuses`) に絞って作る。`owner` は渡さない (`owner` があって `repositories` が空だと、owner の全てのリポジトリのトークンになる。v3.4.0 の `lib/main.js`)。job の終わりに失効させる。鍵のある job で動く action (checkout・upload-artifact を含む) は全てコミット SHA で固定する (`scripts/acceptance/tests/workflow.sh` が確かめる) |
+
+入力の収集 (`scripts/acceptance/collect.sh`) は、これまでどおり `GITHUB_TOKEN` (`contents`・`pull-requests`・`actions` の read) で読む。理由: App のトークンを判定を書くことだけに絞れる (権限の最小)。`GITHUB_TOKEN` はこのリポジトリに限られ、今の判定が観測済みの値を読む (結果が同じ)。App には Issues の read が無く、スナップショットのコメント (issue comments の API) や GraphQL の読み取りが App のトークンで同じ結果になるかは確かめていない。入力は読むだけで、誰のトークンで読んでも判定を偽る経路にはならない (偽れるのは書く側)。
+
+App は受け入れの判定を使う全てのリポジトリで共用し、鍵はリポジトリごとに発行する (オーナーの指示)。ただし鍵は App のもので、どの鍵からでも App がインストールされた全てのリポジトリのトークンを作れる (https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps)。鍵を分けて得られるのは 1 本ずつ失効・入れ替えできることで、届く範囲は分かれない。共用を続けるかは DR-0015 (open)。
+
+### 起動の経路ごとに鍵が渡るか
+
+environment の Deployment branches and tags のルールは、run の `GITHUB_REF` に当てられる ("The deployment branch or tag rule is matched against the `GITHUB_REF` of the workflow run." https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)。environment の secret は、その environment を使う job にだけ、保護のルールを通った後に渡る (同じ文書の「Environment secrets」と「Deployment protection rules」。Deployment branches and tags は保護のルールの 1 つ)。各イベントの `GITHUB_REF` は https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows による。
+
+| 起動の経路                                                         | `GITHUB_REF` (公式文書)                   | 動く workflow のファイル        | 鍵       |
+| ------------------------------------------------------------------ | ----------------------------------------- | ------------------------------- | -------- |
+| `workflow_run` (ci・acceptance-on-review の完了)                   | 既定ブランチ (`main`)                     | `main` の `acceptance.yml`      | 渡る     |
+| `issue_comment` (スナップショットのコメント)                       | 既定ブランチ (`main`)                     | `main` の `acceptance.yml`      | 渡る     |
+| `workflow_dispatch` (ref に `main` を選ぶ)                         | `refs/heads/main`                         | `main` の `acceptance.yml`      | 渡る     |
+| `workflow_dispatch` (ref にブランチを選ぶ)                         | 選んだブランチ                            | そのブランチの `acceptance.yml` | 渡らない |
+| ブランチに置いた workflow の `pull_request`・`pull_request_review` | `refs/pull/<番号>/merge`                  | PR の側の workflow              | 渡らない |
+| ブランチに置いた workflow の `push`                                | push された ref (`refs/heads/<ブランチ>`) | そのブランチの workflow         | 渡らない |
+
+- `workflow_run`・`issue_comment`・`workflow_dispatch` は、workflow のファイルが既定ブランチにあるときだけ動く (同じ公式文書)。`pull_request_target` も既定ブランチの workflow で動くので、ブランチの側からは足せない (足すなら `main` の変更で、オーナーの approve が要る)
+- `main` という名のタグは鍵を受け取れない。ルールはブランチとタグで別に設定し ("Name patterns must be configured for branches or tags individually.")、`acceptance` にはブランチの `main` だけを入れている
+- NOTE: 未確認。ルールに合わない job が失敗になるか待ちになるかは、公式文書に書かれていない ("All deployment protection rules must pass before a job referencing the environment is sent to a runner." https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax の `jobs.<job_id>.environment`)。どちらでも鍵は渡らない。このリポジトリでは試していない。確かめ方: 鍵を置いた後に、試しのブランチを ref にして `acceptance` を `workflow_dispatch` で起動し、job がランナーに渡らずに止まることと、`aiorg/acceptance` が書かれないことを見る
+- environment の設定の読み戻し (2026-12-16、ホストの AI が `GET /repos/foo-543674/ai-organization/environments/acceptance` と `.../environments/acceptance/deployment-branch-policies` で。secret は読んでいない): `can_admins_bypass` は true、保護のルールは `branch_policy` の 1 つ、`deployment_branch_policy` は `custom_branch_policies` true・`protected_branches` false、ブランチの規則は `{name: main, type: branch}` だけ
+- `can_admins_bypass` が true なので、admin (オーナーと、オーナーの資格情報で動くホストの AI) は保護のルールを飛ばせうる (同じ公式文書「Allow administrators to bypass configured protection rules」。既定で有効)。NOTE: 未確認。ブランチの規則に合わずに止まった job を admin の例外で通せるか (公式文書は、例外が保護のルールを待つ job に効くことは書くが、ブランチの規則で止まった job が待ちになるかを書いていない)。この environment には待ちを作るルール (required reviewers・wait timer) が無く、例外を残す利点が無いので、移行の手順の 1 で外す (推奨)。外すまでの間、ホストの AI は `main` 以外の ref で `acceptance` を起動しない
+- environment を使う job はデプロイの記録を作る。`deployment: false` で記録を作らずに secret だけを使えるが、公式文書は `deployment: false` と Deployment branches and tags の関係を書いていないので使わない
+
+### 鍵が無い・トークンが作れないとき
+
+鍵が置かれていない・App がこのリポジトリにインストールされていない・鍵が失効した・environment のルールに合わない ref で動いた、のどれでも、トークンを作る手順か job そのものが失敗し、`aiorg/acceptance` は書かれない。`GITHUB_TOKEN` で書き直すことはしない (`acceptance.yml` の `DO NOT REMOVE OR WEAKEN`)。見え方:
+
+- `acceptance` の run が失敗になる (失敗した手順は「Create the acceptance App token」。判定そのものは run の Summary と artifact に残る)
+- 新しい HEAD の PR には `aiorg/acceptance` が出ず、必須のチェックが「Expected — Waiting for status to be reported」のまま残り、PR はマージできない (自動マージも待ったまま)
+- 前の HEAD に出ていた判定はそのまま残る (新しい push で HEAD が変われば、新しい HEAD には何も出ない)
+- 直し方: 鍵を置く・App をインストールする。その後、`workflow_dispatch` (ref は `main`、`pr` に番号) か、スナップショットのコメントの出し直しで判定を出し直す
+
+### 移行の手順
+
+ruleset の発行元が 15368 (GitHub Actions) のままの間は、App が書いた `aiorg/acceptance` は発行元が違うので数えられない。そのため、この手順の 2 から 4 の間は、全ての PR の `aiorg/acceptance` が満たされずに止まる。間を短くするため、2 の後すぐに 3・4 を行う。
+
+1. オーナー: App の鍵を作り、environment `acceptance` の secret `ACCEPTANCE_APP_PRIVATE_KEY` に置き、ダウンロードされた鍵のファイル (PEM) を手元の PC から消す (手元の PC ではホストの AI がオーナーの資格情報で動き、残った鍵からも判定を書くトークンを作れる)。App をこのリポジトリにインストールする (順不同)。この 2 つの前に 2 をすると、判定が書けずに全ての PR が止まる。あわせて environment `acceptance` の「Allow administrators to bypass configured protection rules」を外す (推奨。上の「起動の経路ごとに鍵が渡るか」。外さないなら、残す理由を「改訂の記録」に書く)
+2. オーナー: `acceptance.yml` を変える PR を approve し、マージする (基準ファイルの変更。その PR 自身の判定は、マージ前の `main` の workflow が `GITHUB_TOKEN` で書く)
+3. 新しい App の名前で判定が 1 回出たのを確かめる: マージの後、どれかの PR で `workflow_dispatch` (ref `main`) を走らせ、`gh api repos/foo-543674/ai-organization/commits/<HEAD の SHA>/statuses --jq '.[] | select(.context == "aiorg/acceptance") | .creator.login'` の先頭が `foo-543674-acceptance-agent[bot]` になることを見る (NOTE: 未確認。bot のログイン名の形は App の名前からの推定)
+4. オーナー: ruleset `main protection` の必須のチェック `aiorg/acceptance` の発行元を `foo-543674-acceptance-agent` に変える (設定の画面の Rules → Rulesets → `main protection` → Require status checks to pass → `aiorg/acceptance` の発行元)。NOTE: 未確認。ステータスだけを出す App を画面で選べるか。ブランチ保護の公式文書は「最近そのチェックを出した App を選べる」と書き、ruleset の公式文書 (https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets) は、選ぶ App が `statuses:write` を持ちインストールされ「最近チェックランを出した」ことを求めるように書く。画面に出なければ、REST API (https://docs.github.com/en/rest/repos/rules) の `PUT /repos/foo-543674/ai-organization/rulesets/29495828` で、読み戻した ruleset の `required_status_checks` の `aiorg/acceptance` の `integration_id` だけを 6243094 に変えて送る
+5. 読み戻す: `GET /repos/foo-543674/ai-organization/rules/branches/main` で、`aiorg/acceptance` の `integration_id` が 6243094、`gates` が 15368 のままであることを見る。3 の PR で必須のチェックが満たされる (`gh pr view <番号> --json mergeStateStatus` が `BLOCKED` でない、他の条件が揃っていれば) ことを見る。この文書の「マージを止められるか (現在の状態)」と「改訂の記録」を更新する (ruleset の変更は受け入れの基準の改訂)
+
+戻し方: App の側が壊れて判定が出せないときは、ruleset の `aiorg/acceptance` の `integration_id` を 15368 に戻し、`acceptance.yml` を `GITHUB_TOKEN` (`statuses: write`) で書く形に戻す PR をマージする。その PR 自身は判定が出ないので、オーナーが admin の例外でマージする。戻すと DR-0013 の穴も戻る。
+
+### 新しいリポジトリで使うとき
+
+DR-0015 の裁定までは、2 つ目のリポジトリに今の App の鍵を置かない。使うときに要るもの:
+
+1. App のインストール先にそのリポジトリを足す (オーナー)
+2. そのリポジトリ用の鍵を発行し、そのリポジトリの environment `acceptance` の secret `ACCEPTANCE_APP_PRIVATE_KEY` に置く (オーナー)。置いたらダウンロードされた鍵のファイル (PEM) を手元の PC から消す。鍵ごとに置き場所を記録し、1 本ずつ失効できるようにする
+3. environment `acceptance` を作り、Deployment branches and tags を既定ブランチだけにし、「Allow administrators to bypass configured protection rules」を外し、変数 `ACCEPTANCE_APP_ID` に App ID を置く
+4. 既定ブランチを ruleset で守る (直接 push・force push・削除を止め、`.github/` の変更にオーナーの approve を要する)。既定ブランチの workflow は鍵を使えるので、ここが崩れると判定を偽れる
+5. `.github/workflows/acceptance.yml` と `scripts/acceptance/` (検証器と収集) を置く
+6. 判定が App の名前で 1 回出た後に、ruleset の必須のチェック `aiorg/acceptance` の発行元を App に固定する (上の「移行の手順」の 3〜5)
 
 ## 証跡の対応付け (スナップショット)
 
