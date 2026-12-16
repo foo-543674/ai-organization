@@ -43,7 +43,8 @@ broken() {
 for f in pr.json runs.json changed_files.txt codeowners contract_blob; do
   [ -f "$in/$f" ] || broken "必要な入力 $f がありません"
 done
-jq -e 'type == "object" and (.head_sha | type == "string") and (.base_sha | type == "string") and (.author | type == "string")' \
+jq -e 'type == "object" and (.head_sha | type == "string") and (.base_sha | type == "string") and
+  (.merge_base_sha | type == "string") and (.author | type == "string")' \
   "$in/pr.json" >/dev/null 2>&1 || broken "pr.json の形が想定と違います"
 jq -e 'type == "array"' "$in/runs.json" >/dev/null 2>&1 || broken "runs.json の形が想定と違います"
 reviews="$in/reviews.json"
@@ -56,6 +57,7 @@ fi
 
 head_sha=$(jq -r '.head_sha' "$in/pr.json")
 base_sha=$(jq -r '.base_sha' "$in/pr.json")
+merge_base_sha=$(jq -r '.merge_base_sha' "$in/pr.json")
 author=$(jq -r '.author' "$in/pr.json")
 contract_blob=$(tr -d ' \n' <"$in/contract_blob")
 decisions_file="$in/decision-requests.md"
@@ -122,7 +124,7 @@ if [ ! -f "$snap" ]; then
 elif ! grep -q '^<!-- aiorg-review-snapshot v1 -->$' "$snap" ||
   ! grep -q '^<!-- /aiorg-review-snapshot -->$' "$snap" ||
   ! grep -q '^--- rounds$' "$snap" || ! grep -q '^--- findings$' "$snap" ||
-  [ -z "$(field head)" ] || [ -z "$(field base)" ] || [ -z "$(field contract)" ] ||
+  [ -z "$(field head)" ] || [ -z "$(field base)" ] || [ -z "$(field merge_base)" ] || [ -z "$(field contract)" ] ||
   [ -z "$(field diff_hash)" ] || [ -z "$(field content_hash)" ]; then
   note_mech "レビュー台帳: スナップショットが壊れています (必要な行がありません)。scripts/review/ledger snapshot の出力をそのまま提出し直してください。"
   snapshot_ok=no
@@ -132,8 +134,12 @@ if [ "$snapshot_ok" = yes ]; then
   if [ "$(field head)" != "$head_sha" ]; then
     note_mech "レビュー台帳: スナップショットの head ($(field head)) が PR の HEAD ($head_sha) と違います。現在の HEAD でレビューし直し、スナップショットを出し直してください。"
   fi
-  if [ "$(field base)" != "$base_sha" ]; then
-    note_mech "レビュー台帳: スナップショットの base ($(field base)) が現在の base ($base_sha) と違います。base に追従してからレビューし直してください。"
+  # The snapshot's base is a record only: a base that moved on since the review is not a failure
+  # (owner's decision, docs/remote-acceptance.md "base への追従を求めない"). What ties the review
+  # to this PR is the merge base: the reviewed diff is merge_base..head, which stays the same
+  # while the PR does not take in the base. A review made against another base fails here.
+  if [ "$(field merge_base)" != "$merge_base_sha" ]; then
+    note_mech "レビュー台帳: スナップショットの merge_base ($(field merge_base)) が PR の merge-base ($merge_base_sha) と違います。PR の base ブランチを base にしてレビューし直し、スナップショットを出し直してください。"
   fi
   if [ "$(field contract)" != "$contract_blob" ]; then
     note_mech "レビュー台帳: スナップショットのレビュー契約の版が既定ブランチの docs/review-contract.md と違います。現在の契約でレビューし直してください。"
@@ -245,7 +251,7 @@ grep -q '^- 人間の確認が必要' "$human" && state=failure
   else
     printf '# 受け入れ判定: 条件を満たしていません\n\n'
   fi
-  printf '対象: HEAD %s / base %s\n\n' "$head_sha" "$base_sha"
+  printf '対象: HEAD %s / base %s / merge-base %s\n\n' "$head_sha" "$base_sha" "$merge_base_sha"
   printf '> この構成は PR に警告を出すだけで、GitHub はマージを止めません (docs/remote-acceptance.md「マージを止められるか」)。\n'
   printf '> 機械的な検証が成功しても、人間の承認と受け入れ保証は別の項目です。\n\n'
   printf '## 機械的な検証\n\n'

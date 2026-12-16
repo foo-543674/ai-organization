@@ -116,6 +116,7 @@ hook が git と POSIX シェルだけで読めるように、台帳はタブ区
 - 共通の diff オプション: `--binary --no-ext-diff --no-color --no-textconv --src-prefix=a/ --dst-prefix=b/` (利用者の git の設定に左右されないようにする)
 - `commit`: `git diff --cached` の出力の `git hash-object --stdin`
 - `push`: base (既定は `origin/main`、無ければ `main`、どちらも無ければ空の木) と HEAD の merge-base から HEAD までの `git diff` の出力の `git hash-object --stdin`
+- base が進んでも、ブランチが base を取り込まない限り merge-base は変わらないので、`push` の対象 diff のハッシュは変わらず、前のレビューの回がそのまま使える。base への追従と、そのための再レビューは求めない。組み合わせの壊れはマージの後の `main` の CI で拾う (`docs/remote-acceptance.md`「base への追従を求めない」)
 
 ## 生成した仕組みが満たすべきケース
 
