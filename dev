@@ -175,6 +175,13 @@ run_in_image() {
   # worktree made with `git worktree add`, run ./dev check push and see the step "protected and
   # other paths are not mixed" pass; with the mount removed it must stop (exit 2), never pass.
   if [ -n "$git_common_dir" ]; then set -- "$@" -v "$git_common_dir:$git_common_dir:ro"; fi
+  # What runs on the host with the caller's permissions is read-only inside: git's directory
+  # (config, hooks path, the review ledger), the git hooks, this script, Claude Code's settings and
+  # hooks, and the scripts those hooks run. Code in the container (tests, dependencies) must not
+  # change what the host runs next. Nothing the commands here need writes to these paths.
+  for path in .git .githooks dev .claude scripts/review scripts/push; do
+    if [ -e "$root/$path" ]; then set -- "$@" -v "$root/$path:/work/$path:ro"; fi
+  done
   if [ -t 0 ] && [ -t 1 ]; then set -- "$@" -t; fi
   if [ "$engine" = docker ]; then
     # Only the server and its push-gate tests switch UIDs. Install dependencies as the caller.

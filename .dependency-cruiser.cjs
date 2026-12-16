@@ -1,5 +1,7 @@
-// Architecture tests (dependency direction). Protected file: see CODEOWNERS.
-// Layer definitions are in AGENTS.md "アーキテクチャ" and docs/design/architecture.md.
+// Architecture tests (dependency direction). Not a protected file (docs/remote-acceptance.md
+// "何を保護するか"): scripts/checks/push.sh fixes that this runs, the rules here are guarded by
+// review. Do not loosen them to pass a gate.
+// Layer definitions are in docs/design/architecture.md.
 // Tests may wire layers together (integration tests), so layer rules apply to non-test code.
 const TEST_FILE = "\\.test\\.tsx?$";
 
@@ -90,7 +92,7 @@ module.exports = {
       name: "no-vague-structural-names",
       severity: "error",
       comment:
-        "AGENTS.md 語彙定義義務: file and directory names must not use Service/Manager/Helper/Utility/Processor/Worker/Engine.",
+        ".agents/rules/development.md 語彙定義義務: file and directory names must not use Service/Manager/Helper/Utility/Processor/Worker/Engine.",
       from: {},
       to: {
         path: "(service|manager|helper|util|utility|utilities|processor|worker|engine)s?([./-]|$)",
