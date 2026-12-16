@@ -6,6 +6,7 @@
 # acceptance GitHub App, not with GITHUB_TOKEN. The App's key is a secret of the environment
 # "acceptance", whose deployment branch policy allows main only, so a run on any other ref
 # cannot write the status (docs/remote-acceptance.md "判定の発行元").
+# main's ruleset requires aiorg/acceptance and counts it only when this App wrote it.
 # Triggers: ci completed (pull_request), a review submitted or dismissed (acceptance-on-review,
 # pull_request_review), a snapshot comment, or a manual dispatch.
 name: acceptance
