@@ -28,9 +28,23 @@ import {
   type SubmitRequestResponse,
   type WorkBoardResponse,
 } from "../../contract/work-board.js";
+import {
+  commitTaskCode,
+  openTaskPullRequest,
+  pushTaskCode,
+  readTaskChecks,
+  type PublishRefused,
+  type PublishTaskCodeDeps,
+} from "../../application/publish-task-code.js";
+import { commitBody, pullRequestBody } from "../../contract/code-publication.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
+import {
+  parseCommitMessage,
+  parsePullRequestBody,
+  parsePullRequestTitle,
+} from "../../domain/code-change-text.js";
 import { parseEscalationId, parseTaskId, type OrganizationId } from "../../domain/ids.js";
-import { unreachable } from "../../domain/result.js";
+import { ok, unreachable, type Result } from "../../domain/result.js";
 import { sendError, sendJson } from "./json-response.js";
 import { readJsonBody, type BodyReadFailure } from "./read-json-body.js";
 import { serveStatic } from "./serve-static.js";
@@ -38,7 +52,7 @@ import { toEscalation } from "./to-escalation.js";
 import { toWorkBoardTask } from "./to-work-board-task.js";
 
 export interface RequestListenerDeps
-  extends AcceptRequestDeps, RaiseEscalationDeps, AddContextDeps {
+  extends AcceptRequestDeps, RaiseEscalationDeps, AddContextDeps, PublishTaskCodeDeps {
   readonly organizationId: OrganizationId;
   /** Host header values the server answers to, e.g. "127.0.0.1:8787" (DNS rebinding guard). */
   readonly allowedHosts: readonly string[];
@@ -53,6 +67,74 @@ const CONTEXT_PATH = /^\/api\/escalations\/([^/]+)\/context$/;
 const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
+const PUBLISH_PATH = /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request|checks)$/;
+
+const forbidden = (res: ServerResponse): void => {
+  sendError(res, 403, "forbidden", "Operation not permitted");
+};
+
+/** The HTTP answer to a refused publication of a task's code changes (ADR 0007). */
+const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void => {
+  switch (refused.kind) {
+    case "not-permitted":
+      forbidden(res);
+      return;
+    case "not-found":
+      sendError(res, 404, "not-found", "Task not found");
+      return;
+    case "not-claimed":
+      sendError(res, 409, "not-claimed", "Claim the task before publishing its changes");
+      return;
+    case "claimed-by-another-agent":
+      sendError(res, 409, "claimed-by-another-agent", "Task is claimed by another agent");
+      return;
+    case "already-completed":
+      sendError(res, 409, "already-completed", "Task is already completed");
+      return;
+    case "abandoned":
+      sendError(res, 409, "abandoned", "Task was abandoned after its agent's run ended");
+      return;
+    case "publication-not-configured":
+      sendError(res, 409, refused.kind, "This organization does not publish code changes");
+      return;
+    case "run-not-found":
+      sendError(res, 409, refused.kind, "No running run of this agent has the task's worktree");
+      return;
+    case "no-changes":
+      sendError(res, 409, refused.kind, "The worktree has no changes to commit");
+      return;
+    case "nothing-to-push":
+      sendError(res, 409, refused.kind, "There are no commits to push; commit first");
+      return;
+    case "not-pushed":
+      sendError(res, 409, refused.kind, "Nothing was pushed for this task yet; push first");
+      return;
+    case "content-refused": {
+      const where = refused.findings
+        .map(
+          (finding) =>
+            `${finding.what === "secret" ? "a secret" : "a business term"} in ${finding.where}`,
+        )
+        .join("; ");
+      sendError(
+        res,
+        422,
+        refused.kind,
+        `Refused to publish: ${where}. Remove it there, then replace the commits not yet pushed with one clean commit (aiorg commit --replace-unpushed) and push again.`,
+      );
+      return;
+    }
+    case "content-check-unavailable":
+      sendError(res, 503, refused.kind, `Nothing is published unchecked: ${refused.reason}`);
+      return;
+    case "git-failed":
+    case "github-failed":
+      sendError(res, 502, refused.kind, refused.reason);
+      return;
+    default:
+      unreachable(refused);
+  }
+};
 
 const isJson = (contentType: string | undefined): boolean =>
   contentType?.split(";")[0]?.trim().toLowerCase() === "application/json";
@@ -89,10 +171,6 @@ const handle = (
       else res.end();
     });
   };
-};
-
-const forbidden = (res: ServerResponse): void => {
-  sendError(res, 403, "forbidden", "Operation not permitted");
 };
 
 type Identify = (uid: number) => AgentIdentity | undefined;
@@ -344,8 +422,87 @@ export const createAgentListener = (
     }
   };
 
+  const commitCode = commitTaskCode(deps);
+  const pushCode = pushTaskCode(deps);
+  const openPullRequest = openTaskPullRequest(deps);
+  const readChecks = readTaskChecks(deps);
+
+  /** Commit, push, pull request and checks of the caller's task (ADR 0007). */
+  const respondToPublish = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawTaskId: string,
+    action: string,
+  ): Promise<void> => {
+    const taskId = parseTaskId(safeDecode(rawTaskId) ?? "");
+    if (!taskId.ok) {
+      sendError(res, 404, "not-found", "Task not found");
+      return;
+    }
+    const raw = await readJsonBody(req);
+    if (!raw.ok) {
+      sendBodyFailure(res, raw.error);
+      return;
+    }
+    const identity = await resolveIdentity(req.socket);
+    if (!identity) {
+      forbidden(res);
+      return;
+    }
+    const caller = { organizationId: deps.organizationId, taskId: taskId.value, identity };
+    const invalid = (message: string) => {
+      sendError(res, 400, "invalid-request", message);
+    };
+    let result: Result<unknown, PublishRefused>;
+    if (action === "commits") {
+      const body = commitBody.safeParse(raw.value);
+      const message = body.success ? parseCommitMessage(body.data.message) : undefined;
+      if (!body.success || !message?.ok) {
+        invalid("Body must be { message, replaceUnpushed? } with a non-empty message");
+        return;
+      }
+      const made = await commitCode({
+        ...caller,
+        message: message.value,
+        replaceUnpushed: body.data.replaceUnpushed,
+      });
+      result = made.ok ? ok({ commit: made.value.commit, parent: made.value.parent }) : made;
+    } else if (action === "push") {
+      result = await pushCode(caller);
+    } else if (action === "pull-request") {
+      const body = pullRequestBody.safeParse(raw.value);
+      const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;
+      const text = body.success ? parsePullRequestBody(body.data.body) : undefined;
+      if (!body.success || !title?.ok || !text?.ok) {
+        invalid("Body must be { title, body, draft, autoMerge } with a one-line title");
+        return;
+      }
+      result = await openPullRequest({
+        ...caller,
+        title: title.value,
+        body: text.value,
+        draft: body.data.draft,
+        autoMerge: body.data.autoMerge,
+      });
+    } else {
+      // The agent's `aiorg checks` may be killed while waiting; then stop asking GitHub.
+      const left = new AbortController();
+      res.on("close", () => {
+        if (!res.writableFinished) left.abort();
+      });
+      result = await readChecks({ ...caller, stop: left.signal });
+    }
+    if (result.ok) sendJson(res, action === "checks" ? 200 : 201, result.value);
+    else sendPublishRefusal(res, result.error);
+  };
+
   const route = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const publishMatch = PUBLISH_PATH.exec(path);
+    if (req.method === "POST" && publishMatch?.[1] !== undefined && publishMatch[2] !== undefined) {
+      await respondToPublish(req, res, publishMatch[1], publishMatch[2]);
+      return;
+    }
     const contextMatch = CONTEXT_PATH.exec(path);
     if (req.method === "POST" && contextMatch?.[1] !== undefined) {
       await respondToContext(req, res, contextMatch[1]);

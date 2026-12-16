@@ -1,10 +1,10 @@
 import type { EscalationQuestion } from "../../domain/escalation-question.js";
 import type { DecisionJudgment } from "../../domain/decision-judgment.js";
 import type { DecisionReason } from "../../domain/decision-reason.js";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentAssignment } from "../../application/agent-launcher.js";
 import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
@@ -327,7 +327,9 @@ describe("commandAgentLauncher", () => {
 
 describe("commandAgentLauncher with task worktrees", () => {
   const uid = process.getuid?.() ?? 0;
-  const setup = (options: { prepare?: "fails"; takeBack?: "fails" } = {}) => {
+  const setup = (
+    options: { prepare?: "fails"; takeBack?: "fails"; script?: string; publishes?: boolean } = {},
+  ) => {
     const steps: string[] = [];
     const worktree = { path: join(dir, "wt"), gitDir: join(dir, "clone.git", "worktrees", "t-1") };
     const worktrees: TaskWorktrees = {
@@ -350,9 +352,13 @@ describe("commandAgentLauncher with task worktrees", () => {
           : Promise.resolve();
       },
       removeExcept: () => Promise.resolve(),
+      commit: () => Promise.reject(new Error("not used here")),
+      changesToPush: () => Promise.reject(new Error("not used here")),
+      push: () => Promise.reject(new Error("not used here")),
+      pushedCommit: () => Promise.reject(new Error("not used here")),
     };
     const errors: unknown[] = [];
-    const command = agent("cat > stdin.txt; env > env.txt");
+    const command = agent(options.script ?? "cat > stdin.txt; env > env.txt");
     const launcher = commandAgentLauncher({
       agents: { executor: command, "context-curator": command },
       contextDirs: { owner: "/owner", organization: "/org" },
@@ -375,9 +381,27 @@ describe("commandAgentLauncher with task worktrees", () => {
       hostEnv: { PATH: process.env["PATH"], GIT_DIR: "/forged", AIORG_WORKTREE: "/forged" },
       worktrees,
       reportError: (error) => errors.push(error),
+      ...(options.publishes === undefined ? {} : { publishes: options.publishes }),
     });
     return { launcher, steps, worktree, errors };
   };
+
+  it("names the run's user and home as the worktree's reader only while the run is going (ADR 0007)", async () => {
+    const { launcher } = setup({
+      script: "cat > stdin.txt; while [ ! -e release ]; do sleep 0.05; done",
+      publishes: true,
+    });
+    const run = launcher.launch(assignment);
+    await vi.waitFor(() => {
+      expect(launcher.readerOf(assignment.agentId, "t-1")).toEqual({ uid, gid: uid, home: dir });
+    });
+    expect(launcher.readerOf(assignment.agentId, "t-2")).toBeUndefined();
+    expect(launcher.readerOf("someone-else", "t-1")).toBeUndefined();
+    writeFileSync(join(dir, "release"), "");
+    expect(await run).toMatchObject({ kind: "finished" });
+    expect(launcher.readerOf(assignment.agentId, "t-1")).toBeUndefined();
+    expect(readFileSync(join(dir, "stdin.txt"), "utf8")).toContain("aiorg push");
+  });
 
   it("lends the task's worktree to the run, points git at it and takes it back before release", async () => {
     const { launcher, steps, worktree } = setup();

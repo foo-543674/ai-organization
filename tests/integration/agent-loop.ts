@@ -6,6 +6,13 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe } from "vitest";
 import { workBoardResponse, type WorkBoardTask } from "../../src/contract/work-board.js";
+import {
+  FAKE_APP_ID,
+  FAKE_BUSINESS_TERM,
+  FAKE_REPOSITORY,
+  startFakeGitHub,
+  type FakeGitHub,
+} from "./fake-github.js";
 
 // End to end through real processes: the built server, its dispatcher, a fake executor agent
 // started by the configured command, and the `aiorg` CLI the agent uses to claim and report.
@@ -31,6 +38,10 @@ export let keyFile: string;
 export let rendezvous: string;
 /** Where the server keeps each task's worktree of the fixture repository. */
 export let worktreesDir: string;
+/** The fixture repository the server clones and pushes the tasks' branches to. */
+export let upstreamDir: string;
+/** The GitHub API the server publishes through (ADR 0007). */
+export let github: FakeGitHub | undefined;
 
 export const run = (
   command: string,
@@ -141,6 +152,7 @@ const start = async (identity: boolean) => {
   };
   // The Organization's code repository: a local upstream the server clones by file URL.
   const upstream = join(workDir, "upstream");
+  upstreamDir = upstream;
   worktreesDir = join(workDir, "worktrees");
   const fixture = [
     ["init", "-q", "-b", "main", upstream],
@@ -171,6 +183,14 @@ const start = async (identity: boolean) => {
     if (step.code !== 0) throw new Error(`creating the fixture repository failed:\n${step.output}`);
   }
 
+  // Publishing (ADR 0007): pushes go to the file upstream, the GitHub API is a fake in this
+  // process, and the business-term list holds a made-up term.
+  github = await startFakeGitHub(upstream);
+  const keyPath = join(workDir, "github-app.pem");
+  writeFileSync(keyPath, github.privateKeyPem, { mode: 0o600 });
+  const termsPath = join(workDir, "business-terms");
+  writeFileSync(termsPath, `# test list\n${FAKE_BUSINESS_TERM}\n`, { mode: 0o600 });
+
   const configPath = join(workDir, "config.json");
   writeFileSync(
     configPath,
@@ -183,6 +203,18 @@ const start = async (identity: boolean) => {
         url: `file://${upstream}`,
         clone: join(workDir, "code", "repo.git"),
         worktrees: worktreesDir,
+        publish: {
+          github: {
+            repository: FAKE_REPOSITORY,
+            appId: FAKE_APP_ID,
+            privateKeyFile: keyPath,
+            apiUrl: github.url,
+          },
+          author: { name: "aiorg test", email: "aiorg-test@example.invalid" },
+          businessTermsFile: termsPath,
+          checksWaitMs: 20_000,
+          checksPollMs: 200,
+        },
       },
       dispatchIntervalMs: 100,
     }),
@@ -222,6 +254,7 @@ const stop = async () => {
       running.kill("SIGTERM");
       await exited;
     }
+    await github?.close();
     if (workDir) rmSync(workDir, { recursive: true, force: true });
   } finally {
     if (poolLock.listening) await poolLock[Symbol.asyncDispose]();

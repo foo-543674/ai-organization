@@ -37,6 +37,71 @@ const branchName = z
     "codeRepository.branch is not a valid branch name",
   );
 
+/** GitHub's REST root: https, or plain http on the loopback interface (tests). */
+const apiUrl = z
+  .string()
+  .refine((raw) => {
+    if (!URL.canParse(raw)) return false;
+    const url = new URL(raw);
+    if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "")
+      return false;
+    return (
+      url.protocol === "https:" ||
+      (url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost"))
+    );
+  }, "codeRepository.publish.github.apiUrl must be https://... (or http://127.0.0.1 for tests)")
+  .transform((raw) => raw.replace(/\/+$/, ""));
+
+/** One line of text without characters git or a header could read as structure. */
+const identityText = z
+  .string()
+  .min(1)
+  .max(200)
+  // eslint-disable-next-line no-control-regex -- refusing control characters is the point
+  .regex(/^[^\u0000-\u001f\u007f<>]+$/);
+
+/**
+ * How the executor's commits are published (ADR 0007): the Organization's GitHub App (whose
+ * tokens the server issues and keeps), the commits' author, the business-term list checked
+ * before anything is pushed, and how long one `aiorg checks` waits.
+ */
+const publishSchema = z.strictObject({
+  github: z.strictObject({
+    /** owner/name of the code repository on GitHub. */
+    repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+    /** The App's id or client id (both identify it in the JWT). */
+    appId: z.union([z.int().positive(), z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)]),
+    installationId: z.int().positive().optional(),
+    privateKeyFile: z.string().min(1).default("/run/secrets/github_app_key"),
+    apiUrl: apiUrl.default("https://api.github.com"),
+  }),
+  author: z.strictObject({ name: identityText, email: identityText.regex(/^[^\s@]+@[^\s@]+$/) }),
+  businessTermsFile: z.string().min(1).optional(),
+  // One `aiorg checks` must answer within Claude Code's default Bash timeout (2 minutes), or
+  // the agent's tool kills it before it prints anything; the agent runs it again while pending.
+  checksWaitMs: z.int().positive().max(110_000).default(90_000),
+  checksPollMs: z.int().positive().default(15_000),
+});
+
+/**
+ * An https remote must be the repository the App's tokens are issued for, on the GitHub the API
+ * belongs to (github.com for api.github.com, else the API's own host), since pushes carry a token.
+ */
+const samePlace = (repository: {
+  url: string;
+  publish?: { github: { repository: string; apiUrl: string } } | undefined;
+}) => {
+  if (repository.publish === undefined) return true;
+  const url = new URL(repository.url);
+  if (url.protocol !== "https:") return true;
+  const apiHost = new URL(repository.publish.github.apiUrl).host;
+  const gitHost = apiHost === "api.github.com" ? "github.com" : apiHost;
+  return (
+    url.host === gitHost &&
+    url.pathname.replace(/\.git$/, "") === `/${repository.publish.github.repository}`
+  );
+};
+
 const configSchema = z.strictObject({
   /** The Organization's code repository; each executor's task gets a worktree of it. */
   codeRepository: z
@@ -45,7 +110,9 @@ const configSchema = z.strictObject({
       branch: branchName.default("main"),
       clone: z.string().min(1).optional(),
       worktrees: z.string().min(1).optional(),
+      publish: publishSchema.optional(),
     })
+    .refine(samePlace, "codeRepository.url must be the repository of publish.github.repository")
     .optional(),
   agentUsers: z
     .strictObject({
@@ -104,6 +171,24 @@ export interface CodeRepository {
   readonly branch: string;
   readonly cloneDir: string;
   readonly worktreesDir: string;
+  /** Absent: the executor edits the worktree and reports the diff, and nothing is published. */
+  readonly publish?: CodePublishing;
+}
+
+/** How the executor's commits are published (ADR 0007). Paths are absolute. */
+export interface CodePublishing {
+  readonly github: {
+    readonly owner: string;
+    readonly repository: string;
+    readonly appId: string;
+    readonly installationId?: number;
+    readonly privateKeyFile: string;
+    readonly apiUrl: string;
+  };
+  readonly author: { readonly name: string; readonly email: string };
+  readonly businessTermsFile?: string;
+  readonly checksWaitMs: number;
+  readonly checksPollMs: number;
 }
 
 export interface ConfigDefaults {
@@ -165,6 +250,29 @@ export const parseConfig = (
   };
   const users = parsed.data.agentUsers;
   const repository = parsed.data.codeRepository;
+  const publishing = (
+    publish: z.infer<typeof publishSchema> | undefined,
+  ): { publish?: CodePublishing } => {
+    if (publish === undefined) return {};
+    const { github, author, businessTermsFile, checksWaitMs, checksPollMs } = publish;
+    const [owner = "", name = ""] = github.repository.split("/");
+    return {
+      publish: {
+        github: {
+          owner,
+          repository: name,
+          appId: String(github.appId),
+          ...(github.installationId === undefined ? {} : { installationId: github.installationId }),
+          privateKeyFile: at(github.privateKeyFile),
+          apiUrl: github.apiUrl,
+        },
+        author,
+        ...(businessTermsFile === undefined ? {} : { businessTermsFile: at(businessTermsFile) }),
+        checksWaitMs,
+        checksPollMs,
+      },
+    };
+  };
   const codeRepository: { codeRepository?: CodeRepository } =
     repository === undefined
       ? {}
@@ -174,6 +282,7 @@ export const parseConfig = (
             branch: repository.branch,
             cloneDir: at(repository.clone ?? resolve(defaults.cwd, "code", "repository.git")),
             worktreesDir: at(repository.worktrees ?? resolve(defaults.cwd, "worktrees")),
+            ...publishing(repository.publish),
           },
         };
   return ok({

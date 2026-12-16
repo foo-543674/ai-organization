@@ -73,6 +73,16 @@ export const errorCode = z.enum([
   "decision-not-recorded",
   "payload-too-large",
   "internal-error",
+  // Publishing a task's code changes (ADR 0007).
+  "publication-not-configured",
+  "run-not-found",
+  "no-changes",
+  "nothing-to-push",
+  "not-pushed",
+  "content-refused",
+  "content-check-unavailable",
+  "git-failed",
+  "github-failed",
 ]);
 export type ErrorCode = z.infer<typeof errorCode>;
 

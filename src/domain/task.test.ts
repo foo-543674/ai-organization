@@ -3,7 +3,7 @@ import type { AgentOutputTail } from "./agent-output-tail.js";
 import type { ArtifactText } from "./artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
-import { abandonTask, claimTask, completeTask, openTask } from "./task.js";
+import { abandonTask, claimTask, completeTask, heldBy, openTask } from "./task.js";
 
 const facts = {
   id: "t-1" as TaskId,
@@ -166,5 +166,27 @@ describe("abandonTask", () => {
       ok: false,
       error: { kind: "already-claimed", claimedBy: alice },
     });
+  });
+});
+
+describe("heldBy", () => {
+  it("gives the task back while the agent that claimed it works on it", () => {
+    const task = claimedByAlice();
+    expect(heldBy(task, alice)).toEqual({ ok: true, value: task });
+  });
+
+  it("refuses an agent that does not hold the task and names the one that does", () => {
+    expect(heldBy(claimedByAlice(), bob)).toEqual({
+      ok: false,
+      error: { kind: "claimed-by-another-agent", claimedBy: alice },
+    });
+  });
+
+  it.each([
+    ["unclaimed", () => openTask(facts), "not-claimed"],
+    ["completed", completedByAlice, "already-completed"],
+    ["abandoned", abandonedByAlice, "abandoned"],
+  ] as const)("refuses a %s task", (_state, task, kind) => {
+    expect(heldBy(task(), alice)).toEqual({ ok: false, error: { kind } });
   });
 });

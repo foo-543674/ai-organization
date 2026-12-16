@@ -1,0 +1,327 @@
+import { sign } from "node:crypto";
+import { z } from "zod";
+import { err, ok, type Result } from "../../domain/result.js";
+
+/** The Organization's GitHub App and the one repository its tokens are issued for (ADR 0007). */
+export interface GitHubAppSettings {
+  /** REST API root without a trailing slash, e.g. https://api.github.com. */
+  readonly apiUrl: string;
+  readonly appId: string;
+  /** Looked up from the repository when absent. */
+  readonly installationId?: number;
+  /** Reads the App's private key (PEM). Called for each token, so a replaced key is used. */
+  readonly privateKey: () => Promise<string>;
+  readonly owner: string;
+  readonly repository: string;
+}
+
+/**
+ * What an installation token may do: write the repository's contents and pull requests, and read
+ * its checks and Actions logs. Issued for the configured repository only, for each operation.
+ */
+export const TOKEN_PERMISSIONS = {
+  contents: "write",
+  pull_requests: "write",
+  checks: "read",
+  actions: "read",
+} as const;
+
+export interface PullRequest {
+  readonly number: number;
+  readonly url: string;
+  readonly nodeId: string;
+}
+
+export interface CheckRun {
+  readonly id: number;
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+  /** The GitHub App that ran the check; `github-actions` for Actions jobs. */
+  readonly app: string | undefined;
+}
+
+/** Calls GitHub's API for the Organization's code repository. */
+export interface GitHubRepositoryApi {
+  issueToken(): Promise<Result<string, string>>;
+  findOpenPullRequest(
+    token: string,
+    branch: string,
+  ): Promise<Result<PullRequest | undefined, string>>;
+  createPullRequest(
+    token: string,
+    request: {
+      readonly title: string;
+      readonly body: string;
+      readonly head: string;
+      readonly base: string;
+      readonly draft: boolean;
+    },
+  ): Promise<Result<PullRequest, string>>;
+  enableAutoMerge(token: string, pullRequest: PullRequest): Promise<Result<void, string>>;
+  checkRuns(token: string, commit: string): Promise<Result<readonly CheckRun[], string>>;
+  /** The last `maxChars` characters of an Actions job's log. */
+  jobLogTail(token: string, jobId: number, maxChars: number): Promise<Result<string, string>>;
+}
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const MESSAGE_MAX = 300;
+
+const base64url = (data: string | Buffer): string => Buffer.from(data).toString("base64url");
+
+/** A JSON Web Token that identifies the App for 9 minutes (GitHub allows at most 10). */
+const appJwt = (appId: string, privateKey: string, nowSeconds: number): string => {
+  const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const payload = base64url(
+    JSON.stringify({ iat: nowSeconds - 60, exp: nowSeconds + 540, iss: appId }),
+  );
+  const signature = sign("sha256", Buffer.from(`${header}.${payload}`), privateKey);
+  return `${header}.${payload}.${base64url(signature)}`;
+};
+
+const pullRequestShape = z.object({
+  number: z.int().positive(),
+  html_url: z.string(),
+  node_id: z.string(),
+});
+const toPullRequest = (raw: z.infer<typeof pullRequestShape>): PullRequest => ({
+  number: raw.number,
+  url: raw.html_url,
+  nodeId: raw.node_id,
+});
+const checkRunsShape = z.object({
+  check_runs: z.array(
+    z.object({
+      id: z.int(),
+      name: z.string(),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+      app: z.object({ slug: z.string() }).nullable().optional(),
+    }),
+  ),
+});
+const errorShape = z.object({ message: z.string() });
+
+/** GitHub's error message in a failed answer's body, or "" when there is none. */
+const errorMessageOf = (text: string): string => {
+  try {
+    const parsed = errorShape.safeParse(JSON.parse(text));
+    return parsed.success ? parsed.data.message : "";
+  } catch {
+    return "";
+  }
+};
+
+/**
+ * The last `maxBytes` bytes of a body, read as a stream so a large job log never sits whole in
+ * memory. A character cut at the start decodes as a replacement character, outside the tail.
+ */
+const streamTail = async (response: Response, maxBytes: number): Promise<Buffer> => {
+  let kept = Buffer.alloc(0);
+  if (response.body === null) return kept;
+  for await (const chunk of response.body) {
+    const joined = Buffer.concat([kept, chunk]);
+    kept = joined.subarray(Math.max(0, joined.length - maxBytes));
+  }
+  return kept;
+};
+
+/** The GraphQL endpoint next to a REST root (github.com, or GitHub Enterprise's /api/v3). */
+const graphqlUrl = (apiUrl: string): string =>
+  apiUrl.endsWith("/api/v3") ? `${apiUrl.slice(0, -"/v3".length)}/graphql` : `${apiUrl}/graphql`;
+
+export const gitHubRepositoryApi = (
+  settings: GitHubAppSettings,
+  fetchImpl: typeof fetch = fetch,
+  nowSeconds: () => number = () => Math.floor(Date.now() / 1000),
+): GitHubRepositoryApi => {
+  const repoPath = `/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repository)}`;
+
+  /** Sends one request; never lets a network failure or an error status escape as an exception. */
+  const send = async (
+    what: string,
+    url: string,
+    init: { method: string; authorization: string; body?: unknown },
+  ): Promise<Result<Response, string>> => {
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: init.method,
+        headers: {
+          accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28",
+          "user-agent": "ai-organization",
+          authorization: init.authorization,
+          ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (cause) {
+      return err(`${what}: ${cause instanceof Error ? cause.message : String(cause)}`);
+    }
+    if (response.ok) return ok(response);
+    const text = await response.text().catch(() => "");
+    const message = errorMessageOf(text);
+    return err(`${what}: HTTP ${String(response.status)} ${message.slice(0, MESSAGE_MAX)}`.trim());
+  };
+
+  const json = async <T>(
+    what: string,
+    shape: z.ZodType<T>,
+    url: string,
+    init: { method: string; authorization: string; body?: unknown },
+  ): Promise<Result<T, string>> => {
+    const sent = await send(what, url, init);
+    if (!sent.ok) return sent;
+    let raw: unknown;
+    try {
+      raw = await sent.value.json();
+    } catch {
+      return err(`${what}: the answer is not JSON`);
+    }
+    const parsed = shape.safeParse(raw);
+    return parsed.success ? ok(parsed.data) : err(`${what}: the answer has an unexpected shape`);
+  };
+
+  const bearer = (token: string) => `Bearer ${token}`;
+
+  const issueToken = async (): Promise<Result<string, string>> => {
+    let jwt: string;
+    try {
+      jwt = appJwt(settings.appId, await settings.privateKey(), nowSeconds());
+    } catch (cause) {
+      return err(
+        `cannot sign as the GitHub App: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+    let installationId = settings.installationId;
+    if (installationId === undefined) {
+      const found = await json(
+        "finding the App's installation",
+        z.object({ id: z.int().positive() }),
+        `${settings.apiUrl}${repoPath}/installation`,
+        { method: "GET", authorization: bearer(jwt) },
+      );
+      if (!found.ok) return found;
+      installationId = found.value.id;
+    }
+    const issued = await json(
+      "issuing an installation token",
+      z.object({ token: z.string().min(1) }),
+      `${settings.apiUrl}/app/installations/${String(installationId)}/access_tokens`,
+      {
+        method: "POST",
+        authorization: bearer(jwt),
+        body: { repositories: [settings.repository], permissions: TOKEN_PERMISSIONS },
+      },
+    );
+    return issued.ok ? ok(issued.value.token) : issued;
+  };
+
+  return {
+    issueToken,
+
+    findOpenPullRequest: async (token, branch) => {
+      const head = encodeURIComponent(`${settings.owner}:${branch}`);
+      const found = await json(
+        "listing the branch's pull requests",
+        z.array(pullRequestShape),
+        `${settings.apiUrl}${repoPath}/pulls?head=${head}&state=open&per_page=1`,
+        { method: "GET", authorization: bearer(token) },
+      );
+      if (!found.ok) return found;
+      const [first] = found.value;
+      return ok(first === undefined ? undefined : toPullRequest(first));
+    },
+
+    createPullRequest: async (token, request) => {
+      const created = await json(
+        "creating the pull request",
+        pullRequestShape,
+        `${settings.apiUrl}${repoPath}/pulls`,
+        { method: "POST", authorization: bearer(token), body: request },
+      );
+      return created.ok ? ok(toPullRequest(created.value)) : created;
+    },
+
+    enableAutoMerge: async (token, pullRequest) => {
+      const answered = await json(
+        "enabling auto-merge",
+        z.object({ errors: z.array(errorShape).optional() }),
+        graphqlUrl(settings.apiUrl),
+        {
+          method: "POST",
+          authorization: bearer(token),
+          body: {
+            query:
+              "mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: MERGE}) { clientMutationId } }",
+            variables: { id: pullRequest.nodeId },
+          },
+        },
+      );
+      if (!answered.ok) return answered;
+      const [first] = answered.value.errors ?? [];
+      return first === undefined
+        ? ok(undefined)
+        : err(`enabling auto-merge: ${first.message.slice(0, MESSAGE_MAX)}`);
+    },
+
+    checkRuns: async (token, commit) => {
+      const listed = await json(
+        "listing the commit's check runs",
+        checkRunsShape,
+        `${settings.apiUrl}${repoPath}/commits/${encodeURIComponent(commit)}/check-runs?per_page=100`,
+        { method: "GET", authorization: bearer(token) },
+      );
+      if (!listed.ok) return listed;
+      return ok(
+        listed.value.check_runs.map((run) => ({
+          id: run.id,
+          name: run.name,
+          status: run.status,
+          conclusion: run.conclusion,
+          app: run.app?.slug,
+        })),
+      );
+    },
+
+    jobLogTail: async (token, jobId, maxChars) => {
+      const what = "reading the job's log";
+      // GitHub answers with a redirect to a signed URL of the log's storage. The redirect is
+      // followed by hand, without the token, so the token never leaves the API's origin.
+      const logsUrl = `${settings.apiUrl}${repoPath}/actions/jobs/${String(jobId)}/logs`;
+      let response: Response;
+      try {
+        response = await fetchImpl(logsUrl, {
+          headers: {
+            accept: "application/vnd.github+json",
+            "x-github-api-version": "2022-11-28",
+            "user-agent": "ai-organization",
+            authorization: bearer(token),
+          },
+          redirect: "manual",
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        const location = response.headers.get("location");
+        if (response.status >= 300 && response.status < 400 && location !== null) {
+          await response.body?.cancel();
+          response = await fetchImpl(new URL(location, logsUrl), {
+            headers: { "user-agent": "ai-organization" },
+            redirect: "error",
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          });
+        }
+      } catch (cause) {
+        return err(`${what}: ${cause instanceof Error ? cause.message : String(cause)}`);
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return err(`${what}: HTTP ${String(response.status)}`);
+      }
+      const tail = await streamTail(response, maxChars * 4).catch(() => undefined);
+      if (tail === undefined) return err(`${what}: the log could not be read`);
+      return ok(tail.toString("utf8").slice(-maxChars));
+    },
+  };
+};

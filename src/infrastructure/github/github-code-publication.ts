@@ -1,0 +1,180 @@
+import type {
+  AutoMergeOutcome,
+  ChecksReport,
+  CheckOutcome,
+  CodePublication,
+  PublicationRefused,
+  TaskWork,
+} from "../../application/code-publication.js";
+import { err, ok, type Result } from "../../domain/result.js";
+import { findInPushedLog, findInText, type ForbiddenContent } from "../code/published-content.js";
+import {
+  taskBranch,
+  type CommitAuthor,
+  type TaskWorktrees,
+  type WorktreeReader,
+} from "../code/task-worktrees.js";
+import type { CheckRun, GitHubRepositoryApi } from "./github-api.js";
+
+export interface GitHubCodePublicationOptions {
+  readonly worktrees: TaskWorktrees;
+  readonly github: GitHubRepositoryApi;
+  /** The running run of the agent on the task that has the task's worktree lent to it. */
+  readonly readerOf: (work: TaskWork) => WorktreeReader | undefined;
+  readonly author: CommitAuthor;
+  /** The branch pull requests target (the code repository's branch). */
+  readonly baseBranch: string;
+  /** Whether pushes go over https (then they carry an installation token). */
+  readonly pushesOverHttps: boolean;
+  /** Reads what must not be published, each time (the term list may change). */
+  readonly forbiddenContent: () => Promise<Result<ForbiddenContent, string>>;
+  /** How long one call waits for the checks of the pushed commit to finish, and how often it looks. */
+  readonly checksWaitMs: number;
+  readonly checksPollMs: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+}
+
+/** Log lines given back per failed Actions job, and how many jobs' logs at most. */
+export const LOG_TAIL_CHARS = 6000;
+export const LOGGED_JOBS_MAX = 3;
+
+const PASSING = new Set(["success", "neutral", "skipped"]);
+
+/** Pending until every check run exists and completed; then failure if any did not pass. */
+export const summarizeChecks = (runs: readonly CheckRun[]): ChecksReport["state"] => {
+  if (runs.length === 0 || runs.some((run) => run.status !== "completed")) return "pending";
+  return runs.every((run) => run.conclusion !== null && PASSING.has(run.conclusion))
+    ? "success"
+    : "failure";
+};
+
+const githubFailed = (reason: string) => err({ kind: "github-failed", reason } as const);
+
+/**
+ * Publishes a task's code changes through the Organization's GitHub App (ADR 0007). The App's
+ * tokens stay in the server: one is issued for each operation and used only here. What the agent
+ * gets back from GitHub is limited to its pull request's number and URL and the checks of the
+ * commit the server pushed, with the logs of the failed Actions jobs.
+ */
+export const gitHubCodePublication = (options: GitHubCodePublicationOptions): CodePublication => {
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  const now = options.now ?? Date.now;
+
+  const forbidden = async (): Promise<Result<ForbiddenContent, PublicationRefused>> => {
+    const read = await options.forbiddenContent();
+    return read.ok ? read : err({ kind: "content-check-unavailable", reason: read.error });
+  };
+
+  return {
+    commit: async (work, message, replaceUnpushed) => {
+      const reader = options.readerOf(work);
+      if (reader === undefined) return err({ kind: "run-not-found" });
+      const made = await options.worktrees.commit(
+        work.taskId,
+        reader,
+        message,
+        options.author,
+        replaceUnpushed,
+      );
+      return made.ok ? made : err(made.error);
+    },
+
+    push: async (work) => {
+      const content = await forbidden();
+      if (!content.ok) return content;
+      const changes = await options.worktrees.changesToPush(work.taskId);
+      if (!changes.ok) return err(changes.error);
+      const findings = findInPushedLog(changes.value.log, content.value);
+      if (findings.length > 0) return err({ kind: "content-refused", findings });
+      let authorization: string | undefined;
+      if (options.pushesOverHttps) {
+        const token = await options.github.issueToken();
+        if (!token.ok) return githubFailed(token.error);
+        authorization = `Basic ${Buffer.from(`x-access-token:${token.value}`).toString("base64")}`;
+      }
+      const pushed = await options.worktrees.push(work.taskId, changes.value.head, authorization);
+      return pushed.ok ? pushed : err(pushed.error);
+    },
+
+    openPullRequest: async (work, request) => {
+      if ((await options.worktrees.pushedCommit(work.taskId)) === undefined)
+        return err({ kind: "not-pushed" });
+      const content = await forbidden();
+      if (!content.ok) return content;
+      const findings = [
+        ...findInText(request.title, "pull request title", content.value),
+        ...findInText(request.body, "pull request body", content.value),
+      ];
+      if (findings.length > 0) return err({ kind: "content-refused", findings });
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      const branch = taskBranch(work.taskId);
+      const existing = await options.github.findOpenPullRequest(token.value, branch);
+      if (!existing.ok) return githubFailed(existing.error);
+      let pullRequest = existing.value;
+      const created = pullRequest === undefined;
+      if (pullRequest === undefined) {
+        const opened = await options.github.createPullRequest(token.value, {
+          title: request.title,
+          body: request.body,
+          head: branch,
+          base: options.baseBranch,
+          draft: request.draft,
+        });
+        if (!opened.ok) return githubFailed(opened.error);
+        pullRequest = opened.value;
+      }
+      let autoMerge: AutoMergeOutcome = { kind: "not-requested" };
+      if (request.autoMerge) {
+        const enabled = await options.github.enableAutoMerge(token.value, pullRequest);
+        autoMerge = enabled.ok ? { kind: "enabled" } : { kind: "failed", reason: enabled.error };
+      }
+      return ok({ number: pullRequest.number, url: pullRequest.url, created, autoMerge });
+    },
+
+    readChecks: async (work, stop) => {
+      // A function, so each call reads the signal again after the awaits in between.
+      const callerLeft = (): boolean => stop?.aborted === true;
+      const commit = await options.worktrees.pushedCommit(work.taskId);
+      if (commit === undefined) return err({ kind: "not-pushed" });
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      const deadline = now() + options.checksWaitMs;
+      let runs: readonly CheckRun[];
+      for (;;) {
+        const listed = await options.github.checkRuns(token.value, commit);
+        if (!listed.ok) return githubFailed(listed.error);
+        runs = listed.value;
+        if (summarizeChecks(runs) !== "pending" || now() + options.checksPollMs > deadline) break;
+        if (callerLeft()) break;
+        await sleep(options.checksPollMs);
+        if (callerLeft()) break;
+      }
+      const state = summarizeChecks(runs);
+      const failedJobs = new Set(
+        runs
+          .filter(
+            (run) =>
+              run.app === "github-actions" &&
+              run.status === "completed" &&
+              !PASSING.has(run.conclusion ?? ""),
+          )
+          .slice(0, LOGGED_JOBS_MAX)
+          .map((run) => run.id),
+      );
+      const checks: CheckOutcome[] = [];
+      for (const run of runs) {
+        const outcome = { name: run.name, status: run.status, conclusion: run.conclusion };
+        if (!failedJobs.has(run.id)) {
+          checks.push(outcome);
+          continue;
+        }
+        const log = await options.github.jobLogTail(token.value, run.id, LOG_TAIL_CHARS);
+        checks.push({ ...outcome, logTail: log.ok ? log.value : `(${log.error})` });
+      }
+      return ok({ commit, state, checks });
+    },
+  };
+};
