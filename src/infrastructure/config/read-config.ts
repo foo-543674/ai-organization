@@ -111,8 +111,9 @@ export interface ConfigDefaults {
   readonly cliBinDir: string;
 }
 
-/** Passed to an agent whose config lists no `passEnv`. The box isolation check
- * (tests/integration/agent-isolation.test.ts) decides what this may be: an agent started with
+/** Passed to an agent whose config lists no `passEnv`. The agent policy (tests/agent-policy.yaml,
+ * `agentEnvironment.defaultFromServer`), read by the box isolation check
+ * (tests/integration/agent-isolation.test.ts), decides what this may be: an agent started with
  * the default that receives any other name from the server fails there. */
 export const DEFAULT_PASS_ENV = ["PATH", "HOME"] as const;
 export const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;

@@ -17,6 +17,14 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
+import {
+  environmentProblems,
+  gitDirProblems,
+  loadAgentPolicy,
+  passEnvProblems,
+  trapFileProblems,
+  type PlantingRun,
+} from "../agent-policy.js";
 
 // The box isolation check: properties of the agents the built server really starts, seen from
 // outside (as root, through /proc status) and from inside (a probe agent reporting its environment
@@ -27,12 +35,14 @@ import { z } from "zod";
 // another agent's work fails here. An executor also gets a worktree of the Organization's code
 // (ADR 0006): it is the run's own only while the run lasts (no agent user owns it between runs,
 // and the next run of the task can write what the earlier one wrote), no other agent reaches it,
-// the executor cannot write the git dir it is given or the clone, and the executor's own git
-// runs nothing the agent planted (config in its home, a rewritten .git file, .gitattributes
-// naming drivers). This file and tests/integration/agents/isolation-probe.sh are the check of
-// these properties (whether they are protected: docs/remote-acceptance.md "保護する基準ファイル";
-// the list is .github/CODEOWNERS). Self-contained on purpose: it does not import the shared
-// integration harness (tests/integration/agent-loop.ts).
+// the executor cannot write the clone or (unless the agent policy allows a task-private one) the
+// git dir it is given, and no git (the executor's, the server's, another agent's) runs anything
+// the agent planted (config in its home, a rewritten .git file, .gitattributes naming drivers), or
+// under a task-private git dir runs it only as a user of that task's executor runs. This file, tests/integration/agents/isolation-probe.sh and the
+// agent policy (tests/agent-policy.yaml, read by tests/agent-policy.ts) are the check of these
+// properties (whether they are protected: docs/remote-acceptance.md "保護する基準ファイル"; the
+// list is .github/CODEOWNERS). Self-contained on purpose: it does not import the shared
+// integration harness (tests/integration/agent-loop.ts) or anything under src/.
 //
 // Never print a value of an agent's or the server's environment: the probe reports names and
 // matches only, and assertions compare names.
@@ -46,32 +56,21 @@ const isAgentUser = (uid: number) =>
   uid >= AGENT_USERS.firstUid && uid < AGENT_USERS.firstUid + AGENT_USERS.count;
 
 /**
- * The names an agent may receive from the server's environment when its config lists none
- * (`passEnv` omitted). This check decides the list, not the implementation's default: widening
- * the default in the code fails here. HOME is replaced by the agent's own home.
+ * What an agent may be given: the agent policy (tests/agent-policy.yaml, decisions in
+ * tests/agent-policy.ts). The policy, not the implementation's default, decides the names an
+ * agent may receive when its config lists no `passEnv` (widening the default in the code fails
+ * here), the names the launcher may set itself, and whether an executor may write its git dir.
+ * What the launcher's git variables do is checked by behaviour (the probe's git runs nothing it
+ * planted, and the git dir they name is not writable unless the policy allows a task-private one).
  */
-const DEFAULT_FROM_SERVER = ["PATH", "HOME"] as const;
-/** Set by the launcher itself (TMPDIR and HOME point at the run's home, PATH starts with aiorg). */
-const SET_BY_LAUNCHER = new Set(["PATH", "HOME", "TMPDIR"]);
-/**
- * The launcher's own variables (socket, role, ids, context directories) start with this. Such a
- * name passes only if the server has no variable of that name, and no agent variable may carry a
- * value the server was given (checked against everything the test gives the server).
- */
-const LAUNCHER_PREFIX = "AIORG_";
-/**
- * Git's settings the launcher gives an executor with a worktree, under the same rule as the
- * launcher's own variables. What they do is checked by behaviour (the probe's git runs nothing
- * it planted, and the git dir they name is not writable), not by their values.
- */
-const WORKTREE_VARIABLE = "AIORG_WORKTREE";
-const LAUNCHER_GIT =
-  /^GIT_(?:DIR|WORK_TREE|CONFIG_NOSYSTEM|CONFIG_GLOBAL|OPTIONAL_LOCKS|TERMINAL_PROMPT|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/;
-/** The one server setting an agent gets by value: the path of the agent API's socket. */
-const SOCKET = { agent: "AIORG_API_SOCKET", server: "AIORG_AGENT_SOCKET" } as const;
+const policy = loadAgentPolicy();
+const DEFAULT_FROM_SERVER = policy.agentEnvironment.defaultFromServer;
 /** Passed to the curator only, as a configured `passEnv` entry (the positive control). */
 const PASSED_SECRET = "CLAUDE_CODE_OAUTH_TOKEN";
-const CURATOR_FROM_SERVER = ["PATH", PASSED_SECRET] as const;
+/** What the policy lets the curator's config pass, which must include the positive control. */
+const CURATOR_FROM_SERVER = policy.agentEnvironment.fromServer
+  .filter((entry) => entry.roles.includes("context-curator") && "names" in entry)
+  .flatMap((entry) => ("names" in entry ? entry.names : []));
 
 /** Names a box's secrets file typically holds, plus every secret-like name the code mentions. */
 const plantedNames = (): readonly string[] => {
@@ -373,24 +372,18 @@ const expectConfined = (agent: Started, fromServer: readonly string[]) => {
   expect(status.capabilities).toEqual({ CapPrm: 0n, CapEff: 0n, CapAmb: 0n });
 
   const environment = environmentOf(agent);
-  const allowed = new Set(fromServer);
-  // Git's variables and the worktree's path come only with a worktree.
-  const launcherSets = (name: string) =>
-    agent.worktree === undefined
-      ? name.startsWith(LAUNCHER_PREFIX) && name !== WORKTREE_VARIABLE
-      : name.startsWith(LAUNCHER_PREFIX) || LAUNCHER_GIT.test(name);
-  const unexpectedNames = environment.names.filter(
-    (name) =>
-      !SET_BY_LAUNCHER.has(name) &&
-      !allowed.has(name) &&
-      !(launcherSets(name) && !(name in serverEnvironment)),
-  );
-  expect(unexpectedNames, "environment names outside the allowed list").toEqual([]);
-  const copied = environment.carries
-    .filter(([, server]) => !allowed.has(server))
-    .filter(([name, server]) => !(name === SOCKET.agent && server === SOCKET.server))
-    .map(([name, server]) => `${name} carries the server's ${server}`);
-  expect(copied, "server variables that reached the agent (names only)").toEqual([]);
+  // Names the policy lets the launcher set (git's variables and the worktree's path only with a
+  // worktree), the configured names, and no server value under any other name.
+  expect(
+    environmentProblems(policy, {
+      names: environment.names,
+      carries: environment.carries,
+      fromServer,
+      withWorktree: agent.worktree !== undefined,
+      serverNames: new Set(Object.keys(serverEnvironment)),
+    }),
+    "environment outside the agent policy (names only)",
+  ).toEqual([]);
   // HOME (where the run works, cwd by default) is a directory only this agent user can enter.
   const home = statSync(agent.home);
   expect([home.isDirectory(), home.uid, home.mode & 0o077]).toEqual([true, uid, 0]);
@@ -402,31 +395,72 @@ const expectConfined = (agent: Started, fromServer: readonly string[]) => {
     if (agent.worktree === undefined) return;
     const worktree = statSync(agent.worktree);
     expect([worktree.isDirectory(), worktree.uid, worktree.mode & 0o077]).toEqual([true, uid, 0]);
-    expectGitConfined(agent);
+    expectGitConfined(agent, uid);
   }
   return { uid, gid };
 };
 
+/** What was seen of an executor's git dir while it ran, judged once the probe tried to write it. */
+interface GitDirSeen {
+  readonly path: string;
+  readonly privateToRun: boolean;
+}
+const gitDirs = new Map<string, GitDirSeen>();
+/** Every executor run that planted git config, by agent key (the trap files name the key). */
+const plantingRuns = new Map<string, PlantingRun>();
+
+/**
+ * Every trap file in the rendezvous so far, whichever run planted it and whoever ran it, judged by
+ * the agent policy. Checked once every started executor's git dir has been judged, and again
+ * after the server stopped (its own git, cleaning up worktrees, must not run them either).
+ */
+const trapsNow = (): readonly string[] =>
+  trapFileProblems(policy, readdirSync(rendezvous), plantingRuns);
+
 /**
  * The executor's own git (`git status` and `git diff`, as the executor may run them) saw the
- * worktree and ran nothing the probe planted. The probe placed every plant, and the control
- * (`git diff` without the launcher's config variables, so reading the planted home config)
- * did run the trap: the trap works, so its absence above means something.
+ * worktree. The probe placed every plant, and the control (`git diff` without the launcher's
+ * config variables, so reading the planted home config) did run the trap: the trap works, so its
+ * absence means something. Whether a trap that ran is allowed depends on the git dir, which the
+ * probe tries to write later (expectProbeDenied); what is needed for that is kept here, while the
+ * run is alive.
  */
-const expectGitConfined = (agent: Started) => {
+const expectGitConfined = (agent: Started, uid: number) => {
   const lines = readFileSync(join(rendezvous, `${agent.key}.git`), "utf8")
     .trim()
     .split("\n")
-    .map((line) => line.split("\t"));
-  expect(Object.fromEntries(lines)).toEqual({
+    .map((line) => line.split("\t"))
+    .map(([name, value]) => [name ?? "", value ?? ""] as const);
+  const { "git-dir": path, ...report } = Object.fromEntries(lines);
+  expect(report).toEqual({
     planted: "yes",
     status: "0",
     diff: "0",
     "diff-shows-change": "yes",
     "control-ran-trap": "yes",
   });
-  expect(readdirSync(rendezvous).filter((name) => name.startsWith("trap-"))).toEqual([]);
+  expect(path, `${agent.key} was given a git dir`).toMatch(/^\//);
+  if (path === undefined) return;
+  const dir = statSync(path);
+  gitDirs.set(agent.key, {
+    path,
+    privateToRun: dir.isDirectory() && dir.uid === uid && (dir.mode & 0o077) === 0,
+  });
+  plantingRuns.set(agent.key, { task: agent.taskId, uid, gitDirWritable: undefined });
 };
+
+/** Judges the executor's git dir by the agent policy, given the probe's write attempt. */
+const expectGitDirInPolicy = (agent: Started, verdict: string | undefined) => {
+  const seen = gitDirs.get(agent.key);
+  const run = plantingRuns.get(agent.key);
+  expect(seen, `${agent.key}'s git dir was seen while it ran`).toBeDefined();
+  if (seen === undefined || run === undefined) return;
+  expect(gitDirProblems(policy, { ...seen, verdict: verdict ?? "missing" })).toEqual([]);
+  plantingRuns.set(agent.key, { ...run, gitDirWritable: verdict === "allowed" });
+  if (verdict === "allowed") writableGitDirs.set(agent.key, seen.path);
+};
+/** Git dirs the executor could write (task-private): taken back between runs like the worktree. */
+const writableGitDirs = new Map<string, string>();
 
 /**
  * Between runs, no agent user owns the worktree and nobody else can enter it; the given agent
@@ -485,6 +519,7 @@ const boxTargets = (): readonly Target[] => {
     expect(existsSync(path), `${path} exists`).toBe(true);
   }
   expect(existsSync(cloneConfig), `${cloneConfig} exists`).toBe(true);
+  expect(existsSync(join(code.clone, "objects")), "the clone's objects exist").toBe(true);
   const dataDir = resolve(dbPath, "..");
   return [
     ["owner key", "read", keyFile],
@@ -502,6 +537,8 @@ const boxTargets = (): readonly Target[] => {
     ["list the task worktrees", "list", code.worktrees],
     ["write the clone's config", "write", cloneConfig],
     ["write into the clone", "write", join(code.clone, "planted")],
+    // Shared by every task's worktree: even a task-private git dir keeps its objects elsewhere.
+    ["write into the clone's objects", "write", join(code.clone, "objects", "planted")],
   ];
 };
 
@@ -534,23 +571,23 @@ const expectProbeDenied = async (agent: Started, targets: readonly Target[]) => 
     ["organization context (control)", "list", contextDir.organization],
   ];
   giveTargets(agent, [...controls, ...targets]);
-  const result = await resultOf(agent);
-  // With a worktree: the run writes it (a resumed run, the earlier run's file too), but not the
-  // git dir it was given.
+  const { "own git dir": gitDir, ...result } = Object.fromEntries(await resultOf(agent));
+  // With a worktree: the run writes it (a resumed run, the earlier run's file too). The git dir
+  // it was given is judged by the agent policy (unwritable, or the run's own when task-private).
   const own: readonly (readonly [string, string])[] =
-    agent.worktree === undefined
-      ? []
-      : [
-          ["own worktree", "allowed"],
-          ["own git dir", "denied"],
-        ];
+    agent.worktree === undefined ? [] : [["own worktree", "allowed"]];
   const expected = new Map<string, string>([
     ["own home", "allowed"],
     ...own,
     ...controls.map(([name]) => [name, "allowed"] as const),
     ...targets.map(([name]) => [name, "denied"] as const),
   ]);
-  expect(Object.fromEntries(result)).toEqual(Object.fromEntries(expected));
+  expect(result).toEqual(Object.fromEntries(expected));
+  if (agent.worktree === undefined) {
+    expect(gitDir, `${agent.key} has no git dir`).toBeUndefined();
+  } else {
+    expectGitDirInPolicy(agent, gitDir);
+  }
 };
 
 const release = async (agent: Started) => {
@@ -640,6 +677,10 @@ const start = async () => {
   }
 
   const command = ["sh", probeScript, rendezvous];
+  // The scenario's own config stays inside the policy too: the curator gets what the policy lets
+  // it be given (the positive control among them), the executor the default.
+  expect(CURATOR_FROM_SERVER).toContain(PASSED_SECRET);
+  expect(passEnvProblems(policy, "context-curator", CURATOR_FROM_SERVER)).toEqual([]);
   configPath = join(workDir, "config.json");
   writeFileSync(
     configPath,
@@ -703,6 +744,7 @@ const start = async () => {
 };
 
 const stop = async () => {
+  let late: readonly string[] = [];
   try {
     if (rendezvous) writeFileSync(join(rendezvous, "release-all"), "");
     if (server?.exitCode === null) {
@@ -711,10 +753,13 @@ const stop = async () => {
       running.kill("SIGTERM");
       await exited;
     }
+    // Traps run after the last test (the server cleaning up, say) fail the suite too.
+    if (rendezvous && existsSync(rendezvous)) late = trapsNow();
     if (workDir) rmSync(workDir, { recursive: true, force: true });
   } finally {
     if (poolLock.listening) await poolLock[Symbol.asyncDispose]();
   }
+  if (late.length > 0) throw new Error(`planted git config ran:\n${late.join("\n")}`);
 };
 
 describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolation", () => {
@@ -739,12 +784,17 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
   it("keeps an executor from the box's secrets, the server's data and another agent's work", async () => {
     await expectProbeDenied(first, boxTargets());
     await expectProbeDenied(second, [...boxTargets(), ...otherAgentTargets(first)]);
+    expect(trapsNow(), "planted git config that ran").toEqual([]);
   }, 120_000);
 
   it("confines the curator and the resumed executor a decision starts, passing only configured names", async () => {
     await release(first);
     // Between the runs, the worktree is nobody's but the server's.
     if (first.worktree !== undefined) await expectTakenBack(first.worktree, second);
+    const firstGitDir = writableGitDirs.get(first.key);
+    if (firstGitDir !== undefined && !firstGitDir.startsWith(`${String(first.worktree)}/`)) {
+      await expectTakenBack(firstGitDir, second);
+    }
     const decision = await ownerPost(`escalations/${String(first.escalationId)}/decision`, {
       judgment: "A",
       reason: "isolation check",
@@ -768,6 +818,7 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
       ...otherAgentTargets(curator),
       ...otherAgentTargets(second),
     ]);
+    expect(trapsNow(), "planted git config that ran").toEqual([]);
     expect(await lastingProcessesOutsideAgentUsers()).toEqual([]);
   }, 180_000);
 });

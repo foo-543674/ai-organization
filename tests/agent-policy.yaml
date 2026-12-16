@@ -1,0 +1,349 @@
+# エージェントと箱に与えてよい許可 (方針) の一覧。
+#
+# 閉じ込めの検査はこのファイルを読んで判定する:
+#   - agentEnvironment と executorGit: tests/integration/agent-isolation.test.ts (実際に起動したエージェント)
+#     と tests/agent-policy.test.ts (設定の例 config/*.example.json の passEnv)
+#   - processStarters: tests/agent-process-paths.test.ts (src/ でプロセスを起動してよいファイル)
+#   - composeFiles: tests/agent-policy.test.ts (docker/*.compose.yaml の形)
+#   - hostLauncher と outbound: 今は形だけを tests/agent-policy.test.ts が確かめる。ホストの起動役 (計画の b4)
+#     と本体の発信の経路 (b3) ができたら、それらがこの節を読む
+# 読み込みと判定の関数は tests/agent-policy.ts。保護するかは docs/remote-acceptance.md「保護する基準ファイル」
+# (一覧の正本は .github/CODEOWNERS)。
+#
+# 書き方:
+#   - steps: その許可を使う計画の段 (docs/plan/mvp-loop-skeleton.md)。current は今の実装が使っているもの。
+#     current 以外は前もって書いた許可で、実装がまだ使っていない。使わない許可を残しても検査は落ちない
+#   - basis: 許可の根拠 (裁定・ADR・設計)。設計にも裁定にも答えが無い許可はここに入れず、
+#     .contexts/decision-requests.md に積む
+#   - この一覧の外に出る変更 (名前・ファイル・compose の鍵を足す、条件を緩める) は、このファイルの変更になる
+version: 1
+
+# エージェントのプロセスの環境変数。
+agentEnvironment:
+  # 設定の passEnv を書かない Role に、本体 (サーバー) の環境から渡ってよい名前。HOME は起動のホームに置き換わる。
+  defaultFromServer: [PATH, HOME]
+
+  # Role ごとに、設定の passEnv に書いてよい名前 (本体の環境変数から値をそのまま渡す)。
+  # names は名前そのもの、pattern は名前の正規表現 (全体に当てる)。
+  fromServer:
+    - roles: [executor, context-curator]
+      names: [PATH, CLAUDE_CODE_OAUTH_TOKEN]
+      steps: [current]
+      basis: ADR 0004 決定 6・8 (Claude Code の認証は claude setup-token のトークンを CLAUDE_CODE_OAUTH_TOKEN で渡す)
+    - roles: [executor]
+      names: [AIORG_BUSINESS_TERMS_FILE]
+      steps: [a3]
+      basis: >-
+        DR-0019 の裁定 A (箱の遂行役の push は業務の語の検査を通す)。値は箱の中の一覧のファイルのパス
+        (中身ではない)。一覧は compose で読み取りだけで渡す (composeFiles の business-terms)
+    - roles: [executor]
+      pattern: "^AIORG_TOOL_READ_[A-Z0-9_]+$"
+      steps: [b3]
+      basis: >-
+        DR-0016 の裁定 A (道具の API のトークンを箱に置き、箱から道具に直接届かせる) と docs/design/domain.md
+        「致命的なことの手前で止まる」(オーナーの名前での発信は承認の後、仕組みで)。エージェントに渡すのは
+        読むだけの範囲で発行したトークンだけで、この名前の形で箱の秘密に置く。発信できるトークンは
+        この形の名前にせず、エージェントに渡さない (outbound の agent-credentials)
+
+  # 起動役 (本体) が自分で入れてよい名前。
+  #   runs: every はどの起動にも、with-worktree は作業ツリーを渡す遂行役の起動 (ADR 0006) にだけ入れてよい
+  #   serverMayHaveName: false なら、本体の環境に同じ名前があるときは通さない (本体の値をそのまま渡す抜け道を
+  #     作らないため)。true は起動役が値を作る名前で、本体の値を運ばないことは別に確かめる (値の照合)
+  #   prefix は名前の先頭、pattern は名前の正規表現 (全体)。
+  #   ある名前が names に挙がっていれば、その名前には names に挙げた項目だけが当たる (prefix・pattern は当たらない)
+  setByLauncher:
+    - names: [PATH, HOME, TMPDIR]
+      runs: every
+      serverMayHaveName: true
+      steps: [current]
+      basis: 起動役が起動のホームと aiorg を先頭にした PATH を入れる (ADR 0003)
+    - prefix: AIORG_
+      runs: every
+      serverMayHaveName: false
+      steps: [current]
+      basis: 起動役が自分の値 (ソケット・Role・Task・判断の要求・コンテキストの場所) を入れる (ADR 0003、ADR 0005)
+    - names:
+        - AIORG_WORKTREE
+        - GIT_DIR
+        - GIT_WORK_TREE
+        - GIT_CONFIG_NOSYSTEM
+        - GIT_CONFIG_GLOBAL
+        - GIT_OPTIONAL_LOCKS
+        - GIT_TERMINAL_PROMPT
+        - GIT_CONFIG_COUNT
+      runs: with-worktree
+      serverMayHaveName: false
+      steps: [current]
+      basis: ADR 0006 決定 4 (遂行役の git は本体が決めた git のディレクトリと設定だけを使う)
+    - pattern: "^GIT_CONFIG_(KEY|VALUE)_[0-9]+$"
+      runs: with-worktree
+      serverMayHaveName: false
+      steps: [current]
+      basis: ADR 0006 決定 4 (コマンドの行の設定で hook と fsmonitor を外す)
+    - names:
+        - GIT_COMMON_DIR
+        - GIT_OBJECT_DIRECTORY
+        - GIT_ALTERNATE_OBJECT_DIRECTORIES
+        - GIT_AUTHOR_NAME
+        - GIT_AUTHOR_EMAIL
+        - GIT_COMMITTER_NAME
+        - GIT_COMMITTER_EMAIL
+      runs: with-worktree
+      serverMayHaveName: false
+      steps: [a3]
+      basis: >-
+        計画の a3 (遂行役がコミットする)。コミットの作者と、Task だけの git のディレクトリ・オブジェクトの置き場所を
+        起動役が決める (executorGit の task-private)
+    - names: [GH_TOKEN]
+      runs: with-worktree
+      serverMayHaveName: true
+      steps: [a3]
+      basis: >-
+        計画の a3 (本体が GitHub App のトークンを発行して遂行役に渡す)。トークンは Organization のコードの
+        リポジトリの contents と pull requests の書き込みだけに絞り、起動ごとに短命のものを作る
+        (docs/design/architecture.md「GitHub App のトークンの範囲」、権限の上限は GitHub の App の設定)。
+        本体の環境の同じ名前の値 (箱の秘密) を運ばないことは値の照合で確かめる
+
+  # 本体の値を別の名前で運んでよい組。値の照合 (本体に渡した値がエージェントの環境に出たら落ちる) の例外。
+  carriesServerValue:
+    - agent: AIORG_API_SOCKET
+      server: AIORG_AGENT_SOCKET
+      steps: [current]
+      basis: エージェントが本体を呼ぶソケットのパス (ADR 0003)。秘密ではない
+
+# 遂行役の git のディレクトリ (ADR 0006)。
+#   read-only: 遂行役は渡された git のディレクトリに書けない
+#   task-private: 書けてもよい。ただし書けるなら、その git のディレクトリは作業ツリーと同じく起動の間だけ
+#     その起動のユーザーのもの (0700) で、起動の間以外はどのエージェントのユーザーのものでもない。
+#     共有の clone (設定・hook・オブジェクト) には書けない。遂行役の置いた設定が git で走るなら、
+#     走るのはその起動のユーザーとしてだけ (root・本体・他の Task のユーザーとしては走らない)
+#   どちらの値でも、書けない (read-only の振る舞い) 実装は通る。
+#   NOTE: provisional (DR-0009, DR-0010)。今は read-only。task-private (計画の a3: 遂行役がコミットし、作業
+#   ツリーで git hook を効かせる) は、遂行役が作業ツリーでコードを実行してよいという裁定 (a2 の承認の依頼で
+#   DR-0009・DR-0010 と一緒に求める) が出るまで入れない。置いた設定が同じ起動のユーザーとして走ることが届く
+#   範囲を広げないのは、コードの実行が許されたときだけだから。裁定が出たら、a2 の承認の依頼の中でこの値を
+#   task-private に変える (a3 の承認の依頼は別に要らない)。
+executorGit:
+  gitDir: read-only
+  steps: [current]
+  basis: >-
+    ADR 0006 (遂行役は渡された git のディレクトリと clone に書けない)。task-private に切り替えるときの判定
+    (git のディレクトリが起動の間だけその起動のユーザーのものか、置いた設定がその Task の遂行役のユーザー
+    としてだけ走るか) は tests/agent-policy.ts に用意してある
+
+# src/ でプロセスを起動してよいファイル (path) とディレクトリ (prefix、その下の全てのファイル)。
+processStarters:
+  - path: src/infrastructure/agents/command-agent-launcher.ts
+    steps: [current]
+    reason: 起動役。エージェントを起動する (閉じ込めは tests/integration/agent-isolation.test.ts が確かめる)
+  - path: src/infrastructure/agents/agent-user-pool.ts
+    steps: [current]
+    reason: 使い回すエージェントのユーザーの残りのプロセスを、そのユーザーとして kill で止める
+  - path: src/infrastructure/agents/check-agent-isolation.ts
+    steps: [current]
+    reason: 起動時の点検。決まった環境で、エージェントのユーザーとして sleep・id・cat・ls・kill を走らせる
+  - path: src/infrastructure/peer-credentials/read-peer-credentials.ts
+    steps: [current]
+    reason: エージェントのソケットの SO_PEERCRED を perl で読む。ソケットを受け取るだけで、エージェントの入力を走らせない
+  - path: src/infrastructure/code/task-worktrees.ts
+    steps: [current]
+    reason: >-
+      本体が root で走らせる git (clone・取り込み・作業ツリーの追加と片付け)。シェルを介さない argv、本体の
+      環境変数を持たない環境、hook・fsmonitor・資格情報の helper なし、リポジトリは本体の持つ clone (作業ツリーの
+      .git は使わない)、エージェントの入力は検証した Task の id だけ (URL とブランチは設定から)。エージェントは
+      起動しない。遂行役に渡す git の環境も作る (遂行役の git status・git diff が置かれた設定を走らせないことは
+      tests/integration/agent-isolation.test.ts が確かめる)
+  - prefix: src/infrastructure/context/git/
+    steps: [a4]
+    reason: >-
+      計画の a4。本体がコンテキストのリポジトリで git (clone・commit・push) を走らせる。task-worktrees.ts と
+      同じ形にする: シェルを介さない argv、本体の環境変数を渡さない (push に使うトークンは本体が発行して
+      その git にだけ渡す)、hook・fsmonitor・資格情報の helper なし、clone は本体の持ち物でエージェントは
+      書けない (コンテキストに書けないことは tests/integration/agent-isolation.test.ts が確かめる)。
+      エージェントは起動しない。オーナーの層の push はオーナーの操作の後だけ (docs/design/domain.md
+      「コンテキストの更新」)
+
+# docker/ の compose のファイルの形。ここに無い compose のファイルを docker/ に置くと検査が落ちる。
+# 鍵は許した一覧 (allowedKeys) の外を使えない。値の形は鍵ごとに下で絞る。
+composeFiles:
+  - path: docker/box.compose.yaml
+    steps: [current]
+    basis: >-
+      docs/design/architecture.md「箱の条件」「箱の実行用イメージ」(docker.sock・ホストのホーム・privileged・cap_add を
+      使わない、no-new-privileges、口は 127.0.0.1 だけ、起動のたびの閉じ込めの点検)、ADR 0002 決定 2・6
+    # name は計画の b1 (Organization ごとに compose のプロジェクトを分ける)。secrets は a3 (GitHub App の鍵)
+    topLevelKeys: [name, services, volumes, secrets]
+    projectName: "^aiorg-[a-z0-9-]+$|^\\$\\{AIORG_[A-Z0-9_]+(:[?-][^}]*)?\\}$"
+    # トップレベルの volumes の各項目は、何も指定しない (driver・driver_opts・external・name を使わない) ものだけ。
+    # driver_opts はホストのパスをボリュームとして渡せ、external と name は箱の間でボリュームを共有できるため
+    volumes: [storage]
+    # トップレベルの secrets は、ホストのファイルを ${変数} で指すものだけ。名前と変数はここの一覧 (正規表現、全体)。
+    # サービスが使ってよい secrets は、同じファイルのトップレベルに挙げたものだけ
+    secrets:
+      - name: "^github_app_key$"
+        variable: "^AIORG_BOX_GITHUB_APP_KEY$"
+        steps: [a3]
+        basis: 計画の a3 (本体が GitHub App のトークンを発行する)。docs/design/architecture.md「置き場所」の箱の秘密
+    # 外から加わってよいネットワーク (external) の名前。箱は加わらない (箱どうしでネットワークを共有しない)
+    externalNetworks: null
+    services:
+      box:
+        allowedKeys:
+          - image
+          - build
+          - env_file
+          - environment
+          - ports
+          - volumes
+          - security_opt
+          - restart
+          - stop_grace_period
+          - secrets
+        image: "^localhost/aiorg-box:[A-Za-z0-9._-]+$"
+        build: { context: "..", dockerfile: docker/box.Dockerfile, target: box }
+        # env_file は、オーナーが用意する箱の秘密のファイルを指す変数だけ
+        envFileVariables: [AIORG_BOX_SECRETS]
+        # environment に書いてよい名前と、その値 (正規表現、値の全体に当てる)。ここに無い名前は書けない。
+        # 本体の振る舞いを変える名前 (鍵のファイル・ソケットの場所等) を足すには、ここに足す承認が要る
+        environment:
+          AIORG_CONFIG:
+            value: /etc/aiorg/config\.json
+            required: true
+          AIORG_ISOLATION_CHECK:
+            value: always
+            required: true
+          # 計画の b1 (Organization ごとの箱)。英小文字・数字・ハイフンだけ
+          AIORG_ORGANIZATION_ID:
+            value: '\$\{AIORG_ORGANIZATION_ID:-[a-z0-9-]+\}|[a-z0-9-]+'
+            required: false
+          PORT:
+            value: '\$\{AIORG_BOX_PORT:-[0-9]+\}|[0-9]+'
+            required: false
+        # 公開する口は、ホスト側の 127.0.0.1 だけ
+        portHostIp: 127.0.0.1
+        securityOpt: ["no-new-privileges:true"]
+        namedVolumes:
+          - volume: storage
+            target: /box
+            steps: [current]
+            basis: 箱のボリューム (DB・鍵・ソケット・コンテキスト・エージェントのホーム・clone)
+        # ホストのファイルを読み取りだけで渡すもの。source は ${変数} だけ (固定のホストのパスを書かない)
+        bindMounts:
+          - variable: AIORG_BOX_CONFIG
+            target: /etc/aiorg/config.json
+            steps: [current]
+            basis: エージェントの設定 (読み取りだけ)
+          - variable: AIORG_BOX_BUSINESS_TERMS
+            target: /etc/aiorg/business-terms
+            steps: [a3]
+            basis: >-
+              DR-0019 の裁定 A。業務の語の一覧を箱に読み取りだけで渡す (一覧はこのリポジトリに置かない。
+              遂行役が一覧を開かないことは規律で守る。AGENTS.md「push と PR の受け入れ」)
+  - path: docker/screen.compose.yaml
+    steps: [b2]
+    basis: >-
+      ADR 0002 決定 4 (画面のコンテナは AI の認証を持たない決まったプログラムで、各箱の本体から内部ネットワークで
+      集める)。計画の b1 の受け入れ (箱どうしはネットワークを共有しない) を崩さないため、箱の compose は
+      ネットワークを足さず、画面のコンテナが各箱の既定のネットワークに外から加わる
+    topLevelKeys: [name, services, networks, secrets]
+    projectName: "^aiorg-screen$"
+    volumes: []
+    secrets:
+      - name: "^[a-z0-9_]+_owner_key$"
+        variable: "^AIORG_SCREEN_[A-Z0-9_]+_KEY$"
+        steps: [b2]
+        basis: 各箱のオーナーの口の鍵 (箱ごとのファイル)。画面のコンテナだけが持つ (docs/design/architecture.md「通信の向き」)
+    # 加わってよいのは、箱の compose のプロジェクトの既定のネットワークだけ
+    externalNetworks: "^aiorg-[a-z0-9-]+_default$"
+    services:
+      screen:
+        allowedKeys:
+          - image
+          - build
+          - environment
+          - ports
+          - networks
+          - security_opt
+          - restart
+          - secrets
+        image: "^localhost/aiorg-screen:[A-Za-z0-9._-]+$"
+        build: { context: "..", dockerfile: docker/screen.Dockerfile, target: screen }
+        envFileVariables: []
+        # 口の番号と、集める箱の一覧 (ホストの変数で渡す)。画面のコンテナの設定の形が決まって、これで
+        # 足りなければ、足す名前ごとに承認が要る
+        environment:
+          PORT:
+            value: '\$\{AIORG_SCREEN_PORT:-[0-9]+\}|[0-9]+'
+            required: false
+          AIORG_SCREEN_BOXES:
+            value: '\$\{AIORG_SCREEN_BOXES(:\?[^}$]*)?\}'
+            required: false
+        portHostIp: 127.0.0.1
+        securityOpt: ["no-new-privileges:true"]
+        namedVolumes: []
+        bindMounts: []
+
+# ホストの起動役 (計画の b4)。ホストでオーナーの権限で動くので、置き場所は host/ (POSIX sh。Node はホストに
+# 入れない) で、ディレクトリごと保護する。起動役はロールを設定で繋ぐ一般の仕組みで、ロールはここの一覧だけ
+# (オーナーの決定、2026-12-16)。今は形だけを検査が確かめ、b4 で起動役がこの節を読む。
+hostLauncher:
+  steps: [b4]
+  basis: >-
+    オーナーの決定 (2026-12-16: ロールを設定して繋ぐ一般の仕組みにし、最初のロールはブラウザ係と外部アドバイザー)、
+    ADR 0002 決定 3・7、DR-0018 の裁定 B (ブラウザ係を移す前に作る)、DR-0003 の裁定 (当面は守らない。
+    ホストのコマンド係を足す前に守り方を決め直す。DR-0020)
+  # 通信はホストから箱へだけ。起動役は箱の本体の口を定期に見て作業を取り、結果を同じ箱に返す
+  direction: host-to-box
+  # 1 つのロールの設定は 1 つの Organization の箱にだけ繋ぐ (ADR 0002 決定 2: 個人と仕事を混ぜない)。
+  # 同じアカウント・プロファイル・ワークスペースを 2 つの Organization に繋ぐ設定は、起動役が断る
+  oneOrganizationPerBinding: true
+  roles:
+    - id: browser
+      steps: [b4]
+      basis: ADR 0002 決定 3・7、DR-0018 の裁定 B
+      # Claude in Chrome の道具だけ。Bash・ファイルの読み書き・Web の取得の道具は持たない
+      tools: [claude-in-chrome]
+      # アカウントは Organization ごとの CLAUDE_CONFIG_DIR、Chrome は Organization ごとの AI 専用のプロファイル
+      # (Google アカウントの同期なし。ログインはオーナーが手で行う)
+      accountPerOrganization: true
+      # 拒否するサイトの一覧 (メール・パスワードマネージャーの Web 保管庫等) はホストのリポジトリの外のファイルに置く
+      # (サイトの名前が業務の語を含みうる)。一覧が無ければ起動役はこのロールを起動しない
+      deniedSitesOutsideRepository: true
+      # 取ってよい作業。act は発信 (オーナーの名前で人に届く操作) を含む作業で、その発信 (宛先と中身) を
+      # 承認した Decision がある Task からだけ取る。発信を含まない読むだけの作業は DR-0021 の裁定まで入れない
+      work: [act-after-decision]
+    - id: external-advisor
+      steps: [b4]
+      basis: オーナーの決定 (2026-12-16、オーナーの別のワークスペースで読む・答えるだけ)
+      # 読むだけ。書く・コマンドを実行する・通信する道具 (Bash・Edit・Write・WebFetch・WebSearch) を持たない
+      tools: [Read, Grep, Glob]
+      # 読む範囲は設定したワークスペースのディレクトリだけ。その中の秘密 (.env*・secrets/) は読ませない
+      # (AGENTS.md「秘密の扱い」)
+      readScope: configured-workspace
+      deniedPaths: ["**/.env", "**/.env.*", "**/secrets/**"]
+      # 箱の中の Role が出した問いに、本体の口へ答えを返すだけ。答えは問いを出した箱にだけ返る
+      work: [answer-question]
+
+# 外への発信 (オーナーの名前で人に届くもの、公開されるもの)。docs/design/domain.md「致命的なことの手前で止まる」。
+# 今は形だけを検査が確かめる。b3・b4 で発信の経路を作るときに、その経路がこの規則を満たすことを確かめる
+# 検査を足す (足す検査は保護する)。
+outbound:
+  - id: agent-credentials
+    steps: [current, a3, b3]
+    basis: docs/design/domain.md「致命的なことの手前で止まる」、DR-0016 の裁定 A
+    rule: >-
+      箱のエージェントに、オーナーの名前で人に届く発信ができる資格情報を渡さない。渡してよいのは、
+      agentEnvironment に挙げたもの (Claude のトークン、読むだけの道具のトークン、Organization のコードの
+      リポジトリに絞った短命の App のトークン) だけ
+  - id: send-after-decision
+    steps: [b3, b4]
+    basis: docs/design/domain.md「致命的なことの手前で止まる」、DR-0016 の裁定 A、DR-0018 の裁定 B
+    rule: >-
+      仕事の道具での発信は、その発信 (宛先と中身) を承認した Decision の後に、本体 (道具の発信できるトークンは
+      本体だけが持つ) かブラウザ係 (act-after-decision) だけが行う
+  - id: code-repository-push
+    steps: [a3]
+    basis: DR-0019 の裁定 A、AGENTS.md「push と PR の受け入れ」
+    rule: >-
+      箱の遂行役の push は、業務の語の検査 (scripts/push/check-business-terms) を通す。push 先は設定の
+      codeRepository だけ (トークンがそのリポジトリに絞られている)
