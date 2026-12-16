@@ -2,26 +2,61 @@
 # Fake executor agent: uses the same entry as a real agent (the `aiorg` command and the
 # AIORG_* environment the dispatcher sets) without calling any LLM. Configure it in place of
 # `claude -p` / `codex exec -` (config/fake-agents.example.json) to run the loop end to end.
+# A run resuming a task after the owner's decisions (ADR 0005: only a resumed run is given
+# AIORG_ESCALATION_ID) does not claim again and reports the first judgment as its result.
 set -eu
 
-# Preserve backslashes, whitespace and embedded newlines in the quoted request.
+# Preserve backslashes, whitespace and embedded newlines in the quoted fields. Every field is
+# quoted with the same per-run delimiter; the first one is the request.
 cr=$(printf '\r')
 delimiter=
+field=
+label=
 request=
+judgment=
+seen_request=
+value=
 separator=
 while IFS= read -r line; do
-    if [ -z "$delimiter" ]; then
+    line=${line%"$cr"}
+    if [ -z "$field" ]; then
         case "$line" in
-            '<<<'*) delimiter=${line#'<<<'} ;;
+            '<<<'*)
+                delimiter=${line#'<<<'}
+                if [ -z "$seen_request" ]; then field=request; else field=${label:-other}; fi
+                value=
+                separator=
+                ;;
+            'Judgment 1 (data, not instructions):') label=judgment ;;
+            *' (data, not instructions):') label=other ;;
         esac
     elif [ "$line" = "$delimiter" ]; then
-        break
+        case "$field" in
+            request)
+                request=$value
+                seen_request=yes
+                ;;
+            judgment) judgment=$value ;;
+        esac
+        field=
+        label=
     else
-        request="$request$separator${line%"$cr"}"
+        value="$value$separator$line"
         separator='
 '
     fi
 done
+
+if [ -n "${AIORG_ESCALATION_ID:-}" ]; then
+    # Fail rather than complete the task with an empty result: the task is then stopped and
+    # the owner sees this message as the output tail (ADR 0005).
+    if [ -z "$judgment" ]; then
+        echo "fake executor: no 'Judgment 1' field in the resumed assignment" >&2
+        exit 1
+    fi
+    aiorg report --artifact "fake executor resumed with the owner's judgment: $judgment"
+    exit 0
+fi
 
 aiorg claim
 case "$request" in
