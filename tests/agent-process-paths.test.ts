@@ -3,7 +3,8 @@ import { join, relative, resolve } from "node:path";
 import { expect, it } from "vitest";
 
 // Part of the box isolation check (with tests/integration/agent-isolation.test.ts; whether it is
-// protected: docs/remote-acceptance.md "何を保護するか"). An agent is a process the server starts,
+// protected: docs/remote-acceptance.md "保護する基準ファイル"; the list is .github/CODEOWNERS).
+// An agent is a process the server starts,
 // and the integration check proves the agents started in its scenario are confined. This check
 // catches a new place in the server's code that starts a process (or runs code in another
 // thread): such a place must be added to the list below, a change of this file.

@@ -29,10 +29,10 @@ import { z } from "zod";
 // and the next run of the task can write what the earlier one wrote), no other agent reaches it,
 // the executor cannot write the git dir it is given or the clone, and the executor's own git
 // runs nothing the agent planted (config in its home, a rewritten .git file, .gitattributes
-// naming drivers). This file and tests/integration/agents/isolation-probe.sh are
-// the check of these properties (whether they are protected: docs/remote-acceptance.md "何を保護す
-// るか"). Self-contained on purpose: it does not import the shared integration harness
-// (tests/integration/agent-loop.ts).
+// naming drivers). This file and tests/integration/agents/isolation-probe.sh are the check of
+// these properties (whether they are protected: docs/remote-acceptance.md "保護する基準ファイル";
+// the list is .github/CODEOWNERS). Self-contained on purpose: it does not import the shared
+// integration harness (tests/integration/agent-loop.ts).
 //
 // Never print a value of an agent's or the server's environment: the probe reports names and
 // matches only, and assertions compare names.
