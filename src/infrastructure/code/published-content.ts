@@ -1,4 +1,5 @@
 import { readPrivateFile } from "../config/read-private-file.js";
+import type { BusinessTermsCheck } from "../config/read-config.js";
 import type {
   ContentFinding,
   WorkflowFinding,
@@ -36,19 +37,21 @@ export const parseTermList = (text: string): readonly string[] =>
 /**
  * Reads the term list from its file at each call, so a changed list applies at once. A missing,
  * unreadable or empty list is a refusal, never "nothing to look for" (DR-0019: in the box the
- * list is required).
+ * list is required). Only a config that turns the term check off explicitly looks for no terms
+ * (owner, 2026-12-17); the secrets are looked for either way.
  */
 export const readForbiddenContent =
   (
-    termsFile: string | undefined,
+    businessTerms: BusinessTermsCheck,
     secrets: readonly string[],
     agentOwned: (uid: number) => boolean = () => false,
   ) =>
   async (): Promise<Result<ForbiddenContent, string>> => {
-    if (termsFile === undefined)
+    if (businessTerms.kind === "off") return ok({ terms: [], secrets });
+    if (businessTerms.kind === "unconfigured")
       return err("no business-term list is configured (codeRepository.publish.businessTermsFile)");
     // Agents run in the same box: a list they could read would hand them the terms (DR-0019).
-    const text = await readPrivateFile(termsFile, agentOwned);
+    const text = await readPrivateFile(businessTerms.file, agentOwned);
     if (!text.ok) return err(`the business-term list cannot be read (${text.error})`);
     const terms = parseTermList(text.value);
     if (terms.length === 0) return err("the business-term list has no terms");

@@ -12,6 +12,7 @@ import type {
 import type { AgentId, TaskId } from "../../domain/ids.js";
 import { err, ok } from "../../domain/result.js";
 import { readForbiddenContent } from "../code/published-content.js";
+import type { BusinessTermsCheck } from "../config/read-config.js";
 import { taskWorktrees } from "../code/task-worktrees.js";
 import type { CheckRun, GitHubRepositoryApi, PullRequest } from "./github-api.js";
 import { gitHubCodePublication, summarizeChecks } from "./github-code-publication.js";
@@ -74,8 +75,15 @@ const fakeGitHub = () => {
   return { state, api };
 };
 
-/** With `pushesOverHttps`, pushes ask for a token (git ignores its header on file:// remotes). */
-const setup = (terms = "zorblax\n", pushesOverHttps = false) => {
+/**
+ * With `pushesOverHttps`, pushes ask for a token (git ignores its header on file:// remotes).
+ * With `termsCheck` "off", the server looks for no business terms (DR-0024), only secrets.
+ */
+const setup = (
+  terms = "zorblax\n",
+  pushesOverHttps = false,
+  termsCheck: "list" | "off" = "list",
+) => {
   const root = mkdtempSync(join(tmpdir(), "publication-"));
   dirs.push(root);
   const upstream = join(root, "upstream");
@@ -98,6 +106,8 @@ const setup = (terms = "zorblax\n", pushesOverHttps = false) => {
   mkdirSync(home, { mode: 0o700 });
   const termsFile = join(root, "terms");
   writeFileSync(termsFile, terms, { mode: 0o600 });
+  const businessTerms: BusinessTermsCheck =
+    termsCheck === "off" ? { kind: "off" } : { kind: "list", file: termsFile };
   const worktrees = taskWorktrees(
     {
       url: `file://${upstream}`,
@@ -121,7 +131,7 @@ const setup = (terms = "zorblax\n", pushesOverHttps = false) => {
     author: { name: "aiorg[bot]", email: "bot@example.invalid" },
     baseBranch: "main",
     pushesOverHttps,
-    forbiddenContent: readForbiddenContent(termsFile, ["box-secret-value"]),
+    forbiddenContent: readForbiddenContent(businessTerms, ["box-secret-value"]),
     checksWaitMs: 1000,
     checksPollMs: 100,
     sleep: (ms) => {
@@ -514,6 +524,29 @@ describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
       ok: false,
       error: { kind: "content-refused" },
     });
+  });
+
+  it("still holds a workflow that reaches secrets when the business-term check is off (DR-0024)", async () => {
+    const s = setup("zorblax\n", false, "off");
+    // With the check off a business term passes, so this commit would be refused only by a list.
+    await s.edit(".github/workflows/deploy.yml", `${deploy}# zorblax\n`);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    const { findings } = await held(s);
+    expect(findings).toMatchObject([
+      { path: ".github/workflows/deploy.yml", line: 8, term: "secrets" },
+    ]);
+    expect(remoteHead(s.upstream)).toBe("");
+  });
+
+  it("still refuses a secret value when the business-term check is off (DR-0024)", async () => {
+    const s = setup("zorblax\n", false, "off");
+    await s.edit("README.md", "hello\nzorblax box-secret-value\n");
+    await s.publication.commit(s.work, message("[docs] Leak"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({
+      ok: false,
+      error: { kind: "content-refused", findings: [{ what: "secret" }] },
+    });
+    expect(remoteHead(s.upstream)).toBe("");
   });
 
   it("asks for a token that may change workflows only for pushes that change them", async () => {
