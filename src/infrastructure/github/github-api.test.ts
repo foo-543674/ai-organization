@@ -1,6 +1,12 @@
 import { generateKeyPairSync, verify } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { TOKEN_PERMISSIONS, WORKFLOW_PERMISSIONS, gitHubRepositoryApi } from "./github-api.js";
+import {
+  READ_PERMISSIONS,
+  TOKEN_PERMISSIONS,
+  WORKFLOW_PERMISSIONS,
+  gitAuthorization,
+  gitHubRepositoryApi,
+} from "./github-api.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const pem = privateKey.export({ type: "pkcs8", format: "pem" });
@@ -52,6 +58,35 @@ describe("issueToken with workflows", () => {
       { repositories: ["repo"], permissions: { ...TOKEN_PERMISSIONS, ...WORKFLOW_PERMISSIONS } },
       { repositories: ["repo"], permissions: TOKEN_PERMISSIONS },
     ]);
+  });
+});
+
+describe("issueReadToken", () => {
+  it("asks for a token that may only read the one repository's contents", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ token: "ghs_read" }, 201));
+    const api = gitHubRepositoryApi({ ...settings, installationId: 9 }, fetchImpl);
+    expect(await api.issueReadToken()).toEqual({ ok: true, value: "ghs_read" });
+    expect(seen.map((request) => request.body)).toEqual([
+      { repositories: ["repo"], permissions: { contents: "read" } },
+    ]);
+    expect(READ_PERMISSIONS).toEqual({ contents: "read" });
+  });
+
+  it("reports GitHub's refusal without throwing", async () => {
+    const refused = fakeFetch(() => json({ message: "Bad credentials" }, 401));
+    const api = gitHubRepositoryApi({ ...settings, installationId: 9 }, refused.fetchImpl);
+    expect(await api.issueReadToken()).toEqual({
+      ok: false,
+      error: "issuing an installation token: HTTP 401 Bad credentials",
+    });
+  });
+});
+
+describe("gitAuthorization", () => {
+  it("is the Basic header git sends for an installation token over https", () => {
+    expect(gitAuthorization("ghs_abc")).toBe(
+      `Basic ${Buffer.from("x-access-token:ghs_abc").toString("base64")}`,
+    );
   });
 });
 

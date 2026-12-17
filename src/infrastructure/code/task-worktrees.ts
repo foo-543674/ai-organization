@@ -173,6 +173,13 @@ export const changedLinesInPatch = (patch: string): readonly number[] => {
   return [...lines].sort((a, b) => a - b);
 };
 
+/**
+ * Whether git reaches the repository over https. Read as the config check reads it (the scheme
+ * is case-insensitive), so `HTTPS://...` is https too.
+ */
+export const isHttpsUrl = (raw: string): boolean =>
+  URL.canParse(raw) && new URL(raw).protocol === "https:";
+
 /** The branch a task's commits are pushed to. The server chooses it; agents cannot. */
 export const taskBranch = (taskId: string): string => `aiorg/${taskId}`;
 
@@ -199,6 +206,18 @@ interface Options {
    * one non-root user, turn it off.
    */
   readonly switchUser?: boolean;
+  /**
+   * Issues the HTTP Authorization header value for cloning and fetching an https repository: an
+   * installation token that may only read (ADR 0006 decision 1, ADR 0007 decision 1). Asked once
+   * right before each clone-and-fetch; a failure fails them. Without it, or for a file:// URL,
+   * clone and fetch carry no credentials.
+   */
+  readonly readAuthorization?: () => Promise<Result<string, string>>;
+  /**
+   * The git program for the runs that reach the remote (clone, fetch, push). Only tests replace
+   * it, with a wrapper that records argv and environment.
+   */
+  readonly networkGit?: string;
 }
 
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -289,7 +308,20 @@ interface GitRun {
   readonly input?: string;
   /** Collects stdout up to this many bytes; more fails the run. Without it stdout is dropped. */
   readonly stdoutLimit?: number;
+  /** The git program; `git` from the base PATH when absent. */
+  readonly program?: string;
 }
+
+/**
+ * Environment that makes one git send an HTTP Authorization header. The value goes in the
+ * environment of that git only: argv is readable by every user, and `git -c` or the clone's
+ * config would keep it where agents can read it.
+ */
+const credentialEnvironment = (authorization: string): Readonly<Record<string, string>> => ({
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "http.extraHeader",
+  GIT_CONFIG_VALUE_0: `Authorization: ${authorization}`,
+});
 
 const BASE_PATH = "/usr/local/bin:/usr/bin:/bin";
 
@@ -304,7 +336,7 @@ const describeGit = (args: readonly string[]): string =>
 
 /** Starts git: argv without a shell, the fixed config, and nothing of the server's environment. */
 const startGit = (run: GitRun, stdoutMode: "ignore" | "pipe") =>
-  spawn("git", [...SERVER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...run.args], {
+  spawn(run.program ?? "git", [...SERVER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...run.args], {
     cwd: run.cwd,
     env: {
       PATH: BASE_PATH,
@@ -465,7 +497,36 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     await chmod(worktreesDir, 0o711);
   };
 
-  const ensureClone = async (): Promise<Result<void, string>> => {
+  /** Runs git that reaches the remote, with the given credentials in its environment only. */
+  const runNetworkGit = async (
+    args: readonly string[],
+    env: Readonly<Record<string, string>>,
+  ): Promise<Result<void, string>> => {
+    const result = await git({
+      args,
+      cwd: home,
+      timeoutMs: timeouts.network,
+      env,
+      ...(options.networkGit === undefined ? {} : { program: options.networkGit }),
+    });
+    return result.ok ? ok(undefined) : result;
+  };
+
+  /**
+   * Credentials for one clone-and-fetch: a read-only token's header for an https repository when
+   * the Organization's App is configured, none otherwise (ADR 0006 decision 1).
+   */
+  const readCredentials = async (): Promise<Result<Readonly<Record<string, string>>, string>> => {
+    if (options.readAuthorization === undefined || !isHttpsUrl(repository.url)) return ok({});
+    const issued = await options.readAuthorization();
+    // The error is the issuer's description; it never holds a token (none was issued).
+    if (!issued.ok) return err(`cannot issue a token to read the repository: ${issued.error}`);
+    return ok(credentialEnvironment(issued.value));
+  };
+
+  const ensureClone = async (
+    credentials: Readonly<Record<string, string>>,
+  ): Promise<Result<void, string>> => {
     try {
       await lstat(join(cloneDir, "HEAD"));
       return ok(undefined);
@@ -474,7 +535,7 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     }
     const staging = join(home, `.${basename(cloneDir)}.cloning`);
     await rm(staging, { recursive: true, force: true });
-    const cloned = await runGit(
+    const cloned = await runNetworkGit(
       [
         "clone",
         "--bare",
@@ -485,8 +546,7 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
         repository.url,
         staging,
       ],
-      home,
-      timeouts.network,
+      credentials,
     );
     if (!cloned.ok) {
       await rm(staging, { recursive: true, force: true });
@@ -497,13 +557,14 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
   };
 
   const createWorktree = async (path: string): Promise<Result<void, string>> => {
-    const cloned = await ensureClone();
+    const credentials = await readCredentials();
+    if (!credentials.ok) return credentials;
+    const cloned = await ensureClone(credentials.value);
     if (!cloned.ok) return cloned;
     const branchRef = `refs/heads/${repository.branch}`;
-    const fetched = await runGit(
+    const fetched = await runNetworkGit(
       ["--git-dir", cloneDir, "fetch", "--no-tags", "origin", `+${branchRef}:${branchRef}`],
-      home,
-      timeouts.network,
+      credentials.value,
     );
     if (!fetched.ok) return fetched;
     // A directory left by an interrupted attempt is not a worktree git knows; start over.
@@ -941,28 +1002,10 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
       const current = await objectId(join(cloneDir, "worktrees", taskId), "HEAD^{commit}");
       if (current !== head) return failed("the task's commits changed while pushing; push again");
       const branch = taskBranch(taskId);
-      // The token goes in the environment of this git only (argv is readable by every user).
-      const credentials =
-        authorization === undefined
-          ? {}
-          : {
-              GIT_CONFIG_COUNT: "1",
-              GIT_CONFIG_KEY_0: "http.extraHeader",
-              GIT_CONFIG_VALUE_0: `Authorization: ${authorization}`,
-            };
-      const pushed = await git({
-        args: [
-          "--git-dir",
-          cloneDir,
-          "push",
-          "--quiet",
-          repository.url,
-          `${head}:refs/heads/${branch}`,
-        ],
-        cwd: home,
-        timeoutMs: timeouts.network,
-        env: credentials,
-      });
+      const pushed = await runNetworkGit(
+        ["--git-dir", cloneDir, "push", "--quiet", repository.url, `${head}:refs/heads/${branch}`],
+        authorization === undefined ? {} : credentialEnvironment(authorization),
+      );
       if (!pushed.ok) return failed(pushed.error);
       const recorded = await runGit(
         ["--git-dir", cloneDir, "update-ref", `refs/aiorg/pushed/${taskId}`, head],

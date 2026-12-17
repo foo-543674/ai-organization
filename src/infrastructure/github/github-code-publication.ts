@@ -21,7 +21,7 @@ import {
   type TaskWorktrees,
   type WorktreeReader,
 } from "../code/task-worktrees.js";
-import type { CheckRun, GitHubRepositoryApi } from "./github-api.js";
+import { gitAuthorization, type CheckRun, type GitHubRepositoryApi } from "./github-api.js";
 
 export interface GitHubCodePublicationOptions {
   readonly worktrees: TaskWorktrees;
@@ -125,7 +125,7 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
         const workflows = changes.value.files.some((file) => needsWorkflowsPermission(file.path));
         const token = await options.github.issueToken({ workflows });
         if (!token.ok) return githubFailed(token.error);
-        authorization = `Basic ${Buffer.from(`x-access-token:${token.value}`).toString("base64")}`;
+        authorization = gitAuthorization(token.value);
       }
       const pushed = await options.worktrees.push(work.taskId, changes.value.head, authorization);
       return pushed.ok ? pushed : err(pushed.error);

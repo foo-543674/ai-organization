@@ -120,7 +120,7 @@ Task が「この仕事は止まっています」になったら、遂行役が
 
 ## 6. 遂行役にコードのリポジトリを書かせる (計画の a1)
 
-設定 (`config/box-claude-agents.example.json`) の `codeRepository` が、Organization のコードのリポジトリ (まず ai-organization 自身、公開) を指している。本体は最初の遂行役の起動の前に、それを箱のボリューム (`/box/code/`) に clone し (GitHub の資格情報は使わない)、Task ごとに作業ツリー (`/box/worktrees/<Task の id>`) を作る。遂行役は作業ツリーのファイルを変え、差分を成果で報告する。コミット・push・テストの実行はしない (ADR 0006)。遂行役の起動のコマンドには、そのための `--setting-sources user`・`--add-dir /box/worktrees`・`Edit`・`Edit(//box/worktrees/**)`・`Bash(git status)`・`Bash(git diff)` が入っている。設定を自分で写しているなら、これらと `codeRepository` を足す (足さなければ、遂行役は今まで通りコードに触れない)。
+設定 (`config/box-claude-agents.example.json`) の `codeRepository` が、Organization のコードのリポジトリ (まず ai-organization 自身、公開) を指している。本体は最初の遂行役の起動の前に、それを箱のボリューム (`/box/code/`) に clone し (設定に `codeRepository.publish` が無ければ GitHub の資格情報は使わない。有って URL が `https://` なら、7 の App の読むだけのトークンを clone と取り込みのたびに発行して使う。ADR 0006 決定 1 の改訂)、Task ごとに作業ツリー (`/box/worktrees/<Task の id>`) を作る。遂行役は作業ツリーのファイルを変え、差分を成果で報告する。コミット・push・テストの実行はしない (ADR 0006)。遂行役の起動のコマンドには、そのための `--setting-sources user`・`--add-dir /box/worktrees`・`Edit`・`Edit(//box/worktrees/**)`・`Bash(git status)`・`Bash(git diff)` が入っている。設定を自分で写しているなら、これらと `codeRepository` を足す (足さなければ、遂行役は今まで通りコードに触れない)。
 
 NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0006「引き受けること」の NOTE)。次の手順で確かめる。
 
@@ -153,7 +153,7 @@ NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ�
 
    最後の行は、`git diff --output` が通っていないなら `No such file or directory` になる (成果の文だけに頼らない)
 
-5. 次のどれかになったら、`box logs box` の `agent run ended with ...`・`task <id> abandoned` の行と画面の出力の末尾を判断依頼に書く: Task が「この仕事は止まっています」になる (許可で断られた等)。成果に差分が無い。作業ツリーに変更が無い。ログに `No worktree:` (clone や取り込みに失敗した。新しい Task は画面に出ないまま `unclaimed` で残る)
+5. 次のどれかになったら、`box logs box` の `agent run ended with ...`・`task <id> abandoned` の行と画面の出力の末尾を判断依頼に書く: Task が「この仕事は止まっています」になる (許可で断られた等)。成果に差分が無い。作業ツリーに変更が無い。ログに `No worktree:` (clone や取り込みに失敗した。`publish` があるときは、App の読むだけのトークンを発行できなかったときも出る (`cannot issue a token to read the repository`)。新しい Task は画面に出ないまま `unclaimed` で残る)
 
 観測したら、ADR 0006 の NOTE を観測の結果に置き換える。
 
@@ -161,7 +161,7 @@ NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ�
 
 ## 7. 遂行役にコミット・push・PR を出させる (計画の a2・a3)
 
-設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログを読んで直す。トークンは本体だけが持つ。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
+設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログを読んで直す。`codeRepository.url` が `https://` なら、本体は 6 の clone と取り込みにも、そのたびに App の読むだけのトークン (`contents: read`) を発行して使う。だから Organization の中だけで見られる (internal・private の) リポジトリも作業先にできる (App をそのリポジトリにインストールしてあること)。トークンは本体だけが持ち、その git の環境変数にだけ渡す (ADR 0006 決定 1 の改訂、ADR 0007 決定 1)。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
 
 箱の compose は、`AIORG_BOX_GITHUB_APP_KEY` のファイルを `/run/secrets/github_app_key` (設定の `privateKeyFile` の既定) に、`AIORG_BOX_BUSINESS_TERMS` のファイルを `/etc/aiorg/business-terms` に読み取りだけで渡す。箱は起動のたびに、この 2 つ (と、設定が別の場所を名指すならその鍵と一覧) が、本体から見て通常のファイルで、グループと他のユーザーが読めず、エージェントのユーザーの持ち物でないことと、エージェントのユーザーが読めないことを点検し、外れたら起動しない。設定に `publish` が無いときも、語の検査を外したときも点検する (`box logs box` の `Agent isolation check failed` に `github app key` か `business-term list` と原因が出る。中身は出ない)。直すときは、ホストのファイルを `chmod 600` にしてから `box up -d --force-recreate` で作り直す。ファイルが無いときは点検を通り、push と PR の時に断られる。
 

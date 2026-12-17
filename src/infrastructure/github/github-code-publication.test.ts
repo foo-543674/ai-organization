@@ -49,6 +49,8 @@ const fakeGitHub = () => {
         state.failToken ? err("no installation") : ok(`tok-${String(state.tokens)}`),
       );
     },
+    // Publication never clones or fetches; worktrees ask for read tokens (see main.ts).
+    issueReadToken: () => Promise.reject(new Error("publication must not ask for a read token")),
     findOpenPullRequest: (_token, branch) =>
       Promise.resolve(ok(state.pulls.find((pull) => pull.head === branch))),
     createPullRequest: (_token, request) => {

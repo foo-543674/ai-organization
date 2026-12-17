@@ -33,6 +33,17 @@ export const TOKEN_PERMISSIONS = {
  */
 export const WORKFLOW_PERMISSIONS = { workflows: "write" } as const;
 
+/**
+ * What a token for cloning and fetching may do: read the repository's contents, nothing else
+ * (ADR 0006 decision 1, ADR 0007 decision 1). It lets the server clone a repository only the
+ * Organization can see.
+ */
+export const READ_PERMISSIONS = { contents: "read" } as const;
+
+/** The HTTP Authorization header value git sends with an installation token over https. */
+export const gitAuthorization = (token: string): string =>
+  `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+
 export interface PullRequest {
   readonly number: number;
   readonly url: string;
@@ -56,6 +67,8 @@ export interface GitHubRepositoryApi {
    * without that permission still publishes everything else.
    */
   issueToken(options?: { readonly workflows: boolean }): Promise<Result<string, string>>;
+  /** A token that may only read the repository's contents (READ_PERMISSIONS), to clone and fetch. */
+  issueReadToken(): Promise<Result<string, string>>;
   findOpenPullRequest(
     token: string,
     branch: string,
@@ -198,9 +211,10 @@ export const gitHubRepositoryApi = (
 
   const bearer = (token: string) => `Bearer ${token}`;
 
-  const issueToken = async (options?: {
-    readonly workflows: boolean;
-  }): Promise<Result<string, string>> => {
+  /** Issues an installation token for the configured repository only, with these permissions. */
+  const issue = async (
+    permissions: Readonly<Record<string, "read" | "write">>,
+  ): Promise<Result<string, string>> => {
     let jwt: string;
     try {
       jwt = appJwt(settings.appId, await settings.privateKey(), nowSeconds());
@@ -227,20 +241,21 @@ export const gitHubRepositoryApi = (
       {
         method: "POST",
         authorization: bearer(jwt),
-        body: {
-          repositories: [settings.repository],
-          permissions:
-            options?.workflows === true
-              ? { ...TOKEN_PERMISSIONS, ...WORKFLOW_PERMISSIONS }
-              : TOKEN_PERMISSIONS,
-        },
+        body: { repositories: [settings.repository], permissions },
       },
     );
     return issued.ok ? ok(issued.value.token) : issued;
   };
 
   return {
-    issueToken,
+    issueToken: (options) =>
+      issue(
+        options?.workflows === true
+          ? { ...TOKEN_PERMISSIONS, ...WORKFLOW_PERMISSIONS }
+          : TOKEN_PERMISSIONS,
+      ),
+
+    issueReadToken: () => issue(READ_PERMISSIONS),
 
     findOpenPullRequest: async (token, branch) => {
       const head = encodeURIComponent(`${settings.owner}:${branch}`);
