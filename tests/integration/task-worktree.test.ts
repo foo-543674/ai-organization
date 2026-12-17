@@ -66,6 +66,9 @@ agentSuite("task worktrees", () => {
     const artifact = task.state === "completed" ? task.artifact : "";
     expect(artifact).toContain("diff --git a/README.md b/README.md");
     expect(artifact).toContain(`+edited by ${taskId}`);
+    // The report completes the task while the run is still going; the launcher takes the
+    // worktree back only after the run ends, before the server logs how it ended.
+    if (task.state === "completed") await waitForFinish(task.claimedBy);
 
     const worktree = join(worktreesDir, taskId);
     expect(await readFile(join(worktree, "README.md"), "utf8")).toBe(

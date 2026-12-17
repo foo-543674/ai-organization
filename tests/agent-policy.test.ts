@@ -426,7 +426,6 @@ describe("compose files", () => {
     ["another image", (s: Record<string, unknown>) => (s["image"] = "docker.io/library/node:24")],
     ["an entrypoint", (s: Record<string, unknown>) => (s["entrypoint"] = ["sh"])],
     ["another env_file", (s: Record<string, unknown>) => (s["env_file"] = ["/home/owner/.env"])],
-    ["an undeclared secret", (s: Record<string, unknown>) => (s["secrets"] = ["github_app_key"])],
     [
       "an AIORG_ name the policy does not list (the owner's key file)",
       (s: Record<string, unknown>) =>
@@ -464,6 +463,30 @@ describe("compose files", () => {
     ],
   ])("refuses the box service with %s", (_name, change) => {
     expect(withService(change)).not.toEqual([]);
+  });
+
+  // Built from the compose without its top-level secrets, so the case stays undeclared whether
+  // or not docker/box.compose.yaml declares the App key (plan step a3 adds it).
+  const undeclared = "services.box.secrets may only name secrets declared at the top level";
+  it.each(["github_app_key", "other_key"])(
+    "refuses the box service with an undeclared secret %j",
+    (name) => {
+      const compose = box();
+      delete compose["secrets"];
+      boxService(compose)["secrets"] = [name];
+      expect(composeProblems(policy, boxPath, compose).join("\n")).toContain(undeclared);
+    },
+  );
+
+  it("refuses a service secret other than the declared ones when the App key is declared", () => {
+    const compose = {
+      ...box(),
+      secrets: { github_app_key: { file: "${AIORG_BOX_GITHUB_APP_KEY:?Set it}" } },
+    };
+    boxService(compose)["secrets"] = ["github_app_key", "other_key"];
+    expect(composeProblems(policy, boxPath, compose).join("\n")).toContain(undeclared);
+    boxService(compose)["secrets"] = ["github_app_key"];
+    expect(composeProblems(policy, boxPath, compose)).toEqual([]);
   });
 
   it.each([

@@ -152,7 +152,11 @@ processStarters:
       環境変数を持たない環境、hook・fsmonitor・資格情報の helper なし、リポジトリは本体の持つ clone (作業ツリーの
       .git は使わない)、エージェントの入力は検証した Task の id だけ (URL とブランチは設定から)。エージェントは
       起動しない。遂行役に渡す git の環境も作る (遂行役の git status・git diff が置かれた設定を走らせないことは
-      tests/integration/agent-isolation.test.ts が確かめる)
+      tests/integration/agent-isolation.test.ts が確かめる)。計画の a3 (ADR 0007) で、遂行役のコミットのために
+      作業ツリーを読む git (read-tree・add・write-tree・commit-tree・pack-objects) を、その Task の作業ツリーを
+      貸している起動のユーザーに切り替えて走らせる (本体の環境変数を持たない環境、hook なし、git のディレクトリは
+      本体の管理ディレクトリ、index とオブジェクトは起動のホームの使い捨ての場所)。本体は pack をパイプで受け取って
+      確かめてから取り込む。push は本体として、本体が発行した App のトークンをその git の環境にだけ入れて走らせる
   - prefix: src/infrastructure/context/git/
     steps: [a4]
     reason: >-
@@ -345,5 +349,8 @@ outbound:
     steps: [a3]
     basis: DR-0019 の裁定 A、AGENTS.md「push と PR の受け入れ」
     rule: >-
-      箱の遂行役の push は、業務の語の検査 (scripts/push/check-business-terms) を通す。push 先は設定の
-      codeRepository だけ (トークンがそのリポジトリに絞られている)
+      箱の遂行役の push と PR は、業務の語の検査を通す。DR-0010 の裁定 C で箱の中では git hook を走らせないので、
+      検査は pre-push の scripts/push/check-business-terms ではなく、push と PR を代わりに行う本体が、同じ書式の
+      一覧と箱の秘密の値に照らして行う (ADR 0007)。一覧と App の鍵は本体だけが読めるファイルにし、遂行役には
+      トークンを渡さない。push 先は設定の codeRepository の aiorg/<Task の id> のブランチだけ (トークンが
+      そのリポジトリに絞られている)
