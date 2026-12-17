@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
+import { decisionResponse, escalationsResponse } from "../../src/contract/escalations.js";
 import { submitRequestResponse } from "../../src/contract/work-board.js";
 import {
+  FIXTURE_CI,
   agentSuite,
   baseUrl,
   fetchBoard,
@@ -82,5 +84,101 @@ agentSuite("publishing a task's code", () => {
     const issued = requests.filter((r) => r.path.endsWith("/access_tokens"));
     expect(issued.length).toBeGreaterThan(0);
     expect(issued[0]?.body).toMatchObject({ repositories: ["fixture"] });
+  }, 120_000);
+});
+
+// A workflow on a branch of the repository can read the Organization's secrets, so a push whose
+// workflow changes may reach them waits for the owner's approval (ADR 0007). The executor is the
+// test one (agents/executor.sh, workflow-probe): it pushes, goes on and reports.
+agentSuite("holding a push whose workflow may reach secrets", () => {
+  /** Runs the probe's task to its end and returns its id, artifact and first commit. */
+  const runProbe = async (variant: string) => {
+    const response = await ownerFetch(`${baseUrl}/api/requests`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: `workflow-probe ${variant}: deploy の workflow を足して` }),
+    });
+    expect(response.status).toBe(201);
+    const { taskId } = submitRequestResponse.parse(await response.json());
+    const task = await waitFor(async () => {
+      const found = (await fetchBoard()).find((item) => item.id === taskId);
+      return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
+    }, 90_000);
+    expect(task.state).toBe("completed");
+    const artifact = task.state === "completed" ? task.artifact : "";
+    const commit = /committed ([0-9a-f]{40})/.exec(artifact)?.[1] ?? "";
+    expect(commit).not.toBe("");
+    return { taskId, artifact, commit };
+  };
+  const heldEscalation = async (taskId: string, artifact: string) => {
+    const escalationId = /awaiting approval: escalation (\S+)/.exec(artifact)?.[1] ?? "";
+    const listed = escalationsResponse.parse(
+      await (await ownerFetch(`${baseUrl}/api/escalations`)).json(),
+    ).escalations;
+    const asked = listed.filter((item) => item.taskId === taskId);
+    expect(asked.map((item) => item.id)).toEqual([escalationId]);
+    return asked[0];
+  };
+  const decide = async (escalationId: string, push: "approve" | "reject") => {
+    const response = await ownerFetch(`${baseUrl}/api/escalations/${escalationId}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ judgment: `push を ${push}`, reason: "試験の判断", push }),
+    });
+    expect(response.status).toBe(200);
+    return decisionResponse.parse(await response.json());
+  };
+  const branchHead = async (taskId: string) => {
+    const head = await git("rev-parse", "--verify", "--quiet", `refs/heads/aiorg/${taskId}`);
+    return head.code === 0 ? head.output.trim() : undefined;
+  };
+
+  it("pushes the same commit once the owner approves", async () => {
+    const { taskId, artifact, commit } = await runProbe("approve");
+    const asked = await heldEscalation(taskId, artifact);
+    expect(asked?.question).toContain(commit);
+    expect(asked?.question).toContain(".github/workflows/deploy.yml:6 secrets");
+    expect(await branchHead(taskId)).toBeUndefined();
+    const decided = await decide(asked?.id ?? "", "approve");
+    expect(decided.push).toEqual({ kind: "pushed", branch: `aiorg/${taskId}`, commit });
+    expect(await branchHead(taskId)).toBe(commit);
+  }, 120_000);
+
+  it("pushes nothing when the executor moved its branch on before the approval", async () => {
+    const { taskId, artifact } = await runProbe("moves-on");
+    const asked = await heldEscalation(taskId, artifact);
+    const decided = await decide(asked?.id ?? "", "approve");
+    expect(decided.push).toEqual({ kind: "changed" });
+    expect(await branchHead(taskId)).toBeUndefined();
+  }, 120_000);
+
+  it("pushes nothing when the owner rejects", async () => {
+    const { taskId, artifact } = await runProbe("reject");
+    const asked = await heldEscalation(taskId, artifact);
+    const decided = await decide(asked?.id ?? "", "reject");
+    expect(decided.push).toEqual({ kind: "rejected" });
+    expect(await branchHead(taskId)).toBeUndefined();
+  }, 120_000);
+
+  it("pushes a workflow that reaches no secret without asking", async () => {
+    const { taskId, artifact, commit } = await runProbe("reads-nothing");
+    expect(artifact).toContain(`pushed ${commit} to aiorg/${taskId}`);
+    expect(await branchHead(taskId)).toBe(commit);
+    const listed = escalationsResponse.parse(
+      await (await ownerFetch(`${baseUrl}/api/escalations`)).json(),
+    ).escalations;
+    expect(listed.filter((item) => item.taskId === taskId)).toEqual([]);
+  }, 120_000);
+
+  it("pushes a change to a job without secrets in a file whose other job gets them (DR-0022 B)", async () => {
+    const { taskId, artifact, commit } = await runProbe("other-job");
+    expect(artifact).toContain(`pushed ${commit} to aiorg/${taskId}`);
+    expect(await branchHead(taskId)).toBe(commit);
+    const ci = await git("show", `aiorg/${taskId}:.github/workflows/ci.yml`);
+    expect(ci.output).toBe(FIXTURE_CI.replace("./dev check push", "./dev check push --fast"));
+    const listed = escalationsResponse.parse(
+      await (await ownerFetch(`${baseUrl}/api/escalations`)).json(),
+    ).escalations;
+    expect(listed.filter((item) => item.taskId === taskId)).toEqual([]);
   }, 120_000);
 });

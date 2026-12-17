@@ -83,6 +83,13 @@ export const errorCode = z.enum([
   "content-check-unavailable",
   "git-failed",
   "github-failed",
+  // A push held for the owner's approval (workflow changes that may reach secrets, ADR 0007).
+  "workflow-needs-approval",
+  "changed-since-approval",
+  "push-rejected",
+  "push-awaits-approval",
+  "push-decision-required",
+  "no-held-push",
 ]);
 export type ErrorCode = z.infer<typeof errorCode>;
 

@@ -1,6 +1,12 @@
 import { readPrivateFile } from "../config/read-private-file.js";
-import type { ContentFinding } from "../../application/code-publication.js";
+import type {
+  ContentFinding,
+  WorkflowFinding,
+  WorkflowTerm,
+} from "../../application/code-publication.js";
 import { err, ok, type Result } from "../../domain/result.js";
+import type { ChangedFile } from "./task-worktrees.js";
+import { workflowReadScope } from "./workflow-jobs.js";
 
 /**
  * What the server looks for in everything a push or a pull request would make public (ADR 0007,
@@ -149,3 +155,112 @@ export const findInPushedLog = (
   }
   return found;
 };
+
+/**
+ * Whether GitHub may run the file as (part of) a workflow: anything under .github/workflows or
+ * .github/actions, the .github path itself (a symlink there could redirect both), and any
+ * action.yml / action.yaml (a workflow can use a local action from any directory). Compared
+ * without case, to err on the side of asking (ADR 0007).
+ */
+export const isWorkflowPath = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  const name = lower.slice(lower.lastIndexOf("/") + 1);
+  return (
+    lower === ".github" ||
+    [".github/workflows", ".github/actions"].some(
+      (dir) => lower === dir || lower.startsWith(`${dir}/`),
+    ) ||
+    name === "action.yml" ||
+    name === "action.yaml"
+  );
+};
+
+/**
+ * Whether pushing a change of the path takes a token with `workflows: write`: GitHub asks for it
+ * for workflow files. `.github` itself is included (a symlink there could stand for the directory).
+ * NOTE: GitHub's exact rule (e.g. for symlinks) is not observed; erring towards asking only costs a
+ * refused push on an App without that permission.
+ */
+export const needsWorkflowsPermission = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  return (
+    lower === ".github" || lower === ".github/workflows" || lower.startsWith(".github/workflows/")
+  );
+};
+
+/**
+ * Each term is looked for as plain text, without case, anywhere in a line, comments included: a
+ * needless question to the owner is preferred to a missed one (the owner's decision of
+ * 2026-12-17). GitHub's expressions ignore case (`${{ SECRETS.X }}` works), and YAML double-quoted
+ * escapes (`\x65`, `\u` and four hex digits, a backslash ending a line), tags and other encodings
+ * could spell a term without writing it, so those count as well.
+ */
+const WORKFLOW_TERMS: readonly (readonly [WorkflowTerm, RegExp])[] = [
+  ["secrets", /secrets/i],
+  ["id-token", /id-token/i],
+  ["environment", /environment/i],
+  ["write", /write/i],
+  // Escapes, a backslash ending the line (it joins lines in a double-quoted scalar), tags
+  // (`!!binary`, a %TAG handle `!e!`, verbatim `!<...>`) and directives (`%TAG`).
+  ["yaml-escape", /\\(?:[xuU]|$)|![\w-]*!|!<|^\s*%/],
+  // NUL (U+0000) or U+FFFD, which stands for bytes that are not UTF-8 (UTF-16 or UTF-32 files).
+  ["encoding", new RegExp(`[${String.fromCodePoint(0x0, 0xfffd)}]`)],
+];
+
+/**
+ * Every line break YAML (or a YAML library) may honor, not only LF: CRLF, CR, NEL (U+0085), LS
+ * (U+2028) and PS (U+2029). A backslash before a bare CR would otherwise join two lines unseen.
+ */
+const LINE_BREAK = new RegExp(`\r\n|[\n\r${String.fromCodePoint(0x85, 0x2028, 0x2029)}]`);
+
+/** U+0131, dotless i. */
+const DOTLESS_I = new RegExp(String.fromCodePoint(0x131), "g");
+
+/**
+ * The line as compared: compatibility forms folded (NFKC turns U+017F long s into s and the
+ * Kelvin sign into K), and dotless i as i, since GitHub may upper-case both to ASCII.
+ */
+const comparable = (line: string): string => line.normalize("NFKC").replace(DOTLESS_I, "i");
+
+/** How much of a line a finding quotes. */
+export const WORKFLOW_LINE_MAX = 160;
+
+/** A workflow GitHub runs: a YAML file directly in .github/workflows (compared without case). */
+const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
+
+/** Terms that spell something without writing it; with one anywhere, the jobs cannot be trusted. */
+const HIDING_TERMS: ReadonlySet<WorkflowTerm> = new Set(["yaml-escape", "encoding"]);
+
+/**
+ * Finds what in the changed workflow and action files of a push may reach the Organization's
+ * secrets (ADR 0007 decision 8, the owner's choice B of DR-0022). In a workflow it reads the
+ * jobs that hold a changed line, whole: a changed line elsewhere in a job that gets secrets still
+ * runs with them. It reads the whole file when a changed line is outside every job (`on`,
+ * `permissions`, `env` and `defaults` at the top apply to every job), for a new file, for an
+ * action (no jobs), when YAML escapes, tags or other encodings appear anywhere, and when the jobs
+ * cannot be told apart (workflow-jobs.ts).
+ */
+export const findWorkflowSecretUse = (files: readonly ChangedFile[]): readonly WorkflowFinding[] =>
+  files.flatMap((file): WorkflowFinding[] => {
+    if (!isWorkflowPath(file.path)) return [];
+    if (file.kind === "not-a-file") return [{ kind: "not-a-file", path: file.path }];
+    const found = file.content.split(LINE_BREAK).flatMap((line, index) =>
+      WORKFLOW_TERMS.filter(([, pattern]) => pattern.test(comparable(line))).map(([term]) => ({
+        kind: "term" as const,
+        path: file.path,
+        line: index + 1,
+        term,
+        text: line.trim().slice(0, WORKFLOW_LINE_MAX),
+      })),
+    );
+    if (
+      file.changed.kind === "new-file" ||
+      !WORKFLOW_FILE.test(file.path) ||
+      found.some((finding) => HIDING_TERMS.has(finding.term))
+    )
+      return found;
+    const scope = workflowReadScope(file.content, file.changed.lines);
+    return scope.kind === "whole-file"
+      ? found
+      : found.filter((finding) => scope.lines.has(finding.line));
+  });

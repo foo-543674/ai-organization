@@ -62,6 +62,48 @@ case "$request" in
     aiorg report --artifact-file "$out"
     exit 0
     ;;
+  *workflow-probe*)
+    # Adds a workflow through the server (ADR 0007). One that reads a secret is held for the
+    # owner's approval: the push prints the escalation and the agent goes on. With "moves-on" it
+    # commits again after the hold; with "reads-nothing" the workflow reads no secret. With
+    # "other-job" it changes only the gates job of the fixture's ci.yml, beside the release job
+    # that gets secrets (DR-0022 B: pushed without asking).
+    aiorg claim >/dev/null
+    out="$HOME/publish.txt"
+    case "$request" in
+      *other-job*)
+        ci="$AIORG_WORKTREE/.github/workflows/ci.yml"
+        sed 's|\./dev check push$|./dev check push --fast|' "$ci" >"$HOME/ci.yml"
+        cat "$HOME/ci.yml" >"$ci"
+        printf 'Speed up the gates\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        aiorg push >>"$out" 2>&1
+        aiorg report --artifact-file "$out"
+        exit 0
+        ;;
+    esac
+    mkdir -p "$AIORG_WORKTREE/.github/workflows"
+    # The expression is the workflow's text, not shell.
+    # shellcheck disable=SC2016
+    step='echo "${{ secrets.DEPLOY_TOKEN }}"'
+    case "$request" in
+      *reads-nothing*) step='./dev check push' ;;
+    esac
+    printf 'on: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: %s\n' \
+      "$step" >"$AIORG_WORKTREE/.github/workflows/deploy.yml"
+    printf 'Add the deploy workflow\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+    aiorg push >>"$out" 2>&1
+    case "$request" in
+      *moves-on*)
+        printf 'moved on\n' >>"$AIORG_WORKTREE/README.md"
+        printf 'Move on\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        ;;
+    esac
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *identity-probe*) ;;
   *)
     printf '%s\n' "$request" | sh "$1"

@@ -14,6 +14,10 @@ import { openTask, type AbandonedTask } from "../../domain/task.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./sqlite-event-log.js";
+import { sqlitePushHoldRepository } from "./sqlite-push-hold-repository.js";
+import { err } from "../../domain/result.js";
+
+const notConfigured = () => Promise.resolve(err({ kind: "publication-not-configured" as const }));
 import { sqliteTaskRepository } from "./sqlite-task-repository.js";
 
 // The dispatcher with the real SQLite repositories and a scripted agent in place of the agent
@@ -49,6 +53,14 @@ const setup = async () => {
     clock,
     escalationIds: { issue: () => next("q") as EscalationId },
     eventIds: { issue: () => next("e") as EventId },
+    pushHolds: sqlitePushHoldRepository(db),
+    // No escalation here holds a push, so nothing is ever published.
+    publication: {
+      commit: notConfigured,
+      push: notConfigured,
+      openPullRequest: notConfigured,
+      readChecks: notConfigured,
+    },
   };
   const launched: AgentAssignment[] = [];
   const skipped: EventSkipped[] = [];

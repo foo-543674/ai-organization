@@ -1,11 +1,11 @@
 import { contextAdditionsResponse, type ContextAddition } from "../src/contract/context-additions";
 import {
-  answeredEscalation,
   DECISION_JUDGMENT_MAX_LENGTH,
   DECISION_REASON_MAX_LENGTH,
+  decisionResponse,
   escalationsResponse,
-  type AnsweredEscalation,
-  type DecisionBody,
+  type DecisionRequestBody,
+  type DecisionResponse,
   type Escalation,
 } from "../src/contract/escalations";
 import {
@@ -23,7 +23,8 @@ export type ApiResult<T> =
 export interface ApiClient {
   fetchContextAdditions(): Promise<ApiResult<readonly ContextAddition[]>>;
   fetchEscalations(): Promise<ApiResult<readonly Escalation[]>>;
-  answerEscalation(id: string, answer: DecisionBody): Promise<ApiResult<AnsweredEscalation>>;
+  /** With `push` for an escalation that holds a push (ADR 0007), and only then. */
+  answerEscalation(id: string, answer: DecisionRequestBody): Promise<ApiResult<DecisionResponse>>;
   fetchWorkBoard(): Promise<ApiResult<readonly WorkBoardTask[]>>;
   submitRequest(text: string): Promise<ApiResult<SubmitRequestResponse>>;
 }
@@ -83,6 +84,19 @@ export const createApiClient = (send: typeof fetch, key?: string): ApiClient => 
         if (!response.ok) {
           if (response.status === 409) return { ok: false, message: "すでに回答済みです" };
           if (response.status === 400) {
+            const refused = errorResponse.safeParse(await response.json().catch(() => undefined));
+            const code = refused.success ? refused.data.error.code : undefined;
+            if (code === "push-decision-required")
+              return {
+                ok: false,
+                message:
+                  "この要求は push を止めています。「push を承認」か「push を却下」で答えてください",
+              };
+            if (code === "no-held-push")
+              return {
+                ok: false,
+                message: "この要求は push を止めていません。画面を読み込み直してください",
+              };
             const judgment = String(DECISION_JUDGMENT_MAX_LENGTH);
             const reason = String(DECISION_REASON_MAX_LENGTH);
             return {
@@ -92,7 +106,7 @@ export const createApiClient = (send: typeof fetch, key?: string): ApiClient => 
           }
           return { ok: false, message: "回答を記録できませんでした" };
         }
-        const parsed = answeredEscalation.safeParse(await response.json());
+        const parsed = decisionResponse.safeParse(await response.json());
         return parsed.success
           ? { ok: true, value: parsed.data }
           : { ok: false, message: "サーバーの応答の形が想定と違います" };

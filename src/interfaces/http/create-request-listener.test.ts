@@ -6,7 +6,7 @@ import { fileContextStore } from "../../infrastructure/context/file-context-stor
 import { randomContextAdditionIdIssuer } from "../../infrastructure/ids/random-id-issuers.js";
 import { sqliteContextAdditionRepository } from "../../infrastructure/sqlite/sqlite-context-addition-repository.js";
 import { sqliteEscalationRepository } from "../../infrastructure/sqlite/sqlite-escalation-repository.js";
-import { escalationsResponse } from "../../contract/escalations.js";
+import { decisionResponse, escalationsResponse } from "../../contract/escalations.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -24,7 +24,9 @@ import type {
   CodePublication,
   CommitMade,
   PublicationRefused,
+  WorkflowFinding,
 } from "../../application/code-publication.js";
+import { sqlitePushHoldRepository } from "../../infrastructure/sqlite/sqlite-push-hold-repository.js";
 import { err, ok, type Result } from "../../domain/result.js";
 let agentServer: Server;
 let socketPath: string;
@@ -51,17 +53,46 @@ const auth = { authorization: "Bearer secret" };
 
 let published: string[] = [];
 let commitOutcome: Result<CommitMade, PublicationRefused> = ok({ commit: "c1", parent: "p1" });
+let branch = { head: "c1", base: "p1" };
+let workflowFindings: readonly WorkflowFinding[] = [];
+let failNextPush = false;
 /** Records what reached the publication port; the port itself is tested with real git. */
 const fakePublication = (): CodePublication => ({
   commit: (work, message, replaceUnpushed) => {
     published.push(`commit ${work.taskId} ${work.agentId} ${message} ${String(replaceUnpushed)}`);
     return Promise.resolve(commitOutcome);
   },
-  push: (work) => {
-    published.push(`push ${work.taskId}`);
-    return Promise.resolve(ok({ branch: `aiorg/${work.taskId}`, commit: "c1" }));
+  // The branch: `head` on top of the last pushed `base`. Workflow findings hold unapproved pushes.
+  push: (work, approved) => {
+    published.push(
+      approved === undefined ? `push ${work.taskId}` : `push ${work.taskId} ${approved.head}`,
+    );
+    const { head, base } = branch;
+    const pushed = () => {
+      branch = { head, base: head };
+      return Promise.resolve(ok({ branch: `aiorg/${work.taskId}`, commit: head }));
+    };
+    if (approved === undefined) {
+      if (workflowFindings.length === 0) return pushed();
+      return Promise.resolve(
+        err({
+          kind: "workflow-needs-approval",
+          commits: { head, base },
+          findings: workflowFindings,
+        }),
+      );
+    }
+    if (approved.head !== head || approved.base !== base)
+      return Promise.resolve(err({ kind: "changed-since-approval" }));
+    if (failNextPush) {
+      failNextPush = false;
+      return Promise.resolve(err({ kind: "git-failed", reason: "remote hung up" }));
+    }
+    return pushed();
   },
   openPullRequest: (work, pr) => {
+    // "p1" is where the task started: nothing was pushed yet.
+    if (branch.base === "p1") return Promise.resolve(err({ kind: "not-pushed" }));
     published.push(`pr ${work.taskId} ${pr.title} ${String(pr.draft)} ${String(pr.autoMerge)}`);
     return Promise.resolve(
       ok({
@@ -96,7 +127,11 @@ beforeEach(async () => {
   allowedHosts = [];
   published = [];
   commitOutcome = ok({ commit: "c1", parent: "p1" });
+  branch = { head: "c1", base: "p1" };
+  workflowFindings = [];
+  failNextPush = false;
   const deps = {
+    pushHolds: sqlitePushHoldRepository(db),
     contextStore: fileContextStore({
       organization: join(root, "organization"),
       owner: join(root, "owner"),
@@ -289,6 +324,178 @@ describe("publishing a task's code (ADR 0007)", () => {
     const text = await res.text();
     expect(text).toContain("a business term in commit 0123456789ab path");
     expect(text).toContain("--replace-unpushed");
+  });
+});
+
+describe("a push whose workflow changes may reach secrets (ADR 0007)", () => {
+  const finding: WorkflowFinding = {
+    kind: "term",
+    path: ".github/workflows/deploy.yml",
+    line: 3,
+    term: "secrets",
+    text: "token: ${{ secrets.DEPLOY }}",
+  };
+  const answer = { judgment: "push してよい", reason: "deploy は承知している" };
+  const escalations = async () =>
+    escalationsResponse.parse(
+      await (await fetch(`${baseUrl}/api/escalations`, { headers: auth })).json(),
+    ).escalations;
+  const holdPush = async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    workflowFindings = [finding];
+    return agentPost("/api/tasks/t-1/push", {});
+  };
+
+  it("asks the owner once, and pushes the same commits when the owner approves", async () => {
+    const held = await holdPush();
+    expect(held.status).toBe(202);
+    expect(await held.json()).toEqual({
+      state: "awaiting-approval",
+      escalationId: "q-1",
+      commit: "c1",
+      findings: [".github/workflows/deploy.yml:3 secrets"],
+    });
+    // Pushing the same commits again waits for the same question.
+    expect(await (await agentPost("/api/tasks/t-1/push", {})).json()).toMatchObject({
+      state: "awaiting-approval",
+      escalationId: "q-1",
+    });
+    const pr = await agentPost("/api/tasks/t-1/pull-request", { title: "t", body: "" });
+    expect(pr.status).toBe(409);
+    expect(await pr.json()).toMatchObject({ error: { code: "push-awaits-approval" } });
+    const [question, ...others] = await escalations();
+    expect(others).toEqual([]);
+    expect(question).toMatchObject({ id: "q-1", taskId: "t-1", raisedBy: "agent-a" });
+    for (const part of ["t-1", "c1", "p1", ".github/workflows/deploy.yml:3 secrets", finding.text])
+      expect(question?.question).toContain(part);
+    // The owner's screen reads the hold itself, not the question's text.
+    expect(question?.pushHold).toEqual({
+      state: "awaiting",
+      head: "c1",
+      base: "p1",
+      findings: [finding],
+      findingCount: 1,
+    });
+    expect(published).toEqual(["push t-1", "push t-1"]);
+
+    const unanswered = await ownerPost("/api/escalations/q-1/decision", answer);
+    expect(unanswered.status).toBe(400);
+    expect(await unanswered.json()).toMatchObject({ error: { code: "push-decision-required" } });
+    const approved = await ownerPost("/api/escalations/q-1/decision", {
+      ...answer,
+      push: "approve",
+    });
+    expect(approved.status).toBe(200);
+    const decided = decisionResponse.parse(await approved.json());
+    expect(decided).toMatchObject({
+      id: "q-1",
+      state: "answered",
+      push: { kind: "pushed", branch: "aiorg/t-1", commit: "c1" },
+      pushHold: { state: "approved", push: { kind: "pushed" }, head: "c1", findings: [finding] },
+    });
+    expect(published).toEqual(["push t-1", "push t-1", "push t-1 c1"]);
+    expect(branch).toEqual({ head: "c1", base: "c1" });
+    expect((await escalations())[0]?.pushHold).toEqual(decided.pushHold);
+  });
+
+  it("does not push when the commits changed after the hold, and asks again on the next push", async () => {
+    await holdPush();
+    branch = { head: "c2", base: "p1" };
+    const approved = await ownerPost("/api/escalations/q-1/decision", {
+      ...answer,
+      push: "approve",
+    });
+    expect(await approved.json()).toMatchObject({ push: { kind: "changed" } });
+    expect(branch).toEqual({ head: "c2", base: "p1" });
+    const again = await agentPost("/api/tasks/t-1/push", {});
+    expect(again.status).toBe(202);
+    expect(await again.json()).toMatchObject({
+      state: "awaiting-approval",
+      escalationId: "q-2",
+      commit: "c2",
+      spentApproval: { escalationId: "q-1", commit: "c1" },
+    });
+    expect(published).toEqual(["push t-1", "push t-1 c1", "push t-1"]);
+  });
+
+  it("does not push when the owner rejects, and gives the reason back for the same commits", async () => {
+    await holdPush();
+    const rejected = await ownerPost("/api/escalations/q-1/decision", {
+      judgment: "push しない",
+      reason: "本番の secret は渡さない",
+      push: "reject",
+    });
+    expect(await rejected.json()).toMatchObject({
+      push: { kind: "rejected" },
+      pushHold: { state: "rejected" },
+    });
+    const again = await agentPost("/api/tasks/t-1/push", {});
+    expect(again.status).toBe(409);
+    const body = await again.text();
+    expect(body).toContain("push-rejected");
+    expect(body).toContain("本番の secret は渡さない");
+    expect(published).toEqual(["push t-1", "push t-1"]);
+    expect(await escalations()).toHaveLength(1);
+    expect(branch).toEqual({ head: "c1", base: "p1" });
+  });
+
+  it("lets the executor's next push retry an approved push that failed", async () => {
+    await holdPush();
+    failNextPush = true;
+    const approved = await ownerPost("/api/escalations/q-1/decision", {
+      ...answer,
+      push: "approve",
+    });
+    expect(await approved.json()).toMatchObject({
+      push: { kind: "failed", reason: "git-failed: remote hung up" },
+    });
+    const retried = await agentPost("/api/tasks/t-1/push", {});
+    expect(retried.status).toBe(201);
+    expect(await retried.json()).toEqual({ state: "pushed", branch: "aiorg/t-1", commit: "c1" });
+    expect(published).toEqual(["push t-1", "push t-1 c1", "push t-1", "push t-1 c1"]);
+    expect(await escalations()).toHaveLength(1);
+  });
+
+  it("refuses a push decision on an escalation that holds no push", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    await agentPost("/api/tasks/t-1/escalations", { question: "A or B?" });
+    const res = await ownerPost("/api/escalations/q-1/decision", { ...answer, push: "approve" });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: { code: "no-held-push" } });
+    expect(published).toEqual([]);
+  });
+
+  it("pushes at once when the workflow changes reach no secret", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    const res = await agentPost("/api/tasks/t-1/push", {});
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ state: "pushed", branch: "aiorg/t-1", commit: "c1" });
+    expect(await escalations()).toEqual([]);
+  });
+
+  it("asks once when the same commits are pushed twice at the same time (F-0004)", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    workflowFindings = [finding];
+    const both = await Promise.all([
+      agentPost("/api/tasks/t-1/push", {}),
+      agentPost("/api/tasks/t-1/push", {}),
+    ]);
+    const ids = await Promise.all(
+      both.map(async (res) => ((await res.json()) as { escalationId: string }).escalationId),
+    );
+    expect(ids).toEqual(["q-1", "q-1"]);
+    expect(await escalations()).toHaveLength(1);
+  });
+
+  it("cannot be approved from the agent's socket", async () => {
+    await holdPush();
+    const res = await agentPost("/api/escalations/q-1/decision", { ...answer, push: "approve" });
+    expect(res.status).toBe(404);
+    expect(published).toEqual(["push t-1"]);
   });
 });
 // fetch normalizes "..", so a raw request is needed to send a traversal path as-is.

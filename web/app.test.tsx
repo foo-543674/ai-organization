@@ -1,5 +1,5 @@
 import type { ContextAddition } from "../src/contract/context-additions";
-import type { Escalation } from "../src/contract/escalations";
+import type { DecisionRequestBody, Escalation, PushHold } from "../src/contract/escalations";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { WorkBoardTask } from "../src/contract/work-board";
@@ -103,7 +103,8 @@ describe("App", () => {
           ...open,
           id,
           state: "answered" as const,
-          ...answer,
+          judgment: answer.judgment,
+          reason: answer.reason,
           decidedAt: open.raisedAt,
         };
         rows = [value];
@@ -122,6 +123,131 @@ describe("App", () => {
     await screen.findByText("A案");
     expect(screen.getByText("早い")).toBeDefined();
     expect(screen.queryByRole("button", { name: "答える" })).toBeNull();
+  });
+
+  describe("an escalation that holds a push", () => {
+    const hold: PushHold = {
+      state: "awaiting",
+      head: "1111111111111111111111111111111111111111",
+      base: "2222222222222222222222222222222222222222",
+      findings: [
+        {
+          kind: "term",
+          path: ".github/workflows/ci.yml",
+          line: 12,
+          term: "secrets",
+          text: "token: ${{ secrets.NPM_TOKEN }}",
+        },
+        { kind: "term", path: "action.yml", line: 3, term: "yaml-escape", text: '"\\x41"' },
+        { kind: "not-a-file", path: ".github/actions/link" },
+      ],
+      findingCount: 5,
+    };
+    const open: Escalation = {
+      id: "q",
+      taskId: claimed.id,
+      taskRequest: claimed.request,
+      question: "遂行役の push を止めて、オーナーの承認を待っています。",
+      raisedAt: claimed.createdAt,
+      raisedBy: "agent-a",
+      state: "open",
+      pushHold: hold,
+    };
+    const answering = (pushHold: PushHold) => {
+      const sent: DecisionRequestBody[] = [];
+      const api: ApiClient = {
+        ...fakeApi([]).api,
+        fetchEscalations: () => Promise.resolve({ ok: true, value: [open] }),
+        answerEscalation: (id, answer) => {
+          sent.push(answer);
+          return Promise.resolve({
+            ok: true,
+            value: {
+              ...open,
+              id,
+              state: "answered",
+              judgment: answer.judgment,
+              reason: answer.reason,
+              decidedAt: open.raisedAt,
+              pushHold,
+            },
+          });
+        },
+      };
+      return { api, sent };
+    };
+    const fill = () => {
+      fireEvent.change(screen.getByLabelText("判断"), { target: { value: "出してよい" } });
+      fireEvent.change(screen.getByLabelText("理由"), { target: { value: "名前だけ" } });
+    };
+
+    it("shows the commits and every finding: file, line, term and the line itself", async () => {
+      render(<App api={answering(hold).api} />);
+      const section = await screen.findByRole("region", { name: "止めた push" });
+      const text = section.textContent;
+      expect(text).toContain(hold.head);
+      expect(text).toContain(hold.base);
+      expect(text).toContain(
+        ".github/workflows/ci.yml:12 secrets | token: ${{ secrets.NPM_TOKEN }}",
+      );
+      expect(text).toContain("action.yml:3 YAML のエスケープ・タグ");
+      expect(text).toContain(".github/actions/link シンボリックリンクかサブモジュール");
+      // Five findings, three kept.
+      expect(text).toContain("ほか 2 件");
+      expect(screen.queryByRole("button", { name: "答える" })).toBeNull();
+    });
+
+    it.each([
+      ["push を承認", "approve", { kind: "pushed" }, "push を承認し、push しました"],
+      ["push を却下", "reject", undefined, "push を却下しました"],
+    ] as const)("answers with %s and shows the outcome", async (button, push, pushed, outcome) => {
+      const decided: PushHold =
+        pushed === undefined
+          ? { ...hold, state: "rejected" }
+          : { ...hold, state: "approved", push: pushed };
+      const { api, sent } = answering(decided);
+      render(<App api={api} />);
+      await screen.findByRole("region", { name: "止めた push" });
+      fill();
+      fireEvent.click(screen.getByRole("button", { name: button }));
+      expect(await screen.findByText(outcome)).toBeDefined();
+      expect(sent).toEqual([{ judgment: "出してよい", reason: "名前だけ", push }]);
+      expect(screen.queryByRole("button", { name: button })).toBeNull();
+    });
+
+    it("shows an approval whose push did not go out, and why", async () => {
+      const changed: PushHold = { ...hold, state: "approved", push: { kind: "changed" } };
+      const failed: PushHold = {
+        ...hold,
+        state: "approved",
+        push: { kind: "not-pushed", failure: "github-failed: 403" },
+      };
+      for (const [decided, outcome] of [
+        [changed, /遂行役のコミットが変わっていたので push していません/],
+        [failed, /push に失敗しました .*: github-failed: 403/],
+      ] as const) {
+        const { api } = answering(decided);
+        render(<App api={api} />);
+        await screen.findByRole("region", { name: "止めた push" });
+        fill();
+        fireEvent.click(screen.getByRole("button", { name: "push を承認" }));
+        expect(await screen.findByText(outcome)).toBeDefined();
+        cleanup();
+      }
+    });
+
+    it("shows the server's refusal instead of the answer", async () => {
+      const api: ApiClient = {
+        ...answering(hold).api,
+        answerEscalation: () => Promise.resolve({ ok: false, message: "答えられませんでした" }),
+      };
+      render(<App api={api} />);
+      await screen.findByRole("region", { name: "止めた push" });
+      fill();
+      fireEvent.click(screen.getByRole("button", { name: "push を却下" }));
+      expect((await screen.findByRole("alert")).textContent).toBe("答えられませんでした");
+      expect(screen.getByRole("button", { name: "push を承認" })).toBeDefined();
+    });
   });
 
   it("shows each task with the agent working on it", async () => {

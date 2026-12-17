@@ -13,8 +13,9 @@ import { answerEscalation } from "../../application/answer-escalation.js";
 import { raiseEscalation, type RaiseEscalationDeps } from "../../application/raise-escalation.js";
 import { showEscalations } from "../../application/show-escalations.js";
 import {
-  decisionBody,
+  decisionRequestBody,
   raiseEscalationBody,
+  type DecisionResponse,
   type EscalationsResponse,
   type RaiseEscalationResponse,
 } from "../../contract/escalations.js";
@@ -36,7 +37,7 @@ import {
   type PublishRefused,
   type PublishTaskCodeDeps,
 } from "../../application/publish-task-code.js";
-import { commitBody, pullRequestBody } from "../../contract/code-publication.js";
+import { commitBody, pullRequestBody, type PushResponse } from "../../contract/code-publication.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
 import {
   parseCommitMessage,
@@ -126,6 +127,29 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
     }
     case "content-check-unavailable":
       sendError(res, 503, refused.kind, `Nothing is published unchecked: ${refused.reason}`);
+      return;
+    case "workflow-needs-approval":
+      // Turned into an escalation by the use case; never answered as such.
+      sendError(res, 409, refused.kind, "The push needs the owner's approval");
+      return;
+    case "changed-since-approval":
+      sendError(res, 409, refused.kind, "The task's commits changed while pushing; push again");
+      return;
+    case "push-rejected":
+      sendError(
+        res,
+        409,
+        refused.kind,
+        `The owner rejected pushing ${refused.commit} (escalation ${refused.escalationId}): ${refused.reason} Change the workflow, replace the commits not yet pushed (aiorg commit --replace-unpushed) and push again.`,
+      );
+      return;
+    case "push-awaits-approval":
+      sendError(
+        res,
+        409,
+        refused.kind,
+        `Nothing is pushed yet: the push waits for the owner's approval (escalation ${refused.escalationId}). The server pushes it if the owner approves; open the pull request after that.`,
+      );
       return;
     case "git-failed":
     case "github-failed":
@@ -468,7 +492,29 @@ export const createAgentListener = (
       });
       result = made.ok ? ok({ commit: made.value.commit, parent: made.value.parent }) : made;
     } else if (action === "push") {
-      result = await pushCode(caller);
+      const pushed = await pushCode(caller);
+      if (!pushed.ok) {
+        sendPublishRefusal(res, pushed.error);
+        return;
+      }
+      const done = pushed.value;
+      const response: PushResponse =
+        done.kind === "pushed"
+          ? { state: "pushed", branch: done.branch, commit: done.commit }
+          : {
+              state: "awaiting-approval",
+              escalationId: done.escalationId,
+              commit: done.commit,
+              findings: done.findings.map((finding) =>
+                finding.kind === "term"
+                  ? `${finding.path}:${String(finding.line)} ${finding.term}`
+                  : `${finding.path} not-a-file`,
+              ),
+              ...(done.spentApproval === undefined ? {} : { spentApproval: done.spentApproval }),
+            };
+      // 202: an awaiting push is accepted, and the server pushes it once the owner approves.
+      sendJson(res, response.state === "pushed" ? 201 : 202, response);
+      return;
     } else if (action === "pull-request") {
       const body = pullRequestBody.safeParse(raw.value);
       const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;
@@ -589,24 +635,51 @@ export const createOwnerListener = (deps: RequestListenerDeps, key: string): Lis
       sendBodyFailure(res, raw.error);
       return;
     }
-    const body = decisionBody.safeParse(raw.value);
+    const body = decisionRequestBody.safeParse(raw.value);
     if (!body.success) {
-      sendError(res, 400, "invalid-request", "Body must be { judgment, reason }");
+      sendError(
+        res,
+        400,
+        "invalid-request",
+        'Body must be { judgment, reason, push? } with push "approve" or "reject"',
+      );
       return;
     }
+    const { judgment, reason, push } = body.data;
     const result = await answer({
       organizationId: deps.organizationId,
       escalationId: id.value,
-      ...body.data,
+      judgment,
+      reason,
+      ...(push === undefined ? {} : { push: push === "approve" ? "approved" : "rejected" }),
     });
     if (result.ok) {
-      sendJson(res, 200, toEscalation(result.value));
+      const response: DecisionResponse = {
+        ...toEscalation(result.value),
+        state: "answered",
+        judgment: result.value.decision.judgment,
+        reason: result.value.decision.reason,
+        decidedAt: result.value.decision.decidedAt.toISOString(),
+        ...(result.value.push === undefined ? {} : { push: result.value.push }),
+      };
+      sendJson(res, 200, response);
       return;
     }
     switch (result.error.kind) {
       case "invalid-decision-judgment":
       case "invalid-decision-reason":
         sendError(res, 400, "invalid-request", "Invalid judgment or reason");
+        return;
+      case "push-decision-required":
+        sendError(
+          res,
+          400,
+          result.error.kind,
+          'This escalation holds a push: answer with "push": "approve" or "push": "reject"',
+        );
+        return;
+      case "no-held-push":
+        sendError(res, 400, result.error.kind, "This escalation holds no push; leave out push");
         return;
       case "not-found":
         sendError(res, 404, "not-found", "Escalation not found");

@@ -26,6 +26,13 @@ export const TOKEN_PERMISSIONS = {
   actions: "read",
 } as const;
 
+/**
+ * Added for a push that changes workflows or actions (the owner gave the App Workflows write,
+ * 2026-12-17). Such a push goes out only after the content checks, and after the owner's
+ * approval when its workflows may reach secrets (ADR 0007).
+ */
+export const WORKFLOW_PERMISSIONS = { workflows: "write" } as const;
+
 export interface PullRequest {
   readonly number: number;
   readonly url: string;
@@ -43,7 +50,12 @@ export interface CheckRun {
 
 /** Calls GitHub's API for the Organization's code repository. */
 export interface GitHubRepositoryApi {
-  issueToken(): Promise<Result<string, string>>;
+  /**
+   * With `workflows`, the token may also change workflow files (GitHub refuses a push that adds or
+   * changes .github/workflows without it). Asked for only for such pushes, so an installation
+   * without that permission still publishes everything else.
+   */
+  issueToken(options?: { readonly workflows: boolean }): Promise<Result<string, string>>;
   findOpenPullRequest(
     token: string,
     branch: string,
@@ -186,7 +198,9 @@ export const gitHubRepositoryApi = (
 
   const bearer = (token: string) => `Bearer ${token}`;
 
-  const issueToken = async (): Promise<Result<string, string>> => {
+  const issueToken = async (options?: {
+    readonly workflows: boolean;
+  }): Promise<Result<string, string>> => {
     let jwt: string;
     try {
       jwt = appJwt(settings.appId, await settings.privateKey(), nowSeconds());
@@ -213,7 +227,13 @@ export const gitHubRepositoryApi = (
       {
         method: "POST",
         authorization: bearer(jwt),
-        body: { repositories: [settings.repository], permissions: TOKEN_PERMISSIONS },
+        body: {
+          repositories: [settings.repository],
+          permissions:
+            options?.workflows === true
+              ? { ...TOKEN_PERMISSIONS, ...WORKFLOW_PERMISSIONS }
+              : TOKEN_PERMISSIONS,
+        },
       },
     );
     return issued.ok ? ok(issued.value.token) : issued;
