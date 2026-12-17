@@ -4,23 +4,6 @@
 
 返事は、依頼ごとに「選んだ案と理由」を書いてもらえれば足りる。理由はコンテキストの更新に使う。
 
-## DR-0023: workflow の判定を job に絞った (DR-0022 の決定 B) ことで残る 3 つの経路を確かめ、あれば受け入れるか
-
-- 状態: open
-- 問い: 作業先の 2 つのリポジトリの workflow に、次の 3 つがあるか確かめてほしい。あれば、決定 B のもとでは遂行役の push が承認待ちにならずに通る経路が残るので、受け入れるか、判定を広げるかを決めてほしい。(1) 変えていない job が自分で書いた `permissions` の `write` (同じリポジトリの push・`pull_request` の run では ref によらず書き込みのトークンがその job に渡る)。(2) `id-token: write` の job が、AWS 以外の受け手に OIDC のトークンを使うこと (トークンはどの ref でも作れる)。(3) `pull_request_target`・`workflow_run` 等、main の文脈で走る workflow が PR の head や artifact を checkout して動かすこと (main の environment の secret と main の OIDC の信頼のもとで、遂行役の変えたファイルが走る)。どれも、変えた job が `needs` の outputs・artifact で値を渡す経路 (ADR 0007「引き受けること」(e)) と、変えたスクリプトをその job が呼ぶ経路 ((c)) で届く
-- 止めた理由: 確かめるのに作業先のリポジトリの workflow を読む必要があり、AI はそれを読めない (仕事の端末の中にあり、名前も業務の文脈。AGENTS.md「判断を求めるとき」の 2 つ目、必要な権限がない)。あったときに受け入れるかは、既知のリスクを残したまま受け入れることの判断 (AGENTS.md「確認が必要なこと」の 4 行目)。DR-0022 の前提として確かめた 4 つの事実 (2026-12-17) は run の ref で secret と AWS の資格情報を絞ることまでで、この 3 つを含まない (ブランチ `feat/workflow-secret-gate` のレビューの指摘 F-0009・F-0011)
-- 判断してほしい観点: (1)〜(3) のどれかがあったとき、承認の回数を絞ること (決定 B) と、その job を経る経路を承認待ちに回すこと のどちらを重く見るか
-- 選択肢:
-  - A. **確かめて、どれも無ければこのまま (確かめた事実として ADR 0007 (c) の NOTE を書き直す)。あれば、その job を経る経路を見てから決め直す** (推奨)
-  - B. 確かめずに、このまま受け入れる
-  - C. 確かめずに、決定 B を戻してファイル全体で見る (secret を持つ job があるファイルは、1 行変えるたびに承認)
-- 推奨: A。理由: 確かめる手間は、2 つのリポジトリの `.github/workflows/` で `write`・`id-token`・`pull_request_target`・`workflow_run` を探して読むだけで小さい。前の 4 つの事実と同じく、設定の名前とファイルを読むだけで済み、値を読まなくてよい。無ければ決定 B の承認の減り方を保てる。あったときは、その job が `if` や environment で main・リリースのタグに絞られているか等で穴の大きさが変わるので、見てから決めるほうが判断の材料がそろう
-- 確かめ方: 作業先の `.github/workflows/` で、(1) job の `permissions` に `write` があるか、あればその job が `if` や environment で main・リリースのタグに絞られているか、(2) `id-token: write` の job が OIDC のトークンを渡す先、(3) `pull_request_target`・`workflow_run` の trigger と、その job が PR の head・artifact を checkout して動かすか。返してほしいもの: それぞれ「無い」か、あればその形 (リポジトリ名・secret の名前・job の名前は書かずに)
-- 暫定で進めた内容: 決定 B の判定をそのまま入れた (ブランチ `feat/workflow-secret-gate`)。3 つの経路は ADR 0007「引き受けること」(c) の (c-1)〜(c-3) に未検証の NOTE として書き、見直しのきっかけに足した
-- 差し替えの費用: C、または A で穴があって判定を広げるときは、`findWorkflowSecretUse` の job の範囲 (`src/infrastructure/code/workflow-jobs.ts` の `workflowReadScope`) を、`needs` でつながる job まで広げるか、ファイル全体に戻す。半日以内
-- 裁定を待っているもの: 遂行役に作業先のリポジトリの workflow を変える仕事を渡すこと (決定 B のもとで穴が残りうるため)。ブランチ `feat/workflow-secret-gate` の push は待たない (どの選択肢でも差し替えは判定を広げる側だけで、半日以内。遂行役に本物の作業先を渡すのはこのブランチの後)
-- 依頼の前提: DR-0022 の決定 B と、その前提の 4 つの事実 (DR-0022「依頼の前提」)
-
 ## DR-0009: 箱の外向きの通信を、許した宛先だけに絞るか
 
 - 状態: open
@@ -39,6 +22,31 @@
 - a3 をこの依頼の裁定を待たずに進めた判断 (AI、2026-12-16。ADR 0007 決定 5): 遂行役が読む外から来た中身を、本体が返す「自分の PR の番号と URL、本体が最後に push したコミットの CI の結論、落ちた Actions のジョブのログの末尾」だけに絞った (仮)。PR・issue のコメントとレビューを読む口は作らない (公開リポジトリでは誰でも書ける)。CI のログは、遂行役の push したコミットとオーナーの流れでマージされた base を CI が動かした出力で、第三者が自由に書く場所ではない (依存の作者の書いた文は混じりうる。ADR 0007「引き受けること」)。加えて、(1) 遂行役に通信する道具を足していない (Bash は `aiorg` と引数なしの `git status`・`git diff` だけ)、(2) GitHub のトークンは本体が持ち、遂行役に渡さない、(3) 外に出る唯一の経路 (push と PR) は、本体が業務の語の一覧と箱の秘密の値に照らしてから通す。だから推奨 A の「外から来た中身を読む段に進む前に絞る」の危険 (持ち出し) は、通信を絞らなくても a3 の範囲では仕組みで閉じている、と判断した。PR のコメントを読ませる段に進むときは、この判断を見直し、先に裁定を求める
 - 依頼の前提: 箱の中のエージェントは Role ごとに道具を絞った Claude Code (ADR 0004 決定 8)。推奨の理由は、エージェントがコードを実行せず、通信する道具 (`curl` 等) を持たないことに拠る。計画の a1 は、遂行役に作業ツリーの読み書き (Edit・Write) と、通信もコードの実行もしない `git status`・`git diff` だけを足すので、この前提の中にある (作業ツリーで git の hook や設定のコマンドが走らないようにする)。a3 は `aiorg commit` / `push` / `pr` / `checks` を足すが、どれも本体に頼むだけで、遂行役のプロセスは通信もコードの実行もしない。コードを実行する道具 (テスト・依存の取得) や通信する道具を足すと前提が崩れ、そのときはこの依頼の裁定が先に要る (2026-12-16 に書き直した)
 - 許可の一覧との関係 (2026-12-16): 許す宛先は設計にも裁定にも答えが無いので、許可の一覧 `tests/agent-policy.yaml` に前もって書いていない。B を選ぶと箱に `NET_ADMIN`・`NET_RAW` が要り、compose の検査 (`cap_add` を許していない) と一覧の変更になる。DR-0010 は守りを緩めない C になったので、まとめる相手が無くなった。B を選んだときに 1 回の承認の依頼で出す (2026-12-16 に更新)
+
+## DR-0023: workflow の判定を job に絞った (DR-0022 の決定 B) ことで残る 3 つの経路を確かめ、あれば受け入れるか
+
+- 状態: answered
+- 裁定: **A** (2026-12-17、オーナー)。オーナーが作業先の 2 つのリポジトリの `.github/workflows/` を読んで確かめた (値は読んでいない)。推奨 A のとおり、job で区切る判定 (DR-0022 の決定 B) のまま進める
+- 確かめた事実 (オーナーが返したもの。リポジトリ名・secret の名前・job の名前は書かない):
+  - (1) 変えていない job が自分で書いた `permissions` の `write`: `pull_request` で動く CI の workflow には `id-token: write` を持つ job があるが、AWS の role はブランチと PR の run を信頼しないので使えない。`contents: write` 等の write を持つ job は、main だけの environment の job か、main への push・タグ・手動起動でだけ動く workflow にある。push のトリガーは CI の workflow も main だけ (`aiorg/` のブランチへの push では CI は動かず、PR の `pull_request` で動く)
+  - (2) `id-token: write` の受け手: `audience` の指定は無く、使っているのは AWS の資格情報の取得だけ
+  - (3) `pull_request_target`・`workflow_run`: 片方のリポジトリの受け入れの判定の workflow にある。どれも既定ブランチを checkout し (`persist-credentials: false`)、PR の head は checkout しない。CI の run が残した証跡の artifact を main の台本がデータとして読み、`checks: write`・`pull-requests: write` のトークンで結果を書く。台本が artifact をデータとしてだけ扱うかは、そのリポジトリの側の設計 (このリポジトリの判定の外)
+- 裁定の理由: (1)・(2) から、`aiorg/<Task の id>` のブランチの push と、その PR の `pull_request` で走る run (ref が main でもリリースのタグでもないもの) で変えていない job が持つ書き込みは `id-token: write` だけで、そのトークンは AWS にしか使われず AWS が断る。その PR をきっかけに既定のブランチの文脈で走る (3) の job は、この絞りの外で、`checks: write`・`pull-requests: write` を持ち、遂行役が CI の run を通して左右できる artifact を読む。PR の head は動かさないので、残るのは artifact の扱いで、閉じているかは作業先の受け入れの判定の台本の設計に任せる (このリポジトリの判定の外)。遂行役がその台本を変える PR を出したときに、その PR の受け入れで見る
+- 反映先: ADR 0007「引き受けること」(c) の NOTE を確かめた事実に書き直し、(e) と「見直しのきっかけ」の決定 8 を確かめた形に合わせた。判定 (`src/infrastructure/code/workflow-jobs.ts`・`published-content.ts`) は変えない
+- 裁定で解けたもの: 遂行役に作業先のリポジトリの workflow を変える仕事を渡すこと (この依頼の裁定を待っていた)
+- 問い: 作業先の 2 つのリポジトリの workflow に、次の 3 つがあるか確かめてほしい。あれば、決定 B のもとでは遂行役の push が承認待ちにならずに通る経路が残るので、受け入れるか、判定を広げるかを決めてほしい。(1) 変えていない job が自分で書いた `permissions` の `write` (同じリポジトリの push・`pull_request` の run では ref によらず書き込みのトークンがその job に渡る)。(2) `id-token: write` の job が、AWS 以外の受け手に OIDC のトークンを使うこと (トークンはどの ref でも作れる)。(3) `pull_request_target`・`workflow_run` 等、main の文脈で走る workflow が PR の head や artifact を checkout して動かすこと (main の environment の secret と main の OIDC の信頼のもとで、遂行役の変えたファイルが走る)。どれも、変えた job が `needs` の outputs・artifact で値を渡す経路 (ADR 0007「引き受けること」(e)) と、変えたスクリプトをその job が呼ぶ経路 ((c)) で届く
+- 止めた理由: 確かめるのに作業先のリポジトリの workflow を読む必要があり、AI はそれを読めない (仕事の端末の中にあり、名前も業務の文脈。AGENTS.md「判断を求めるとき」の 2 つ目、必要な権限がない)。あったときに受け入れるかは、既知のリスクを残したまま受け入れることの判断 (AGENTS.md「確認が必要なこと」の 4 行目)。DR-0022 の前提として確かめた 4 つの事実 (2026-12-17) は run の ref で secret と AWS の資格情報を絞ることまでで、この 3 つを含まない (ブランチ `feat/workflow-secret-gate` のレビューの指摘 F-0009・F-0011)
+- 判断してほしい観点: (1)〜(3) のどれかがあったとき、承認の回数を絞ること (決定 B) と、その job を経る経路を承認待ちに回すこと のどちらを重く見るか
+- 選択肢:
+  - A. **確かめて、どれも無ければこのまま (確かめた事実として ADR 0007 (c) の NOTE を書き直す)。あれば、その job を経る経路を見てから決め直す** (推奨)
+  - B. 確かめずに、このまま受け入れる
+  - C. 確かめずに、決定 B を戻してファイル全体で見る (secret を持つ job があるファイルは、1 行変えるたびに承認)
+- 推奨: A。理由: 確かめる手間は、2 つのリポジトリの `.github/workflows/` で `write`・`id-token`・`pull_request_target`・`workflow_run` を探して読むだけで小さい。前の 4 つの事実と同じく、設定の名前とファイルを読むだけで済み、値を読まなくてよい。無ければ決定 B の承認の減り方を保てる。あったときは、その job が `if` や environment で main・リリースのタグに絞られているか等で穴の大きさが変わるので、見てから決めるほうが判断の材料がそろう
+- 確かめ方: 作業先の `.github/workflows/` で、(1) job の `permissions` に `write` があるか、あればその job が `if` や environment で main・リリースのタグに絞られているか、(2) `id-token: write` の job が OIDC のトークンを渡す先、(3) `pull_request_target`・`workflow_run` の trigger と、その job が PR の head・artifact を checkout して動かすか。返してほしいもの: それぞれ「無い」か、あればその形 (リポジトリ名・secret の名前・job の名前は書かずに)
+- 暫定で進めた内容 (裁定の前): 決定 B の判定をそのまま入れた (ブランチ `feat/workflow-secret-gate`)。3 つの経路は ADR 0007「引き受けること」(c) の (c-1)〜(c-3) に未検証の NOTE として書き、見直しのきっかけに足した (裁定の後に、確かめた事実に書き直した)
+- 差し替えの費用: C、または A で穴があって判定を広げるときは、`findWorkflowSecretUse` の job の範囲 (`src/infrastructure/code/workflow-jobs.ts` の `workflowReadScope`) を、`needs` でつながる job まで広げるか、ファイル全体に戻す。半日以内
+- 裁定を待っていたもの: 遂行役に作業先のリポジトリの workflow を変える仕事を渡すこと (決定 B のもとで穴が残りうるため)。ブランチ `feat/workflow-secret-gate` の push は待たない (どの選択肢でも差し替えは判定を広げる側だけで、半日以内。遂行役に本物の作業先を渡すのはこのブランチの後)
+- 依頼の前提: DR-0022 の決定 B と、その前提の 4 つの事実 (DR-0022「依頼の前提」)
 
 ## DR-0010: 箱の中の作業用コンテナ (rootless Podman) と画面の確認 (Chromium) のために、箱の守りを緩めるか
 
@@ -77,7 +85,7 @@
 - 残る未確認と穴: ADR 0007 の「引き受けること」(途中のコミットの workflow、変えていない workflow が変えたファイルを読む経路、本物の GitHub での `workflows: write` のトークン、画面の承認・却下を本物のブラウザで押していないこと)
 - 裁定の後のオーナーの答え (2026-12-17、前の会話の「判断を仰ぎたい点」への答え): (1) `docs/design/architecture.md`「コードの公開」に push の保留とトークンの `workflows` の書き込みを書く。(2) 画面に「push を承認」「push を却下」を付け、当たったファイル・行番号・語とコミットの SHA を出す (承認・却下に API しか使えないと、オーナーが承認できる経路が実際には無いため)。同じブランチに入れた。(3) 作業先の 2 つのリポジトリの GITHUB_TOKEN の既定の権限 (`default_workflow_permissions`) は `read` だった (オーナーが確かめた)。`permissions` で `write` に上げる書き方は判定が承認待ちに回すので、そのままでよい
 - 判定の範囲の決定 B (オーナーの決定、2026-12-17): ファイル全体で見ると、作業先のリポジトリの `ci.yml` (もともと `secrets` を main だけの environment の job に、`id-token: write` を main とリリースのタグだけに信頼された role の job に持つ) を 1 行変えるたびに承認になる。承認の回数を絞るため、承認待ちに回すのは、変わった行そのものに語があるか、変わった行が属する job (`jobs.<id>`) の中に語があるときだけにした。job の外 (トップレベルの `on`・`permissions`・`env`・`defaults` 等) の行が変わったときはファイル全体で見る。action・新しいファイルは今までどおりファイル全体。すり抜けの書き方の扱いは保ち、job の区切りが読めないとき (YAML として読めない、字下げが判定できない、アンカー・エイリアスで job をまたぐ等) はファイル全体。差分は本体が push する先からの差で取り、途中のコミットは見ない。AI が決めたこと: 行を消したところは、直前の行 (代わりの行が無ければ直後の行も) を変わった行として扱う (job の `if` を消す変更を、その job の変更として見るため)。job のキーの行が変わったときは 1 つ前の job も読む (キーを差し込んで、前の job の残りの行を新しい job に移す変更を見るため)。job の区切りは `yaml` のパッケージで読む (行の字下げだけで読むと、複数行の文字列などで読み違えて取りこぼすため)。反映先: ADR 0007 決定 8、`src/infrastructure/code/workflow-jobs.ts`・`published-content.ts`・`task-worktrees.ts` (`changedLinesInPatch`)
-- 依頼の前提 (オーナーが作業先の 2 つのリポジトリで確かめた事実、2026-12-17。設定の名前とファイルだけを読み、値は読んでいない): リポジトリの secret は無く、environment に置いた secret は main だけに絞った environment にある。AWS の OIDC の信頼の条件は `refs/heads/main` とリリースのタグに限られている (インフラのリポジトリの Terraform のモジュールの既定)。Organization の secret はこの 2 つのリポジトリから見えるが、今ある workflow はどれも使っていない。workflow のトークンの既定の権限は `read`。この事実から言えるのは、`aiorg/<Task の id>` のブランチの push と `pull_request` の run では、変えていない job に environment の secret と AWS の資格情報が渡らないことまで。事実が含まない 3 つの経路 (変えていない job が自分で書いた `permissions` の `write`、`id-token: write` の job の AWS 以外の受け手、main の文脈で走る `pull_request_target`・`workflow_run` 等が PR の側のファイルを動かすこと) は未確認で、DR-0023 に積んだ (ADR 0007「引き受けること」(c) の (c-1)〜(c-3) と NOTE)。environment の保護や OIDC の信頼が main 以外に広がる、リポジトリの secret が置かれる、変えていない workflow が Organization の secret を使うようになる、既定の権限が「読み書き」になる、(c-1)〜(c-3) のどれかがある・できる、のどれかが起きたら、変えていない job が変えたファイルを読む経路が開くので見直す (ADR 0007「引き受けること」の (a)・(c)・(e))
+- 依頼の前提 (オーナーが作業先の 2 つのリポジトリで確かめた事実、2026-12-17。設定の名前とファイルだけを読み、値は読んでいない): リポジトリの secret は無く、environment に置いた secret は main だけに絞った environment にある。AWS の OIDC の信頼の条件は `refs/heads/main` とリリースのタグに限られている (インフラのリポジトリの Terraform のモジュールの既定)。Organization の secret はこの 2 つのリポジトリから見えるが、今ある workflow はどれも使っていない。workflow のトークンの既定の権限は `read`。この事実から言えるのは、`aiorg/<Task の id>` のブランチの push と `pull_request` の run では、変えていない job に environment の secret と AWS の資格情報が渡らないことまで。事実が含まない 3 つの経路 (変えていない job が自分で書いた `permissions` の `write`、`id-token: write` の job の AWS 以外の受け手、main の文脈で走る `pull_request_target`・`workflow_run` 等が PR の側のファイルを動かすこと) は未確認で、DR-0023 に積んだ (ADR 0007「引き受けること」(c) の (c-1)〜(c-3))。DR-0023 でオーナーが確かめ、決定 B のまま進めることになった (2026-12-17)。environment の保護や OIDC の信頼が main 以外に広がる、リポジトリの secret が置かれる、変えていない workflow が Organization の secret を使うようになる、既定の権限が「読み書き」になる、(c-1)〜(c-3) で DR-0023 が確かめた形が変わる (ADR 0007「見直しのきっかけ」の決定 8)、のどれかが起きたら、変えていない job が変えたファイルを読む経路が開くので見直す (ADR 0007「引き受けること」の (a)・(c)・(e))
 
 ## DR-0021: ブラウザ係の読むだけの作業で、オーナーの名前での発信を仕組みで止めきれない危険を受け入れるか
 
