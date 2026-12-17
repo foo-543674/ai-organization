@@ -112,6 +112,25 @@ describe("sqliteEscalationRepository", () => {
       agentId: agent,
       head: "h",
       base: "b",
+      // The findings keep their order and both shapes; the count includes those not kept.
+      findings: [
+        {
+          kind: "term" as const,
+          path: ".github/workflows/ci.yml",
+          line: 7,
+          term: "secrets" as const,
+          text: "token: ${{ secrets.NPM }}",
+        },
+        { kind: "not-a-file" as const, path: ".github/actions/x" },
+        {
+          kind: "term" as const,
+          path: "action.yml",
+          line: 1,
+          term: "yaml-escape" as const,
+          text: '"\\x41"',
+        },
+      ],
+      findingCount: 5,
     };
     await expect(
       escalations.raise(open, raised, { ...hold, taskId: "x" as TaskId }),
@@ -119,6 +138,8 @@ describe("sqliteEscalationRepository", () => {
     expect(await escalations.list(org)).toEqual([]);
     expect(await escalations.raise(open, raised, hold)).toMatchObject({ ok: true });
     expect(await holds.latestFor(org, task.id)).toEqual(hold);
+    expect(await holds.list(org)).toEqual([hold]);
+    expect(await holds.list("other" as OrganizationId)).toEqual([]);
     expect(await holds.tasksWithPendingPush(org)).toEqual([task.id]);
     // A second awaiting hold of the same commits is a bug (the use case asks once): not stored.
     const second = "q2" as EscalationId;

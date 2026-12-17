@@ -88,8 +88,12 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
     "SELECT * FROM escalations WHERE organization_id = ? ORDER BY raised_at, rowid",
   );
   const insertHold = db.prepare(
-    `INSERT INTO push_holds (escalation_id, organization_id, task_id, head, base)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO push_holds (escalation_id, organization_id, task_id, head, base, finding_count)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  );
+  const insertFinding = db.prepare(
+    `INSERT INTO push_hold_findings (escalation_id, ordinal, kind, path, line, term, text)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
   );
   const decideHold = db.prepare(
     `UPDATE push_holds SET decision = ?, push = ?
@@ -146,8 +150,18 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
             raisedBy,
           );
           if (Number(result.changes) === 1) {
-            if (hold !== undefined)
-              insertHold.run(id, organizationId, taskId, hold.head, hold.base);
+            if (hold !== undefined) {
+              const { head, base, findings, findingCount } = hold;
+              insertHold.run(id, organizationId, taskId, head, base, findingCount);
+              for (const [ordinal, finding] of findings.entries()) {
+                if (finding.kind === "term") {
+                  const { path, line, term, text } = finding;
+                  insertFinding.run(id, ordinal, "term", path, line, term, text);
+                } else {
+                  insertFinding.run(id, ordinal, "not-a-file", finding.path, null, null, null);
+                }
+              }
+            }
             announce(item, event);
             return ok(item);
           }

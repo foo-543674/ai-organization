@@ -12,7 +12,12 @@ import type {
 import { raiseEscalation } from "../domain/escalation.js";
 import { parseEscalationQuestion } from "../domain/escalation-question.js";
 import type { EscalationId, OrganizationId, TaskId } from "../domain/ids.js";
-import { nextHeldPushStep, type ApprovedPush, type PushHold } from "../domain/push-hold.js";
+import {
+  keepFindings,
+  nextHeldPushStep,
+  type ApprovedPush,
+  type PushHold,
+} from "../domain/push-hold.js";
 import { err, ok, type Result } from "../domain/result.js";
 import { heldBy, type CompletionRefused } from "../domain/task.js";
 import type {
@@ -240,6 +245,7 @@ const pushInTurn = (
         agentId: input.identity.agentId,
         head: commits.head,
         base: commits.base,
+        ...keepFindings(findings),
       },
     );
     if (!raised.ok) return raised;

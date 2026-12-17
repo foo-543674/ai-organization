@@ -196,20 +196,9 @@ NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通�
 
 7. 次のどれかになったら、`box logs box` の `agent run ended with ...`・`task <id> abandoned` の行と、画面の成果・出力の末尾を判断依頼に書く (業務の語は書かない): `github-failed` (App の権限・インストール・鍵の誤り。理由の文に GitHub の答えが出る)、`content-check-unavailable` (一覧が無い・読めない・空・他のユーザーが読める)、遂行役が規則のコマンド (`./dev` 等) を打とうとして許可で断られ続ける、CI のログを読んでも直せずに止まる
 
-8. secret に触れうる workflow の push を承認する (DR-0022、ADR 0007 決定 8)。遂行役の push が `.github/workflows/`・`.github/actions/`・`action.yml` を変え、変更後のファイルに `secrets`・`id-token`・`environment`・`write` (コメントの中も) か YAML のエスケープ・タグがあると、本体は push せずにエスカレーションを出す。遂行役は待たずに作業を続ける。画面の判断の一覧に、Task の id・コミット・当たったファイルと行と語が出る。画面からはまだ承認・却下を付けて答えられないので、API で答える (`push` を付けずに答えると断られる)
+8. secret に触れうる workflow の push を承認する (DR-0022、ADR 0007 決定 8)。遂行役の push が `.github/workflows/`・`.github/actions/`・`action.yml` を変え、変更後のファイルに `secrets`・`id-token`・`environment`・`write` (コメントの中も) か YAML のエスケープ・タグがあると、本体は push せずにエスカレーションを出す。遂行役は待たずに作業を続ける。画面の「判断の要求」に、その要求が「止めた push」として、コミット (と直前の公開コミット) の SHA と、当たったファイル・行番号・語・その行が出る (100 件を超えた分は件数だけ)。判断と理由を書いて「push を承認」か「push を却下」を押す。承認すると、本体は保留したコミットがまだ遂行役の先頭ならそのまま push する。却下の理由は遂行役に返る
 
-   ```sh
-   # 承認: 本体が、保留したコミットがまだ遂行役の先頭なら、そのまま push する
-   curl -s -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
-     -d '{"judgment":"push してよい","reason":"<理由>","push":"approve"}' \
-     http://127.0.0.1:8787/api/escalations/<id>/decision
-   # 却下: push しない。理由は遂行役に返る
-   curl -s -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
-     -d '{"judgment":"push しない","reason":"<理由>","push":"reject"}' \
-     http://127.0.0.1:8787/api/escalations/<id>/decision
-   ```
-
-   答えの `push` を見る: `pushed` (コミットとブランチ)、`changed` (承認の前に遂行役がコミットを変えていた。push していない。遂行役の次の `aiorg push` が新しく聞き直す)、`failed` (理由。遂行役の次の `aiorg push` が同じコミットで push し直す)、`rejected`。NOTE: 未検証。本物の GitHub で、`workflows: write` を足したトークンで workflow の push が通ることは観測していない (ADR 0007「引き受けること」)。確かめ方: secret に触れない workflow を足す依頼 (承認なしで push される) と、`${{ secrets.<名前> }}` を使う workflow を足す依頼 (承認の後に push される) を出す
+   答えた後、回答済みの要求に結果が出る: 「push しました」、「遂行役のコミットが変わっていたので push していません」(承認の前に遂行役がコミットを変えていた。遂行役の次の `aiorg push` が新しく聞き直す)、「push に失敗しました」と理由 (遂行役の次の `aiorg push` が同じコミットで push し直す)、「push を却下しました」。API で答えるときは、`POST /api/escalations/<id>/decision` の本文に `"push": "approve"` か `"push": "reject"` を足す (足さずに答えると断られる)。NOTE: 未検証。本物の GitHub で、`workflows: write` を足したトークンで workflow の push が通ることは観測していない (ADR 0007「引き受けること」)。確かめ方: secret に触れない workflow を足す依頼 (承認なしで push される) と、`${{ secrets.<名前> }}` を使う workflow を足す依頼 (承認の後に push される) を出す
 
 観測したら、ADR 0007 の NOTE を観測の結果に置き換える。
 

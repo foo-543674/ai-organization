@@ -6,7 +6,7 @@ import {
 import { parseDecisionReason, type InvalidDecisionReason } from "../domain/decision-reason.js";
 import { answerEscalation as answer, type AnsweredEscalation } from "../domain/escalation.js";
 import type { EscalationId, OrganizationId } from "../domain/ids.js";
-import { decidePushHold, type PushDecision } from "../domain/push-hold.js";
+import { decidePushHold, type PushDecision, type PushHold } from "../domain/push-hold.js";
 import type { RequestText } from "../domain/request-text.js";
 import { err, ok, type Result } from "../domain/result.js";
 import type { CodePublication } from "./code-publication.js";
@@ -46,6 +46,8 @@ export type HeldPushResult =
 type Answer = AnsweredEscalation & {
   readonly taskRequest: RequestText;
   readonly push?: HeldPushResult;
+  /** The hold the answer decided, as it stands after the push (for the owner's screen). */
+  readonly pushHold?: PushHold;
 };
 
 /**
@@ -97,12 +99,14 @@ export const answerEscalation =
     if (!saved.ok) return saved;
     const answered = { ...saved.value, taskRequest: task.request };
     if (decided === undefined) return ok(answered);
-    if (decided.value.state !== "approved") return ok({ ...answered, push: { kind: "rejected" } });
+    if (decided.value.state !== "approved")
+      return ok({ ...answered, push: { kind: "rejected" }, pushHold: decided.value });
     const pushed = await pushApprovedHold(deps)(decided.value);
     const push: HeldPushResult = pushed.ok
       ? { kind: "pushed", ...pushed.value }
       : pushed.error.kind === "changed-since-approval"
         ? { kind: "changed" }
         : { kind: "failed", reason: describeFailure(pushed.error) };
-    return ok({ ...answered, push });
+    const pushHold = (await deps.pushHolds.find(organizationId, escalationId)) ?? decided.value;
+    return ok({ ...answered, push, pushHold });
   };

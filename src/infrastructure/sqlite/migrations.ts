@@ -133,4 +133,22 @@ export const migrations: readonly string[] = [
    -- The owner is asked once per held commits (the use case also takes pushes in turn per task).
    CREATE UNIQUE INDEX push_holds_awaiting ON push_holds (organization_id, task_id, head, base)
      WHERE decision IS NULL;`,
+  // What made a push wait, kept with its hold for the owner's screen: the first findings (the
+  // domain's PUSH_HOLD_FINDINGS_KEPT) in order, and the count of all. A hold written before this
+  // migration has none kept and a count of 0.
+  `ALTER TABLE push_holds ADD COLUMN finding_count INTEGER NOT NULL DEFAULT 0
+     CHECK (finding_count >= 0);
+   CREATE TABLE push_hold_findings (
+     escalation_id TEXT NOT NULL REFERENCES push_holds (escalation_id),
+     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+     kind TEXT NOT NULL CHECK (kind IN ('term', 'not-a-file')),
+     path TEXT NOT NULL,
+     line INTEGER CHECK (line >= 1),
+     term TEXT CHECK (term IN ('secrets', 'id-token', 'environment', 'write', 'yaml-escape', 'encoding')),
+     text TEXT,
+     PRIMARY KEY (escalation_id, ordinal),
+     CHECK ((kind = 'term') = (line IS NOT NULL)),
+     CHECK ((kind = 'term') = (term IS NOT NULL)),
+     CHECK ((kind = 'term') = (text IS NOT NULL))
+   ) STRICT;`,
 ];

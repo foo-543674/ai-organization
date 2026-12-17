@@ -28,7 +28,7 @@ export const pushApprovalQuestion = (
   ].join("\n");
   const tail = [
     "承認すると、本体がこのコミットをそのまま push します。それまでに遂行役のコミットが変わっていたら push せず、遂行役に聞き直させます。却下すると push せず、理由を遂行役に返します。",
-    '答え方: decision の本文に "push": "approve" (承認) か "push": "reject" (却下) を付けてください。',
+    '答え方: 画面の「push を承認」か「push を却下」で答えてください (API なら decision の本文に "push": "approve" か "push": "reject" を付けます)。',
   ].join("\n");
   const room = ESCALATION_QUESTION_MAX_LENGTH - head.length - tail.length - 2;
   const lines: string[] = [];

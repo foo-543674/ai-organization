@@ -1,5 +1,6 @@
 import type { AgentId, EscalationId, OrganizationId, TaskId } from "./ids.js";
 import { err, ok, type Result } from "./result.js";
+import type { WorkflowFinding } from "./workflow-finding.js";
 
 /**
  * A push held for the owner's approval: its commits change a workflow (or an action) in a way
@@ -17,7 +18,25 @@ interface PushHoldFacts {
   readonly head: string;
   /** The last public commit of the task's branch when the push was held. */
   readonly base: string;
+  /** What made the push wait, as shown to the owner: the first PUSH_HOLD_FINDINGS_KEPT. */
+  readonly findings: readonly WorkflowFinding[];
+  /** How many findings there were in all (at least the ones kept). */
+  readonly findingCount: number;
 }
+
+/**
+ * How many findings a hold keeps for the owner's screen. A workflow can be long; the owner needs
+ * enough to see what to look at, and the count of the rest.
+ */
+export const PUSH_HOLD_FINDINGS_KEPT = 100;
+
+/** The findings a hold keeps, and how many there were in all. */
+export const keepFindings = (
+  findings: readonly WorkflowFinding[],
+): Pick<PushHoldFacts, "findings" | "findingCount"> => ({
+  findings: findings.slice(0, PUSH_HOLD_FINDINGS_KEPT),
+  findingCount: findings.length,
+});
 
 /** What happened when the server tried to push an approved hold. */
 export type ApprovedPush =

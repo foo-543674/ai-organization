@@ -8,6 +8,8 @@ import type { ApprovedPush, PushHold } from "../domain/push-hold.js";
  */
 export interface PushHoldRepository {
   find(organizationId: OrganizationId, escalationId: EscalationId): Promise<PushHold | undefined>;
+  /** Every hold of the Organization, oldest first (for the owner's list of escalations). */
+  list(organizationId: OrganizationId): Promise<readonly PushHold[]>;
   /**
    * The tasks with a push still to come: awaiting the owner, or approved and not pushed yet. Their
    * worktrees hold the commits, so they are kept (also after the task ended) (F-0003).

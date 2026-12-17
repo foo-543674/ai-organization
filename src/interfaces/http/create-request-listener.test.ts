@@ -6,7 +6,7 @@ import { fileContextStore } from "../../infrastructure/context/file-context-stor
 import { randomContextAdditionIdIssuer } from "../../infrastructure/ids/random-id-issuers.js";
 import { sqliteContextAdditionRepository } from "../../infrastructure/sqlite/sqlite-context-addition-repository.js";
 import { sqliteEscalationRepository } from "../../infrastructure/sqlite/sqlite-escalation-repository.js";
-import { escalationsResponse } from "../../contract/escalations.js";
+import { decisionResponse, escalationsResponse } from "../../contract/escalations.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -369,6 +369,14 @@ describe("a push whose workflow changes may reach secrets (ADR 0007)", () => {
     expect(question).toMatchObject({ id: "q-1", taskId: "t-1", raisedBy: "agent-a" });
     for (const part of ["t-1", "c1", "p1", ".github/workflows/deploy.yml:3 secrets", finding.text])
       expect(question?.question).toContain(part);
+    // The owner's screen reads the hold itself, not the question's text.
+    expect(question?.pushHold).toEqual({
+      state: "awaiting",
+      head: "c1",
+      base: "p1",
+      findings: [finding],
+      findingCount: 1,
+    });
     expect(published).toEqual(["push t-1", "push t-1"]);
 
     const unanswered = await ownerPost("/api/escalations/q-1/decision", answer);
@@ -379,13 +387,16 @@ describe("a push whose workflow changes may reach secrets (ADR 0007)", () => {
       push: "approve",
     });
     expect(approved.status).toBe(200);
-    expect(await approved.json()).toMatchObject({
+    const decided = decisionResponse.parse(await approved.json());
+    expect(decided).toMatchObject({
       id: "q-1",
       state: "answered",
       push: { kind: "pushed", branch: "aiorg/t-1", commit: "c1" },
+      pushHold: { state: "approved", push: { kind: "pushed" }, head: "c1", findings: [finding] },
     });
     expect(published).toEqual(["push t-1", "push t-1", "push t-1 c1"]);
     expect(branch).toEqual({ head: "c1", base: "c1" });
+    expect((await escalations())[0]?.pushHold).toEqual(decided.pushHold);
   });
 
   it("does not push when the commits changed after the hold, and asks again on the next push", async () => {
@@ -415,7 +426,10 @@ describe("a push whose workflow changes may reach secrets (ADR 0007)", () => {
       reason: "本番の secret は渡さない",
       push: "reject",
     });
-    expect(await rejected.json()).toMatchObject({ push: { kind: "rejected" } });
+    expect(await rejected.json()).toMatchObject({
+      push: { kind: "rejected" },
+      pushHold: { state: "rejected" },
+    });
     const again = await agentPost("/api/tasks/t-1/push", {});
     expect(again.status).toBe(409);
     const body = await again.text();
