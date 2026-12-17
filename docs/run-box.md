@@ -191,7 +191,7 @@ NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通�
 5. 次を見る
    - 画面の成果に、PR の URL、CI の最後の状態 (`success` か、3 回直しても落ちた `failure`)、変更の要約が出る
    - GitHub の PR が `aiorg/<Task の id>` のブランチから出ていて、コミットの作者が App の bot で、コミットメッセージと PR の形が作業先の規則 (ai-organization なら `.agents/rules/writing.md` のコミット規約) に合っている。ai-organization では、規則に従って自動マージが予約されている
-   - ai-organization への PR では、受け入れの判定 (`aiorg/acceptance`) が台帳のスナップショットの無いことで落ちたままになる。箱の外のレビュー主体 (ホストの AI) がレビューしてスナップショットを出すまでマージされない (ADR 0007「引き受けること」。誰が引き取るかは基準ファイルの変更 `docs/a3-ruling-c-rules` の裁定で決まる)
+   - ai-organization への PR では、受け入れの判定 (`aiorg/acceptance`) が台帳のスナップショットの無いことで落ちたままになる。箱の外のレビュー主体 (ホストの AI) がレビューしてスナップショットを出すまでマージされない (ADR 0007「引き受けること」。引き取り方は `docs/review-contract.md`「箱の遂行役の変更のレビュー」)
    - `box logs box` にトークンの値が出ていない。遂行役の成果・PR の本文に、業務の語と箱の秘密が出ていない
 
 6. 業務の語で断られることを確かめる。一覧にある語を 1 つ選び、その語を README に 1 行足す依頼を出す (依頼の文は画面から入れ、手順書やシェルの履歴に残さない)。成果に `aiorg: refused (content-refused)` と場所 (`a business term in commit ...`) が出て、遂行役が消して作り直した push だけが GitHub に出ていること (ブランチの履歴にその語が無いこと) を見る
