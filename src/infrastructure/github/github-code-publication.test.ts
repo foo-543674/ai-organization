@@ -432,7 +432,7 @@ describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
     expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
   });
 
-  it("reads a whole changed workflow, not only its changed lines", async () => {
+  it("reads the whole job a changed line is in, not only the changed line", async () => {
     const s = setup();
     await s.edit(".github/workflows/deploy.yml", deploy);
     await s.publication.commit(s.work, message("[ci] Deploy"), false);
@@ -440,6 +440,39 @@ describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
     await s.edit(".github/workflows/deploy.yml", deploy.replace("./deploy", "./deploy --fast"));
     await s.publication.commit(s.work, message("[ci] Faster"), false);
     expect((await held(s)).findings).toMatchObject([{ line: 8, term: "secrets" }]);
+  });
+
+  it("pushes a change to a job without secrets beside one with them, and holds the rest (DR-0022 B)", async () => {
+    const s = setup();
+    const ci = [
+      "on: push",
+      "jobs:",
+      "  gates:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: ./dev check push",
+      "  release:",
+      "    if: github.ref == 'refs/heads/main'",
+      "    environment: production",
+      "    steps:",
+      "      - run: ./release",
+      "",
+    ].join("\n");
+    await s.edit(".github/workflows/ci.yml", ci);
+    await s.publication.commit(s.work, message("[ci] Add CI"), false);
+    // A new file is read whole.
+    await s.publication.push(s.work, (await held(s)).commits);
+    const gatesChanged = ci.replace("./dev check push", "./dev check push --fast");
+    await s.edit(".github/workflows/ci.yml", gatesChanged);
+    await s.publication.commit(s.work, message("[ci] Faster gates"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    // Removing the release job's guard changes that job: the lines around the removal count.
+    await s.edit(
+      ".github/workflows/ci.yml",
+      gatesChanged.replace("    if: github.ref == 'refs/heads/main'\n", ""),
+    );
+    await s.publication.commit(s.work, message("[ci] Release anywhere"), false);
+    expect((await held(s)).findings).toMatchObject([{ line: 8, term: "environment" }]);
   });
 
   it("holds a file moved into the workflows directory", async () => {

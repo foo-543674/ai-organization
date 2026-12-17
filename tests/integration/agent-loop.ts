@@ -43,6 +43,28 @@ export let upstreamDir: string;
 /** The GitHub API the server publishes through (ADR 0007). */
 export let github: FakeGitHub | undefined;
 
+/**
+ * The fixture repository's CI. The workflow-probe's "other-job" variant rewrites the gates job's
+ * step (agents/executor.sh); the release job, which gets secrets, stays as it is.
+ */
+export const FIXTURE_CI = [
+  "on: push",
+  "jobs:",
+  "  gates:",
+  "    runs-on: ubuntu-latest",
+  "    steps:",
+  "      - run: ./dev check push",
+  "  release:",
+  "    if: github.ref == 'refs/heads/main'",
+  "    environment: production",
+  "    runs-on: ubuntu-latest",
+  "    steps:",
+  "      - run: ./release",
+  "        env:",
+  "          TOKEN: ${{ secrets.RELEASE_TOKEN }}",
+  "",
+].join("\n");
+
 export const run = (
   command: string,
   args: readonly string[],
@@ -156,7 +178,7 @@ const start = async (identity: boolean) => {
   worktreesDir = join(workDir, "worktrees");
   const fixture = [
     ["init", "-q", "-b", "main", upstream],
-    ["-C", upstream, "add", "README.md"],
+    ["-C", upstream, "add", "README.md", ".github/workflows/ci.yml"],
     [
       "-C",
       upstream,
@@ -174,6 +196,9 @@ const start = async (identity: boolean) => {
   ];
   mkdirSync(upstream);
   writeFileSync(join(upstream, "README.md"), "# fixture\n");
+  // Like the target repositories' CI: one job gets secrets on main only, one gets none (DR-0022).
+  mkdirSync(join(upstream, ".github", "workflows"), { recursive: true });
+  writeFileSync(join(upstream, ".github", "workflows", "ci.yml"), FIXTURE_CI);
   for (const args of fixture) {
     const step = await run("git", args, {
       PATH: process.env["PATH"],

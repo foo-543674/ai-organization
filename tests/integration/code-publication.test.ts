@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { decisionResponse, escalationsResponse } from "../../src/contract/escalations.js";
 import { submitRequestResponse } from "../../src/contract/work-board.js";
 import {
+  FIXTURE_CI,
   agentSuite,
   baseUrl,
   fetchBoard,
@@ -163,6 +164,18 @@ agentSuite("holding a push whose workflow may reach secrets", () => {
     const { taskId, artifact, commit } = await runProbe("reads-nothing");
     expect(artifact).toContain(`pushed ${commit} to aiorg/${taskId}`);
     expect(await branchHead(taskId)).toBe(commit);
+    const listed = escalationsResponse.parse(
+      await (await ownerFetch(`${baseUrl}/api/escalations`)).json(),
+    ).escalations;
+    expect(listed.filter((item) => item.taskId === taskId)).toEqual([]);
+  }, 120_000);
+
+  it("pushes a change to a job without secrets in a file whose other job gets them (DR-0022 B)", async () => {
+    const { taskId, artifact, commit } = await runProbe("other-job");
+    expect(artifact).toContain(`pushed ${commit} to aiorg/${taskId}`);
+    expect(await branchHead(taskId)).toBe(commit);
+    const ci = await git("show", `aiorg/${taskId}:.github/workflows/ci.yml`);
+    expect(ci.output).toBe(FIXTURE_CI.replace("./dev check push", "./dev check push --fast"));
     const listed = escalationsResponse.parse(
       await (await ownerFetch(`${baseUrl}/api/escalations`)).json(),
     ).escalations;

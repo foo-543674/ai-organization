@@ -89,6 +89,14 @@ module.exports = {
       to: { path: "^(node:)?child_process$", dependencyTypes: ["core"] },
     },
     {
+      name: "yaml-only-in-code-infrastructure",
+      severity: "error",
+      comment:
+        "Isolation strategy B: the yaml parser reads workflow jobs in src/infrastructure/code only (ADR 0007 decision 8).",
+      from: { path: "^(src|web)/", pathNot: "^src/infrastructure/code/" },
+      to: { path: "node_modules/yaml/" },
+    },
+    {
       name: "no-vague-structural-names",
       severity: "error",
       comment:

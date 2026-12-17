@@ -13,7 +13,21 @@ import {
   readForbiddenContent,
 } from "./published-content.js";
 
-const file = (path: string, content: string) => ({ kind: "file" as const, path, content });
+/** A file the push adds: read as a whole. */
+const file = (path: string, content: string) => ({
+  kind: "file" as const,
+  path,
+  content,
+  changed: { kind: "new-file" as const },
+});
+
+/** A file the push changes on the given lines. */
+const changedFile = (path: string, content: string, lines: readonly number[]) => ({
+  kind: "file" as const,
+  path,
+  content,
+  changed: { kind: "lines" as const, lines },
+});
 
 describe("isWorkflowPath", () => {
   it("selects workflows, actions, the .github path itself and action.yml anywhere", () => {
@@ -143,6 +157,140 @@ describe("findWorkflowSecretUse", () => {
     expect(finding?.kind === "term" ? finding.text : "").toBe(
       long.trim().slice(0, WORKFLOW_LINE_MAX),
     );
+  });
+});
+
+describe("findWorkflowSecretUse on a changed workflow (DR-0022 B)", () => {
+  // Like the target repository's ci.yml: one job gets secrets (on main only), one does not.
+  const ci = [
+    "on:", // 1
+    "  push:", // 2
+    "    branches: [main]", // 3
+    "permissions:", // 4
+    "  contents: read", // 5
+    "jobs:", // 6
+    "  gates:", // 7
+    "    runs-on: ubuntu-latest", // 8
+    "    steps:", // 9
+    "      - run: ./dev check push", // 10
+    "      - run: ./dev build", // 11
+    "  release:", // 12
+    "    if: github.ref == 'refs/heads/main'", // 13
+    "    environment: production", // 14
+    "    permissions:", // 15
+    "      id-token: write", // 16
+    "    steps:", // 17
+    "      - run: ./release", // 18
+    "        env:", // 19
+    "          TOKEN: ${{ secrets.RELEASE_TOKEN }}", // 20
+    "",
+  ].join("\n");
+  const releaseTerms = ["14 environment", "16 id-token", "16 write", "20 secrets"];
+  const terms = (content: string, lines: readonly number[], path = ".github/workflows/ci.yml") =>
+    findWorkflowSecretUse([changedFile(path, content, lines)]).map((finding) =>
+      finding.kind === "term" ? `${String(finding.line)} ${finding.term}` : finding.kind,
+    );
+
+  it("finds nothing when only a job without secrets changed", () => {
+    expect(terms(ci, [11])).toEqual([]);
+    expect(terms(ci, [7, 8, 9, 10, 11])).toEqual([]);
+  });
+
+  it("reads the job before a changed job key: a key put inside a job takes that job's tail (F-0008)", () => {
+    // `c:` put before the release job's `if`: release loses its guard, c gets no term.
+    const split = [
+      "on: push",
+      "jobs:",
+      "  release:",
+      "    environment: production",
+      "    steps:",
+      "      - run: echo ${{ secrets.X }}",
+      "  c:",
+      "    if: github.ref == 'refs/heads/main'",
+      "",
+    ].join("\n");
+    expect(terms(split, [7])).toEqual(["4 environment", "6 secrets"]);
+    // A whole job added after the last one still reads the job before it (asks more, never less).
+    const appended = `${ci}  extra:\n    runs-on: x\n`;
+    expect(terms(appended, [21, 22])).toEqual(releaseTerms);
+    // A job added between gates and release reads gates, not release.
+    const between = ci.replace("  release:", "  lint:\n    runs-on: x\n  release:");
+    expect(terms(between, [12, 13])).toEqual([]);
+  });
+
+  it("reads the whole job when another step of a job with secrets changed", () => {
+    expect(terms(ci, [18])).toEqual(releaseTerms);
+  });
+
+  it("finds a term on the changed line itself, in a job that had none", () => {
+    const changed = ci.replace("./dev build", "echo ${{ secrets.X }}");
+    expect(terms(changed, [11])).toEqual(["11 secrets"]);
+  });
+
+  it("reads the whole file when a top-level key such as env, on or the jobs line changed", () => {
+    const withEnv = ci.replace("jobs:", 'env:\n  CI: "1"\njobs:');
+    expect(terms(withEnv, [6, 7])).toEqual([
+      "16 environment",
+      "18 id-token",
+      "18 write",
+      "22 secrets",
+    ]);
+    expect(terms(ci, [3])).toEqual(releaseTerms);
+    expect(terms(ci, [6])).toEqual(releaseTerms);
+  });
+
+  it("reads the whole file when an alias reaches an anchor in another job", () => {
+    const shared = ci
+      .replace("        env:\n", "        env: &shared\n")
+      .replace("      - run: ./dev build", "      - run: ./dev build\n        env: *shared");
+    expect(terms(shared, [11, 12])).toEqual([
+      "15 environment",
+      "17 id-token",
+      "17 write",
+      "21 secrets",
+    ]);
+  });
+
+  it("keeps to the job when an alias reaches an anchor in the same job", () => {
+    const local = ci.replace(
+      "      - run: ./dev build",
+      "      - run: ./dev build\n        env: &local\n          A: 1\n      - run: ./x\n        env: *local",
+    );
+    expect(terms(local, [14])).toEqual([]);
+  });
+
+  it("reads the whole file of a new workflow, an action, or one with escapes anywhere", () => {
+    expect(findWorkflowSecretUse([file(".github/workflows/ci.yml", ci)])).toHaveLength(4);
+    const action = "runs:\n  using: composite\n  steps:\n    - run: ${{ secrets.X }}\n";
+    expect(terms(action, [2], ".github/actions/a/action.yml")).toEqual(["4 secrets"]);
+    const escaped = ci.replace("./release", '"./rel\\x65ase"');
+    expect(terms(escaped, [11])).toEqual([
+      ...releaseTerms.slice(0, 3),
+      "18 yaml-escape",
+      "20 secrets",
+    ]);
+  });
+
+  it("reads the whole file when the jobs cannot be told apart", () => {
+    const flow = "on: push\njobs: { gates: { runs-on: x }, release: { environment: prod } }\n";
+    expect(terms(flow, [2])).toEqual(["2 environment"]);
+    const broken = `${ci}  : [\n`;
+    expect(terms(broken, [11])).toEqual(releaseTerms);
+    const twoDocuments = `${ci}---\non: push\n`;
+    expect(terms(twoDocuments, [11])).toEqual(releaseTerms);
+    // A bare CR is a line break to the check (a line more) but not to git.
+    const crOnly = ci.replace("./dev build", "./dev build\r  # note");
+    expect(terms(crOnly, [11])).toEqual([
+      "15 environment",
+      "17 id-token",
+      "17 write",
+      "21 secrets",
+    ]);
+    expect(terms(ci, [])).toEqual(releaseTerms);
+  });
+
+  it("reads the whole file of a YAML file below .github/workflows that GitHub does not run", () => {
+    expect(terms(ci, [11], ".github/workflows/sub/ci.yml")).toEqual(releaseTerms);
   });
 });
 

@@ -96,11 +96,82 @@ export interface ChangesToPush {
   readonly files: readonly ChangedFile[];
 }
 
+/**
+ * Which lines of a file at the head of a push differ from the base, numbered as git numbers them
+ * (by LF). A new file (or one that was a symlink or a submodule) is new as a whole. Otherwise the
+ * lines are the added ones and, where lines were removed, the line just before the removal (and
+ * the line just after it, when nothing was added in their place): the lines around a removal are
+ * where its effect shows, e.g. a job that lost its `if`.
+ */
+export type ChangedLines =
+  { readonly kind: "new-file" } | { readonly kind: "lines"; readonly lines: readonly number[] };
+
 /** A file as it is at the head of a push. */
 export type ChangedFile =
-  | { readonly kind: "file"; readonly path: string; readonly content: string }
+  | {
+      readonly kind: "file";
+      readonly path: string;
+      readonly content: string;
+      readonly changed: ChangedLines;
+    }
   /** A symlink or a submodule: what it points to is not part of the file. */
   | { readonly kind: "not-a-file"; readonly path: string };
+
+const HUNK_START = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+
+/**
+ * The changed lines (ChangedLines) of the one file in a `git diff` patch, in order. Each block of
+ * removed and added lines marks its added lines and, if it removed any, the line before it; a
+ * block that only removes marks the lines on both sides of the removal.
+ */
+export const changedLinesInPatch = (patch: string): readonly number[] => {
+  const lines = new Set<number>();
+  const mark = (line: number) => {
+    if (line >= 1) lines.add(line);
+  };
+  let inHunk = false;
+  /** The number, at head, of the next added or context line. */
+  let next = 0;
+  let removed = 0;
+  let added = 0;
+  const closeBlock = () => {
+    if (removed > 0) {
+      mark(next - added - 1);
+      if (added === 0) mark(next);
+    }
+    removed = 0;
+    added = 0;
+  };
+  for (const text of patch.split("\n")) {
+    const hunk = HUNK_START.exec(text);
+    if (hunk !== null) {
+      closeBlock();
+      inHunk = true;
+      const start = Number(hunk[1]);
+      // With no lines at head, git names the line before the removal.
+      next = hunk[2] === "0" ? start + 1 : start;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (text.startsWith("+")) {
+      mark(next);
+      next += 1;
+      added += 1;
+    } else if (text.startsWith("-")) {
+      if (added > 0) closeBlock();
+      removed += 1;
+    } else if (text.startsWith(" ")) {
+      closeBlock();
+      next += 1;
+    } else if (!text.startsWith("\\")) {
+      // Anything else ends the hunks ("\ No newline at end of file" does not).
+      closeBlock();
+      inHunk = false;
+    }
+  }
+  closeBlock();
+  return [...lines].sort((a, b) => a - b);
+};
 
 /** The branch a task's commits are pushed to. The server chooses it; agents cannot. */
 export const taskBranch = (taskId: string): string => `aiorg/${taskId}`;
@@ -736,6 +807,36 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     return moved.ok ? ok({ commit: created, parent }) : failed(moved.error);
   };
 
+  /** The lines of the path that differ between base and head (see ChangedLines). */
+  const readChangedLines = async (
+    base: string,
+    head: string,
+    path: string,
+  ): Promise<Result<readonly number[], string>> => {
+    const patch = await asServer(
+      [
+        // The path is a path, never a pattern.
+        "--literal-pathspecs",
+        "--git-dir",
+        cloneDir,
+        "diff",
+        "--unified=0",
+        "--text",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        base,
+        head,
+        "--",
+        path,
+      ],
+      LOG_LIMIT,
+    );
+    if (!patch.ok) return patch;
+    return ok(changedLinesInPatch(patch.value));
+  };
+
   /** Reads the files changed between base and head that `select` picks, as they are at head. */
   const readChangedFiles = async (
     base: string,
@@ -753,7 +854,7 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     const files: ChangedFile[] = [];
     for (let index = 0; index + 1 < fields.length; index += 2) {
       // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
-      const [, newMode, , newId, status] = (fields[index] ?? "").split(" ");
+      const [oldMode, newMode, , newId, status] = (fields[index] ?? "").split(" ");
       const path = fields[index + 1] ?? "";
       if (status === "D" || !select(path)) continue;
       if (newMode === undefined || !FILE_MODES.has(newMode)) {
@@ -767,7 +868,20 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
         FILE_LIMIT,
       );
       if (!content.ok) return content;
-      files.push({ kind: "file", path, content: content.value });
+      // The old mode follows the leading colon.
+      const wasFile = status !== "A" && FILE_MODES.has((oldMode ?? "").slice(1));
+      if (!wasFile) {
+        files.push({ kind: "file", path, content: content.value, changed: { kind: "new-file" } });
+        continue;
+      }
+      const lines = await readChangedLines(base, head, path);
+      if (!lines.ok) return lines;
+      files.push({
+        kind: "file",
+        path,
+        content: content.value,
+        changed: { kind: "lines", lines: lines.value },
+      });
     }
     return ok(files);
   };

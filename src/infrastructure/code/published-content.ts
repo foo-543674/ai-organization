@@ -6,6 +6,7 @@ import type {
 } from "../../application/code-publication.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import type { ChangedFile } from "./task-worktrees.js";
+import { workflowReadScope } from "./workflow-jobs.js";
 
 /**
  * What the server looks for in everything a push or a pull request would make public (ADR 0007,
@@ -224,24 +225,42 @@ const comparable = (line: string): string => line.normalize("NFKC").replace(DOTL
 /** How much of a line a finding quotes. */
 export const WORKFLOW_LINE_MAX = 160;
 
+/** A workflow GitHub runs: a YAML file directly in .github/workflows (compared without case). */
+const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
+
+/** Terms that spell something without writing it; with one anywhere, the jobs cannot be trusted. */
+const HIDING_TERMS: ReadonlySet<WorkflowTerm> = new Set(["yaml-escape", "encoding"]);
+
 /**
  * Finds what in the changed workflow and action files of a push may reach the Organization's
- * secrets, reading each whole file (not only the changed lines: a changed line elsewhere in a job
- * that gets secrets still runs with them).
+ * secrets (ADR 0007 decision 8, the owner's choice B of DR-0022). In a workflow it reads the
+ * jobs that hold a changed line, whole: a changed line elsewhere in a job that gets secrets still
+ * runs with them. It reads the whole file when a changed line is outside every job (`on`,
+ * `permissions`, `env` and `defaults` at the top apply to every job), for a new file, for an
+ * action (no jobs), when YAML escapes, tags or other encodings appear anywhere, and when the jobs
+ * cannot be told apart (workflow-jobs.ts).
  */
 export const findWorkflowSecretUse = (files: readonly ChangedFile[]): readonly WorkflowFinding[] =>
   files.flatMap((file): WorkflowFinding[] => {
     if (!isWorkflowPath(file.path)) return [];
     if (file.kind === "not-a-file") return [{ kind: "not-a-file", path: file.path }];
-    return file.content.split(LINE_BREAK).flatMap((line, index) =>
-      WORKFLOW_TERMS.filter(([, pattern]) => pattern.test(comparable(line))).map(
-        ([term]): WorkflowFinding => ({
-          kind: "term",
-          path: file.path,
-          line: index + 1,
-          term,
-          text: line.trim().slice(0, WORKFLOW_LINE_MAX),
-        }),
-      ),
+    const found = file.content.split(LINE_BREAK).flatMap((line, index) =>
+      WORKFLOW_TERMS.filter(([, pattern]) => pattern.test(comparable(line))).map(([term]) => ({
+        kind: "term" as const,
+        path: file.path,
+        line: index + 1,
+        term,
+        text: line.trim().slice(0, WORKFLOW_LINE_MAX),
+      })),
     );
+    if (
+      file.changed.kind === "new-file" ||
+      !WORKFLOW_FILE.test(file.path) ||
+      found.some((finding) => HIDING_TERMS.has(finding.term))
+    )
+      return found;
+    const scope = workflowReadScope(file.content, file.changed.lines);
+    return scope.kind === "whole-file"
+      ? found
+      : found.filter((finding) => scope.lines.has(finding.line));
   });

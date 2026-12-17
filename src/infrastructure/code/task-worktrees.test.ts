@@ -16,7 +16,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { findInPushedLog } from "./published-content.js";
-import { agentGitEnvironment, taskWorktrees, type TaskWorktree } from "./task-worktrees.js";
+import {
+  agentGitEnvironment,
+  changedLinesInPatch,
+  taskWorktrees,
+  type TaskWorktree,
+} from "./task-worktrees.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -465,5 +470,76 @@ describe("publishing a task's changes (ADR 0007)", () => {
     const result = await worktrees.push("task-1", mine.commit, undefined);
     expect(result).toMatchObject({ ok: false, error: { kind: "git-failed" } });
     expect(await worktrees.pushedCommit("task-1")).toBeUndefined();
+  });
+
+  it("reads the selected files with the lines changed since the last push (DR-0022 B)", async () => {
+    const { worktrees, home } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    mkdirSync(join(worktree.path, "ci"));
+    writeFileSync(join(worktree.path, "ci", "a.yml"), "1\n2\n3\n4\n5\n");
+    writeFileSync(join(worktree.path, "ci", "link.yml"), "x\n");
+    const first = unwrap(await worktrees.commit("task-1", reader(home), "add", author));
+    const selectCi = (path: string) => path.startsWith("ci/");
+    const added = unwrap(await worktrees.changesToPush("task-1", selectCi));
+    expect(added.files).toEqual([
+      { kind: "file", path: "ci/a.yml", content: "1\n2\n3\n4\n5\n", changed: { kind: "new-file" } },
+      { kind: "file", path: "ci/link.yml", content: "x\n", changed: { kind: "new-file" } },
+    ]);
+    unwrap(await worktrees.push("task-1", first.commit, undefined));
+    // Line 2 changed and line 4 removed; a file that becomes a symlink is not a file.
+    writeFileSync(join(worktree.path, "ci", "a.yml"), "1\ntwo\n3\n5\n");
+    rmSync(join(worktree.path, "ci", "link.yml"));
+    symlinkSync("a.yml", join(worktree.path, "ci", "link.yml"));
+    unwrap(await worktrees.commit("task-1", reader(home), "change", author));
+    const changed = unwrap(await worktrees.changesToPush("task-1", selectCi));
+    expect(changed.base).toBe(first.commit);
+    expect(changed.files).toEqual([
+      {
+        kind: "file",
+        path: "ci/a.yml",
+        content: "1\ntwo\n3\n5\n",
+        changed: { kind: "lines", lines: [1, 2, 3, 4] },
+      },
+      { kind: "not-a-file", path: "ci/link.yml" },
+    ]);
+  });
+});
+
+describe("changedLinesInPatch", () => {
+  const patch = (...hunks: string[]) =>
+    ["diff --git a/f b/f", "index 1..2 100644", "--- a/f", "+++ b/f", ...hunks, ""].join("\n");
+
+  it("marks added lines, and the line before lines replaced", () => {
+    expect(changedLinesInPatch(patch("@@ -0,0 +1,2 @@", "+a", "+b"))).toEqual([1, 2]);
+    expect(changedLinesInPatch(patch("@@ -5 +5 @@", "-old", "+new"))).toEqual([4, 5]);
+    expect(changedLinesInPatch(patch("@@ -5,3 +5 @@", "-a", "-b", "-c", "+d"))).toEqual([4, 5]);
+  });
+
+  it("marks the lines on both sides of a removal with nothing in its place", () => {
+    expect(changedLinesInPatch(patch("@@ -4 +3,0 @@", "-gone"))).toEqual([3, 4]);
+    expect(changedLinesInPatch(patch("@@ -1 +0,0 @@", "-first"))).toEqual([1]);
+  });
+
+  it("reads every hunk, context lines between blocks included, and ignores the no-newline note", () => {
+    expect(
+      changedLinesInPatch(
+        patch(
+          "@@ -2 +2 @@",
+          "-x",
+          "+y",
+          "@@ -8,3 +8,3 @@",
+          "+n",
+          " same",
+          "-z",
+          "\\ No newline at end of file",
+        ),
+      ),
+    ).toEqual([1, 2, 8, 9, 10]);
+  });
+
+  it("marks nothing in a patch without hunks (a mode change)", () => {
+    expect(changedLinesInPatch("diff --git a/f b/f\nold mode 100644\nnew mode 100755\n")).toEqual(
+      [],
+    );
   });
 });
