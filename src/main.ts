@@ -85,6 +85,10 @@ if (worktrees !== undefined) {
 }
 
 const publishing = code?.publish;
+if (publishing?.businessTerms.kind === "off")
+  console.log(
+    "business-term check is off (codeRepository.publish.businessTermsCheck); secrets are still checked before a push or a pull request",
+  );
 const agents = commandAgentLauncher({
   ...(worktrees === undefined ? {} : { worktrees }),
   publishes: publishing !== undefined,
@@ -158,7 +162,7 @@ const publication: CodePublication =
         // The values of the variables passed to any agent: none of them may leave the box in a
         // push or a pull request (ADR 0007). PATH and HOME are not secrets.
         forbiddenContent: readForbiddenContent(
-          publishing.businessTermsFile,
+          publishing.businessTerms,
           Object.values(config.value.agents)
             .flatMap((agent) => agent.passEnv)
             .filter((name) => name !== "PATH" && name !== "HOME")

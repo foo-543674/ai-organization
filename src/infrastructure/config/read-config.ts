@@ -63,9 +63,10 @@ const identityText = z
 /**
  * How the executor's commits are published (ADR 0007): the Organization's GitHub App (whose
  * tokens the server issues and keeps), the commits' author, the business-term list checked
- * before anything is pushed, and how long one `aiorg checks` waits.
+ * before anything is pushed (or the explicit choice not to look for terms), and how long one
+ * `aiorg checks` waits.
  */
-const publishSchema = z.strictObject({
+const publishFields = z.strictObject({
   github: z.strictObject({
     /** owner/name of the code repository on GitHub. */
     repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
@@ -77,11 +78,27 @@ const publishSchema = z.strictObject({
   }),
   author: z.strictObject({ name: identityText, email: identityText.regex(/^[^\s@]+@[^\s@]+$/) }),
   businessTermsFile: z.string().min(1).optional(),
+  /**
+   * "off": the Organization publishes only where its business terms are no leak (e.g.
+   * repositories visible inside the Organization only), so terms are not looked for. Secrets
+   * still are. Only this explicit value turns the term check off: a missing or empty list keeps
+   * refusing (owner, 2026-12-17; ADR 0007 decision 4).
+   */
+  businessTermsCheck: z.literal("off").optional(),
   // One `aiorg checks` must answer within Claude Code's default Bash timeout (2 minutes), or
   // the agent's tool kills it before it prints anything; the agent runs it again while pending.
   checksWaitMs: z.int().positive().max(110_000).default(90_000),
   checksPollMs: z.int().positive().default(15_000),
 });
+
+/** A list to check against and "do not check" contradict each other: the box does not start. */
+const publishSchema = publishFields.refine(
+  (publish) => publish.businessTermsFile === undefined || publish.businessTermsCheck === undefined,
+  {
+    error: 'codeRepository.publish has both businessTermsFile and businessTermsCheck "off"',
+    path: ["businessTermsCheck"],
+  },
+);
 
 /**
  * An https remote must be the repository the App's tokens are issued for, on the GitHub the API
@@ -186,10 +203,20 @@ export interface CodePublishing {
     readonly apiUrl: string;
   };
   readonly author: { readonly name: string; readonly email: string };
-  readonly businessTermsFile?: string;
+  readonly businessTerms: BusinessTermsCheck;
   readonly checksWaitMs: number;
   readonly checksPollMs: number;
 }
+
+/**
+ * How business terms are looked for before a push or a pull request (ADR 0007 decision 4):
+ * against the list in `file`; not at all, because the config says so explicitly; or not
+ * configured, which refuses every push and pull request.
+ */
+export type BusinessTermsCheck =
+  | { readonly kind: "list"; readonly file: string }
+  | { readonly kind: "off" }
+  | { readonly kind: "unconfigured" };
 
 export interface ConfigDefaults {
   readonly cwd: string;
@@ -254,7 +281,14 @@ export const parseConfig = (
     publish: z.infer<typeof publishSchema> | undefined,
   ): { publish?: CodePublishing } => {
     if (publish === undefined) return {};
-    const { github, author, businessTermsFile, checksWaitMs, checksPollMs } = publish;
+    const { github, author, businessTermsFile, businessTermsCheck, checksWaitMs, checksPollMs } =
+      publish;
+    const businessTerms: BusinessTermsCheck =
+      businessTermsFile !== undefined
+        ? { kind: "list", file: at(businessTermsFile) }
+        : businessTermsCheck === "off"
+          ? { kind: "off" }
+          : { kind: "unconfigured" };
     const [owner = "", name = ""] = github.repository.split("/");
     return {
       publish: {
@@ -267,7 +301,7 @@ export const parseConfig = (
           apiUrl: github.apiUrl,
         },
         author,
-        ...(businessTermsFile === undefined ? {} : { businessTermsFile: at(businessTermsFile) }),
+        businessTerms,
         checksWaitMs,
         checksPollMs,
       },

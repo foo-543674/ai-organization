@@ -117,7 +117,7 @@ const setup = (terms = "zorblax\n") => {
     author: { name: "aiorg[bot]", email: "bot@example.invalid" },
     baseBranch: "main",
     pushesOverHttps: false,
-    forbiddenContent: readForbiddenContent(termsFile, ["box-secret-value"]),
+    forbiddenContent: readForbiddenContent({ kind: "list", file: termsFile }, ["box-secret-value"]),
     checksWaitMs: 1000,
     checksPollMs: 100,
     sleep: (ms) => {

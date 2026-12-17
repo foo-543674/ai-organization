@@ -158,7 +158,9 @@ NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通�
 
 1. Organization の GitHub App を用意する (最初の 1 回。オーナーの作業)。権限は Repository permissions の Contents: Read and write、Pull requests: Read and write、Checks: Read-only、Actions: Read-only (Metadata: Read-only は自動で付く)。作業先のリポジトリ (まず ai-organization) にだけインストールする。秘密鍵 (PEM) を作ってダウンロードし、App の id と、App の bot のユーザーの id を控える (`https://api.github.com/users/<App の slug>%5Bbot%5D` の `id`)。個人の Organization と仕事の Organization で App を共有しない (ADR 0002 決定 2)
 
-2. 鍵と業務の語の一覧を、リポジトリの外の自分だけが読めるファイルに置く。一覧は 1 行 1 語 (空の行と `#` で始まる行は無視。大文字小文字は区別しない)。一覧が無い・空なら、本体は push も PR も断る
+2. 鍵と業務の語の一覧を、リポジトリの外の自分だけが読めるファイルに置く。一覧は 1 行 1 語 (空の行と `#` で始まる行は無視。大文字小文字は区別しない)。一覧が無い・読めない・空なら、本体は push も PR も断る (空のファイルを作った直後もまだ断る。語を書いてから効く)
+
+   行き先のリポジトリがすべて Organization の中だけで見られる (internal) Organization では、業務の語が出ても社外への漏えいにならないので、語の検査を外せる。外すときは一覧を置かず (下の例の `business-terms` の `install` と `AIORG_BOX_BUSINESS_TERMS` の行を飛ばす)、3 で写した設定の `codeRepository.publish` から `businessTermsFile` を消して `"businessTermsCheck": "off"` を書く (一覧を空にしても外れない。両方を書くと本体は起動しない)。箱の秘密の値は外しても照らす。外すと `box logs box` の起動の行に `business-term check is off` が出る。公開リポジトリに push する Organization (個人の Organization) では外さない (ADR 0007 決定 4)
 
    ```sh
    install -m 600 ~/Downloads/<App の鍵>.pem "$HOME/.aiorg/default/github-app.pem"

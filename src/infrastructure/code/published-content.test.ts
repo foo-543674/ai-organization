@@ -9,6 +9,7 @@ import {
   parseTermList,
   readForbiddenContent,
 } from "./published-content.js";
+import type { BusinessTermsCheck } from "../config/read-config.js";
 
 const sha = "0123456789abcdef0123456789abcdef01234567";
 const log = [
@@ -86,7 +87,7 @@ describe("readForbiddenContent", () => {
   it("reads the terms each time and keeps the secrets", async () => {
     const file = join(dir, "terms");
     writeFileSync(file, "zorblax\n", { mode: 0o600 });
-    const read = readForbiddenContent(file, ["secret-value"]);
+    const read = readForbiddenContent({ kind: "list", file }, ["secret-value"]);
     expect(await read()).toEqual({
       ok: true,
       value: { terms: ["zorblax"], secrets: ["secret-value"] },
@@ -101,11 +102,29 @@ describe("readForbiddenContent", () => {
     const shared = join(dir, "shared");
     writeFileSync(shared, "zorblax\n", { mode: 0o644 });
     chmodSync(shared, 0o644);
-    for (const file of [undefined, join(dir, "missing"), empty, shared]) {
-      const read = await readForbiddenContent(file, [])();
+    const blank = join(dir, "blank");
+    writeFileSync(blank, "", { mode: 0o600 });
+    const checks: readonly BusinessTermsCheck[] = [
+      { kind: "unconfigured" },
+      ...[join(dir, "missing"), empty, blank, shared].map((file) => ({
+        kind: "list" as const,
+        file,
+      })),
+    ];
+    for (const check of checks) {
+      const read = await readForbiddenContent(check, [])();
       expect(read.ok).toBe(false);
       expect(JSON.stringify(read)).not.toContain("zorblax");
     }
+  });
+
+  it("looks for no terms but still for the secrets when the config turns the term check off", async () => {
+    const read = await readForbiddenContent({ kind: "off" }, ["sk-secret-value-123"])();
+    expect(read).toEqual({ ok: true, value: { terms: [], secrets: ["sk-secret-value-123"] } });
+    if (!read.ok) return;
+    expect(findInPushedLog(log, read.value)).toEqual([
+      { what: "secret", where: `commit ${sha.slice(0, 12)} notes/Zorblax Unit.txt:1` },
+    ]);
   });
 });
 

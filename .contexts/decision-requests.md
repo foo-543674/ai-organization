@@ -23,6 +23,15 @@
 - 依頼の前提: 箱の中のエージェントは Role ごとに道具を絞った Claude Code (ADR 0004 決定 8)。推奨の理由は、エージェントがコードを実行せず、通信する道具 (`curl` 等) を持たないことに拠る。計画の a1 は、遂行役に作業ツリーの読み書き (Edit・Write) と、通信もコードの実行もしない `git status`・`git diff` だけを足すので、この前提の中にある (作業ツリーで git の hook や設定のコマンドが走らないようにする)。a3 は `aiorg commit` / `push` / `pr` / `checks` を足すが、どれも本体に頼むだけで、遂行役のプロセスは通信もコードの実行もしない。コードを実行する道具 (テスト・依存の取得) や通信する道具を足すと前提が崩れ、そのときはこの依頼の裁定が先に要る (2026-12-16 に書き直した)
 - 許可の一覧との関係 (2026-12-16): 許す宛先は設計にも裁定にも答えが無いので、許可の一覧 `tests/agent-policy.yaml` に前もって書いていない。B を選ぶと箱に `NET_ADMIN`・`NET_RAW` が要り、compose の検査 (`cap_add` を許していない) と一覧の変更になる。DR-0010 は守りを緩めない C になったので、まとめる相手が無くなった。B を選んだときに 1 回の承認の依頼で出す (2026-12-16 に更新)
 
+## DR-0024: 行き先が Organization の中だけで見られる Organization で、本体の業務の語の検査を外せるようにするか
+
+- 状態: answered
+- 裁定: **設定で明示したときだけ外す** (2026-12-17、オーナー。オーナーから依頼として出た決定で、AI から判断依頼を出したものではない)。Organization の設定の `codeRepository.publish` に「語の検査をしない」と明示したときだけ、業務の語を照らさない。一覧が空・無い・読めないときは、今までどおり push も PR も断る。一覧のパスと「検査をしない」の両方があれば矛盾として起動しない。どちらも無ければ今までどおり (起動はして、push と PR を断る)。秘密の値 (`passEnv` の値) はどちらでも照らす。外したことは起動のログに一度出す。項目の名前と形は AI に任された
+- 裁定の理由 (オーナー): 仕事の Organization の箱は、行き先のリポジトリがすべて Organization の中だけで見られる (internal) ので、業務の語が出ても社外への漏えいにならない。一方、個人の Organization の箱は公開リポジトリに push するので、一覧の置き忘れで検査が黙って外れる形は避ける (ADR 0007 決定 4、DR-0019 の裁定)。空のファイルは準備の途中で普通にできる (`docs/run-box.md` 7 の 2) ので、空を外した印にしない
+- AI が決めた形: 項目は `codeRepository.publish.businessTermsCheck` で、値は `"off"` だけを受ける (他の値は起動しない)。読み込んだ後は `businessTerms` (`list` / `off` / `unconfigured` の判別可能な union、`src/infrastructure/config/read-config.ts`)
+- 反映先: ADR 0007 決定 4 と理由・引き受けること、`docs/run-box.md` 7 の 2、`docs/design/architecture.md`「コードの公開」、`src/infrastructure/config/read-config.ts`・`src/infrastructure/code/published-content.ts`・`src/main.ts` (ブランチ `feat/business-terms-off`)。設定の例 `config/box-claude-agents.example.json` は個人の Organization の例なので一覧のパスのまま
+- DR-0019 との関係: DR-0019 の裁定 A (業務の語の検査を通して push する) は個人の Organization の箱の遂行役についての決定で、変えていない。この決定は、行き先が社外から見えない Organization で、設定で明示したときだけの例外を足す
+
 ## DR-0010: 箱の中の作業用コンテナ (rootless Podman) と画面の確認 (Chromium) のために、箱の守りを緩めるか
 
 - 状態: answered

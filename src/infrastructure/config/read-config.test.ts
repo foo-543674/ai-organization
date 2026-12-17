@@ -224,7 +224,7 @@ describe("codeRepository.publish", () => {
               apiUrl: "https://api.github.com",
             },
             author: publish.author,
-            businessTermsFile: "/etc/aiorg/terms",
+            businessTerms: { kind: "list", file: "/etc/aiorg/terms" },
             checksWaitMs: 90_000,
             checksPollMs: 15_000,
           },
@@ -233,11 +233,37 @@ describe("codeRepository.publish", () => {
     });
   });
 
-  it("leaves the term list unset when not configured (pushes are then refused)", () => {
-    const result = parse({});
-    expect(result.ok && "businessTermsFile" in (result.value.codeRepository?.publish ?? {})).toBe(
-      false,
-    );
+  describe("business terms (owner, 2026-12-17)", () => {
+    const termsOf = (overrides: Record<string, unknown>) => {
+      const result = parse(overrides);
+      return result.ok ? result.value.codeRepository?.publish?.businessTerms : result.error.kind;
+    };
+
+    it("checks against the list when only the list is configured", () => {
+      expect(termsOf({ businessTermsFile: "/srv/terms" })).toEqual({
+        kind: "list",
+        file: "/srv/terms",
+      });
+    });
+
+    it("turns the term check off only when the config says off", () => {
+      expect(termsOf({ businessTermsCheck: "off" })).toEqual({ kind: "off" });
+    });
+
+    it("refuses to start when both the list and off are configured", () => {
+      const result = parse({ businessTermsFile: "/srv/terms", businessTermsCheck: "off" });
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).toContain("businessTermsCheck");
+    });
+
+    it("leaves the terms unconfigured when neither is given (pushes are then refused)", () => {
+      expect(termsOf({})).toEqual({ kind: "unconfigured" });
+    });
+
+    it("refuses any other value than off", () => {
+      for (const value of ["on", "OFF", "", false, true, null])
+        expect(parse({ businessTermsCheck: value }).ok).toBe(false);
+    });
   });
 
   it("refuses an https remote that is not the App's repository", () => {
