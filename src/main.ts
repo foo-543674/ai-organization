@@ -1,5 +1,11 @@
 import { lstatSync } from "node:fs";
 import { chmod, mkdir, unlink } from "node:fs/promises";
+import { readPrivateFile } from "./infrastructure/config/read-private-file.js";
+import type { CodePublication } from "./application/code-publication.js";
+import { err } from "./domain/result.js";
+import { readForbiddenContent } from "./infrastructure/code/published-content.js";
+import { gitHubRepositoryApi } from "./infrastructure/github/github-api.js";
+import { gitHubCodePublication } from "./infrastructure/github/github-code-publication.js";
 import { once } from "node:events";
 import { dirname, resolve } from "node:path";
 import { agentUserPool } from "./infrastructure/agents/agent-user-pool.js";
@@ -78,8 +84,10 @@ if (worktrees !== undefined) {
   await worktrees.removeExcept(new Set(claimed)).catch(reportError);
 }
 
+const publishing = code?.publish;
 const agents = commandAgentLauncher({
   ...(worktrees === undefined ? {} : { worktrees }),
+  publishes: publishing !== undefined,
   reportError,
   agents: config.value.agents,
   contextDirs: config.value.contextDirs,
@@ -113,6 +121,55 @@ const dispatch = dispatchEvents({
 // Runs still settling their task, so shutdown closes the database only after they wrote it.
 const settling = new Set<Promise<void>>();
 
+const notConfigured = () => Promise.resolve(err({ kind: "publication-not-configured" as const }));
+/** Whether a uid is one of the agents' users: their files are never trusted as private. */
+const agentOwned = (uid: number): boolean =>
+  uid >= config.value.agentUsers.firstUid &&
+  uid < config.value.agentUsers.firstUid + config.value.agentUsers.count;
+const publication: CodePublication =
+  publishing === undefined || worktrees === undefined || code === undefined
+    ? {
+        commit: notConfigured,
+        push: notConfigured,
+        openPullRequest: notConfigured,
+        readChecks: notConfigured,
+      }
+    : gitHubCodePublication({
+        worktrees,
+        github: gitHubRepositoryApi({
+          apiUrl: publishing.github.apiUrl,
+          appId: publishing.github.appId,
+          ...(publishing.github.installationId === undefined
+            ? {}
+            : { installationId: publishing.github.installationId }),
+          // Refused when other users (the agents) could read it.
+          privateKey: async () => {
+            const key = await readPrivateFile(publishing.github.privateKeyFile, agentOwned);
+            if (!key.ok) throw new Error(`the App's private key cannot be read (${key.error})`);
+            return key.value;
+          },
+          owner: publishing.github.owner,
+          repository: publishing.github.repository,
+        }),
+        readerOf: (work) => agents.readerOf(work.agentId, work.taskId),
+        author: publishing.author,
+        baseBranch: code.branch,
+        pushesOverHttps: code.url.startsWith("https://"),
+        // The values of the variables passed to any agent: none of them may leave the box in a
+        // push or a pull request (ADR 0007). PATH and HOME are not secrets.
+        forbiddenContent: readForbiddenContent(
+          publishing.businessTermsFile,
+          Object.values(config.value.agents)
+            .flatMap((agent) => agent.passEnv)
+            .filter((name) => name !== "PATH" && name !== "HOME")
+            .map((name) => process.env[name])
+            .filter((value): value is string => value !== undefined),
+          agentOwned,
+        ),
+        checksWaitMs: publishing.checksWaitMs,
+        checksPollMs: publishing.checksPollMs,
+      });
+
 const deps = {
   tasks,
   escalations,
@@ -123,6 +180,7 @@ const deps = {
   ids: randomTaskIdIssuer,
   eventIds: randomEventIdIssuer,
   clock: systemClock,
+  publication,
   organizationId: organization.value,
   allowedHosts: [
     `127.0.0.1:${String(port)}`,

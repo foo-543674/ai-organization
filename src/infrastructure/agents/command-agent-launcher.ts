@@ -14,6 +14,7 @@ import {
   agentGitEnvironment,
   type TaskWorktree,
   type TaskWorktrees,
+  type WorktreeReader,
 } from "../code/task-worktrees.js";
 import { describeAssignment } from "./describe-assignment.js";
 
@@ -33,12 +34,19 @@ export interface CommandAgentLauncherOptions {
   readonly worktrees?: TaskWorktrees;
   /** Receives failures that must not stop a run from ending (taking a worktree back). */
   readonly reportError?: (error: unknown) => void;
+  /** Whether the app publishes the code changes (commit, push, pull request; ADR 0007). */
+  readonly publishes?: boolean;
 }
 
 /** Starts agents and stops the ones still running. */
 export interface CommandAgentLauncher extends AgentLauncher {
   snapshot(): (uid: number) => AgentIdentity | undefined;
   identify(uid: number): AgentIdentity | undefined;
+  /**
+   * The OS user and home of the agent's running run on the task, while the task's worktree is
+   * lent to it. Git that commits the worktree reads it as this user (ADR 0007).
+   */
+  readerOf(agentId: string, taskId: string): WorktreeReader | undefined;
   /** Sends SIGTERM to every running agent and waits until they exit (SIGKILL after a grace). */
   terminateAll(): Promise<void>;
 }
@@ -207,6 +215,8 @@ export const commandAgentLauncher = (
   const running = new Set<ChildProcess>();
 
   const identities = new Map<number, AgentIdentity>();
+  /** Runs with a lent worktree, by agent id: the task, and the user and home reading it. */
+  const readers = new Map<string, { readonly taskId: string; readonly reader: WorktreeReader }>();
   const runs = new Set<Promise<AgentRunOutcome>>();
   let stopping = false;
   const start = (
@@ -250,6 +260,7 @@ export const commandAgentLauncher = (
       const timer = setTimeout(() => {
         timedOut = true;
         identities.delete(uid);
+        readers.delete(assignment.agentId);
         cancelKills.push(stopGroup(child));
       }, agent.timeoutMs);
       child.on("error", (error) => {
@@ -261,6 +272,7 @@ export const commandAgentLauncher = (
       // group is stopped so the pipes close and "close" follows.
       child.on("exit", (exitCode) => {
         identities.delete(uid);
+        readers.delete(assignment.agentId);
         leaderExit = exitCode;
         cancelKills.push(stopGroup(child));
       });
@@ -284,6 +296,7 @@ export const commandAgentLauncher = (
           options.contextDirs,
           home,
           worktree?.path,
+          worktree !== undefined && options.publishes === true,
         ),
       );
     });
@@ -317,6 +330,12 @@ export const commandAgentLauncher = (
           ? { ...facts, kind: event.kind }
           : { ...facts, kind: event.kind, escalationId: event.escalationId };
       identities.set(user.uid, { agentId, role, trigger });
+      if (worktree !== undefined)
+        readers.set(agentId, {
+          taskId: event.taskId,
+          // The same user and group the agent runs as (start spawns it with gid = uid).
+          reader: { uid: user.uid, gid: user.uid, home: user.home },
+        });
       return await start(assignment, agent, user, worktree);
     } catch (error) {
       // Only preparing the worktree can throw here; a started run always resolves.
@@ -324,6 +343,7 @@ export const commandAgentLauncher = (
       return { kind: "failed-to-start", reason: `No worktree: ${reason}` };
     } finally {
       identities.delete(user.uid);
+      readers.delete(assignment.agentId);
       // Taken back before the uid can be leased to another task's run. If that fails, the uid
       // is retired instead (its processes stopped, never leased again): another run under it
       // could reach this task's worktree.
@@ -351,6 +371,7 @@ export const commandAgentLauncher = (
   const terminateAll = async (): Promise<void> => {
     stopping = true;
     identities.clear();
+    readers.clear();
     for (const child of running) stopGroup(child);
     await Promise.allSettled([...runs]);
   };
@@ -358,6 +379,10 @@ export const commandAgentLauncher = (
     launch,
     terminateAll,
     identify: (uid) => identities.get(uid),
+    readerOf: (agentId, taskId) => {
+      const run = readers.get(agentId);
+      return run?.taskId === taskId ? run.reader : undefined;
+    },
     snapshot: () => {
       const active = new Map(identities);
       return (uid) => active.get(uid);

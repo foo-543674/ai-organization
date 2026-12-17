@@ -4,7 +4,19 @@
     "url": "https://github.com/foo-543674/ai-organization.git",
     "branch": "main",
     "clone": "/box/code/ai-organization.git",
-    "worktrees": "/box/worktrees"
+    "worktrees": "/box/worktrees",
+    "publish": {
+      "github": {
+        "repository": "foo-543674/ai-organization",
+        "appId": "your-app-id",
+        "privateKeyFile": "/run/secrets/github_app_key"
+      },
+      "author": {
+        "name": "your-app[bot]",
+        "email": "your-bot-user-id+your-app[bot]@users.noreply.github.com"
+      },
+      "businessTermsFile": "/etc/aiorg/business-terms"
+    }
   },
   "agents": {
     "executor": {
@@ -26,13 +38,19 @@
         "Bash(aiorg claim)",
         "Bash(aiorg report *)",
         "Bash(aiorg escalate *)",
+        "Bash(aiorg commit *)",
+        "Bash(aiorg push)",
+        "Bash(aiorg pr *)",
+        "Bash(aiorg checks)",
         "Bash(git status)",
         "Bash(git diff)",
         "Edit(~/artifact.md)",
+        "Edit(~/commit-message.md)",
+        "Edit(~/pull-request.md)",
         "Edit(//box/worktrees/**)"
       ],
       "passEnv": ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"],
-      "timeoutMs": 900000
+      "timeoutMs": 3600000
     },
     "context-curator": {
       "command": [

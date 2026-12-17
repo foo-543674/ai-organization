@@ -1,0 +1,200 @@
+import { execFile } from "node:child_process";
+import { generateKeyPairSync, verify, type KeyObject } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+// A stand-in for the GitHub API the server publishes through (ADR 0007), served from the test
+// process. It checks the App's JWT and the installation token like GitHub would, and plays CI:
+// a pushed commit whose README.md contains "BROKEN" fails the "gates" check, with a job log.
+
+export const FAKE_REPOSITORY = "octo/fixture";
+export const FAKE_APP_ID = "4242";
+const INSTALLATION_ID = 77;
+/** A made-up business term; the test list holds only this. */
+export const FAKE_BUSINESS_TERM = "Zorblax Unit";
+export const FAKE_TOKEN = "ghs_fake_installation_token_1234567890";
+
+export interface FakeRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly authorization: string | undefined;
+  readonly body: unknown;
+}
+
+export interface FakeGitHub {
+  readonly url: string;
+  readonly privateKeyPem: string;
+  /** Every request, in order. */
+  readonly requests: readonly FakeRequest[];
+  close(): Promise<void>;
+}
+
+/** Whether a JWT is RS256-signed by the key and issued for the fake App. */
+const validJwt = (jwt: string, publicKey: KeyObject): boolean => {
+  const [header, payload, signature] = jwt.split(".");
+  if (header === undefined || payload === undefined || signature === undefined) return false;
+  const signed = verify(
+    "sha256",
+    Buffer.from(`${header}.${payload}`),
+    publicKey,
+    Buffer.from(signature, "base64url"),
+  );
+  if (!signed) return false;
+  const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+    iss?: unknown;
+  };
+  return claims.iss === FAKE_APP_ID;
+};
+
+const readmeAt = (upstream: string, commit: string): Promise<string> =>
+  new Promise((done) => {
+    execFile(
+      "git",
+      ["--git-dir", `${upstream}/.git`, "show", `${commit}:README.md`],
+      {
+        env: {
+          PATH: process.env["PATH"],
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        },
+      },
+      (error, stdout) => {
+        done(error === null ? stdout : "");
+      },
+    );
+  });
+
+const readBody = async (req: IncomingMessage): Promise<unknown> => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const text = Buffer.concat(chunks).toString("utf8");
+  return text === "" ? undefined : (JSON.parse(text) as unknown);
+};
+
+export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const requests: FakeRequest[] = [];
+  const pulls: { number: number; head: string }[] = [];
+  const logs = new Map<number, string>();
+  let nextJob = 1000;
+  let url = "";
+  const repo = `/repos/${FAKE_REPOSITORY}`;
+
+  /** Answers with JSON. Returns true so a handler can `return send(...)`. */
+  const send = (res: ServerResponse, status: number, body: unknown): true => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+    return true;
+  };
+
+  const answer = async (req: IncomingMessage, res: ServerResponse) => {
+    const target = new URL(req.url ?? "/", "http://fake");
+    const authorization = req.headers.authorization;
+    const body = await readBody(req);
+    const method = req.method ?? "GET";
+    requests.push({ method, path: target.pathname + target.search, authorization, body });
+    const jwt = authorization?.startsWith("Bearer ") === true ? authorization.slice(7) : "";
+    const byApp = validJwt(jwt, publicKey);
+    const byToken = authorization === `Bearer ${FAKE_TOKEN}`;
+
+    if (method === "GET" && target.pathname === `${repo}/installation`) {
+      if (!byApp) return send(res, 401, { message: "A JSON web token could not be decoded" });
+      return send(res, 200, { id: INSTALLATION_ID });
+    }
+    if (
+      method === "POST" &&
+      target.pathname === `/app/installations/${String(INSTALLATION_ID)}/access_tokens`
+    ) {
+      if (!byApp) return send(res, 401, { message: "A JSON web token could not be decoded" });
+      return send(res, 201, { token: FAKE_TOKEN, expires_at: "2099-01-01T00:00:00Z" });
+    }
+    // The job log's storage: no credential is needed (or allowed) there.
+    const stored = /^\/storage\/logs\/(\d+)$/.exec(target.pathname);
+    if (method === "GET" && stored?.[1] !== undefined) {
+      if (authorization !== undefined) return send(res, 400, { message: "unexpected credential" });
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(logs.get(Number(stored[1])) ?? "");
+      return true;
+    }
+    if (!byToken) return send(res, 401, { message: "Bad credentials" });
+
+    if (method === "GET" && target.pathname === `${repo}/pulls`) {
+      const head = target.searchParams.get("head") ?? "";
+      const open = pulls.filter(
+        (pull) => `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
+      );
+      return send(
+        res,
+        200,
+        open.map((pull) => ({
+          number: pull.number,
+          html_url: `${url}/pull/${String(pull.number)}`,
+          node_id: `PR_${String(pull.number)}`,
+        })),
+      );
+    }
+    if (method === "POST" && target.pathname === `${repo}/pulls`) {
+      const { head } = body as { head: string };
+      const number = pulls.length + 1;
+      pulls.push({ number, head });
+      return send(res, 201, {
+        number,
+        html_url: `${url}/pull/${String(number)}`,
+        node_id: `PR_${String(number)}`,
+      });
+    }
+    if (method === "POST" && target.pathname === "/graphql") {
+      return send(res, 200, { data: { enablePullRequestAutoMerge: { clientMutationId: null } } });
+    }
+    const checks = /^\/repos\/[^/]+\/[^/]+\/commits\/([0-9a-f]{40})\/check-runs$/.exec(
+      target.pathname,
+    );
+    if (method === "GET" && checks?.[1] !== undefined) {
+      const broken = (await readmeAt(upstream, checks[1])).includes("BROKEN");
+      const id = (nextJob += 1);
+      if (broken) logs.set(id, "step: check the README\nerror: README.md contains BROKEN\n");
+      return send(res, 200, {
+        total_count: 1,
+        check_runs: [
+          {
+            id,
+            name: "gates",
+            status: "completed",
+            conclusion: broken ? "failure" : "success",
+            app: { slug: "github-actions" },
+          },
+        ],
+      });
+    }
+    const jobLogs = /^\/repos\/[^/]+\/[^/]+\/actions\/jobs\/(\d+)\/logs$/.exec(target.pathname);
+    if (method === "GET" && jobLogs?.[1] !== undefined) {
+      res.writeHead(302, { location: `${url}/storage/logs/${jobLogs[1]}` });
+      res.end();
+      return true;
+    }
+    return send(res, 404, { message: "Not Found" });
+  };
+
+  const server = createServer((req, res) => {
+    answer(req, res).catch((error: unknown) => {
+      send(res, 500, { message: String(error) });
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  url = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`;
+  return {
+    url,
+    privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
+    requests,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((done) => {
+        server.close(() => {
+          done();
+        });
+      });
+    },
+  };
+};

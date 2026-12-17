@@ -1,0 +1,205 @@
+import { generateKeyPairSync, verify } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { TOKEN_PERMISSIONS, gitHubRepositoryApi } from "./github-api.js";
+
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+
+interface Seen {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Headers;
+  readonly body: unknown;
+}
+
+/** A fetch that records each request and answers from the given handler. */
+const fakeFetch = (answer: (request: Seen) => Response) => {
+  const seen: Seen[] = [];
+  const fetchImpl = (input: string | URL | Request, init?: RequestInit) => {
+    const request: Seen = {
+      url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      method: init?.method ?? "GET",
+      headers: new Headers(init?.headers),
+      body: typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined,
+    };
+    seen.push(request);
+    return Promise.resolve(answer(request));
+  };
+  return { seen, fetchImpl };
+};
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const settings = {
+  apiUrl: "https://api.example.test",
+  appId: "12345",
+  privateKey: () => Promise.resolve(pem),
+  owner: "octo",
+  repository: "repo",
+};
+
+describe("issueToken", () => {
+  it("signs as the App, finds the installation, and asks for a token of one repository", async () => {
+    const { seen, fetchImpl } = fakeFetch((request) =>
+      request.url.endsWith("/repos/octo/repo/installation")
+        ? json({ id: 77 })
+        : json({ token: "ghs_issued" }, 201),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl, () => 1_800_000_000);
+    expect(await api.issueToken()).toEqual({ ok: true, value: "ghs_issued" });
+
+    const [lookup, issue] = seen;
+    expect(lookup?.method).toBe("GET");
+    expect(issue?.url).toBe("https://api.example.test/app/installations/77/access_tokens");
+    expect(issue?.method).toBe("POST");
+    expect(issue?.body).toEqual({ repositories: ["repo"], permissions: TOKEN_PERMISSIONS });
+    const jwt = (issue?.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+    const [header = "", payload = "", signature = ""] = jwt.split(".");
+    expect(JSON.parse(Buffer.from(payload, "base64url").toString())).toEqual({
+      iat: 1_800_000_000 - 60,
+      exp: 1_800_000_000 + 540,
+      iss: "12345",
+    });
+    expect(
+      verify(
+        "sha256",
+        Buffer.from(`${header}.${payload}`),
+        publicKey,
+        Buffer.from(signature, "base64url"),
+      ),
+    ).toBe(true);
+  });
+
+  it("uses the configured installation without looking it up", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ token: "t" }, 201));
+    const api = gitHubRepositoryApi({ ...settings, installationId: 9 }, fetchImpl);
+    expect(await api.issueToken()).toEqual({ ok: true, value: "t" });
+    expect(seen.map((request) => request.url)).toEqual([
+      "https://api.example.test/app/installations/9/access_tokens",
+    ]);
+  });
+
+  it("reports GitHub's refusal and a key that cannot sign, without throwing", async () => {
+    const refused = fakeFetch(() => json({ message: "Bad credentials" }, 401));
+    expect(
+      await gitHubRepositoryApi({ ...settings, installationId: 9 }, refused.fetchImpl).issueToken(),
+    ).toEqual({ ok: false, error: "issuing an installation token: HTTP 401 Bad credentials" });
+    const badKey = gitHubRepositoryApi(
+      { ...settings, privateKey: () => Promise.resolve("not a key") },
+      refused.fetchImpl,
+    );
+    expect(await badKey.issueToken()).toMatchObject({ ok: false });
+  });
+
+  it("reports a network failure as a refusal", async () => {
+    const failing = (() => Promise.reject(new Error("offline"))) as typeof fetch;
+    expect(
+      await gitHubRepositoryApi({ ...settings, installationId: 9 }, failing).issueToken(),
+    ).toEqual({ ok: false, error: "issuing an installation token: offline" });
+  });
+});
+
+describe("pull requests", () => {
+  it("finds the open pull request of the branch and creates one", async () => {
+    const { seen, fetchImpl } = fakeFetch((request) =>
+      request.method === "GET"
+        ? json([])
+        : json({ number: 5, html_url: "https://example.test/pull/5", node_id: "PR_5" }, 201),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.findOpenPullRequest("tok", "aiorg/t-1")).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(seen[0]?.url).toBe(
+      "https://api.example.test/repos/octo/repo/pulls?head=octo%3Aaiorg%2Ft-1&state=open&per_page=1",
+    );
+    expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
+    const request = { title: "T", body: "B", head: "aiorg/t-1", base: "main", draft: true };
+    expect(await api.createPullRequest("tok", request)).toEqual({
+      ok: true,
+      value: { number: 5, url: "https://example.test/pull/5", nodeId: "PR_5" },
+    });
+    expect(seen[1]?.body).toEqual(request);
+  });
+
+  it("enables auto-merge through GraphQL and reports its errors", async () => {
+    const { seen, fetchImpl } = fakeFetch(() =>
+      json({ errors: [{ message: "Auto merge is not allowed" }] }),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    const pr = { number: 5, url: "u", nodeId: "PR_5" };
+    expect(await api.enableAutoMerge("tok", pr)).toEqual({
+      ok: false,
+      error: "enabling auto-merge: Auto merge is not allowed",
+    });
+    expect(seen[0]?.url).toBe("https://api.example.test/graphql");
+    expect(seen[0]?.body).toMatchObject({ variables: { id: "PR_5" } });
+  });
+
+  it("uses GitHub Enterprise's GraphQL endpoint next to /api/v3", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ data: {} }));
+    const api = gitHubRepositoryApi({ ...settings, apiUrl: "https://ghe.test/api/v3" }, fetchImpl);
+    expect(await api.enableAutoMerge("tok", { number: 1, url: "u", nodeId: "n" })).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(seen[0]?.url).toBe("https://ghe.test/api/graphql");
+  });
+});
+
+describe("checks", () => {
+  it("lists the check runs of a commit with the app that ran them", async () => {
+    const { fetchImpl } = fakeFetch(() =>
+      json({
+        total_count: 2,
+        check_runs: [
+          {
+            id: 1,
+            name: "gates",
+            status: "completed",
+            conclusion: "failure",
+            app: { slug: "github-actions" },
+          },
+          { id: 2, name: "other", status: "in_progress", conclusion: null, app: null },
+        ],
+      }),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.checkRuns("tok", "abc")).toEqual({
+      ok: true,
+      value: [
+        { id: 1, name: "gates", status: "completed", conclusion: "failure", app: "github-actions" },
+        { id: 2, name: "other", status: "in_progress", conclusion: null, app: undefined },
+      ],
+    });
+  });
+
+  it("refuses an answer of an unexpected shape", async () => {
+    const { fetchImpl } = fakeFetch(() => json({ check_runs: [{ id: "x" }] }));
+    expect(await gitHubRepositoryApi(settings, fetchImpl).checkRuns("tok", "abc")).toEqual({
+      ok: false,
+      error: "listing the commit's check runs: the answer has an unexpected shape",
+    });
+  });
+
+  it("follows the log's redirect without the token and keeps only the end", async () => {
+    const { seen, fetchImpl } = fakeFetch((request) =>
+      request.url.includes("/actions/jobs/")
+        ? new Response(null, {
+            status: 302,
+            headers: { location: "https://storage.test/log?sig=1" },
+          })
+        : new Response("first line\nlast line\n"),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.jobLogTail("tok", 42, 10)).toEqual({ ok: true, value: "last line\n" });
+    expect(seen.map((request) => request.url)).toEqual([
+      "https://api.example.test/repos/octo/repo/actions/jobs/42/logs",
+      "https://storage.test/log?sig=1",
+    ]);
+    expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
+    expect(seen[1]?.headers.get("authorization")).toBeNull();
+  });
+});

@@ -13,8 +13,12 @@ export interface AgentIdentity {
   readonly agentId: AgentId;
   readonly trigger: Trigger;
 }
+/**
+ * `publish` is committing the task's code changes, pushing them, opening the pull request and
+ * reading the checks of the pushed commit (ADR 0007).
+ */
 export type AgentOperation =
-  | { readonly kind: "claim" | "report" | "escalate"; readonly taskId: TaskId }
+  | { readonly kind: "claim" | "report" | "escalate" | "publish"; readonly taskId: TaskId }
   | { readonly kind: "add-context"; readonly escalationId: EscalationId };
 export interface NotPermitted {
   readonly kind: "not-permitted";
