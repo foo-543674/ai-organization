@@ -62,6 +62,34 @@ case "$request" in
     aiorg report --artifact-file "$out"
     exit 0
     ;;
+  *workflow-probe*)
+    # Adds a workflow through the server (ADR 0007). One that reads a secret is held for the
+    # owner's approval: the push prints the escalation and the agent goes on. With "moves-on" it
+    # commits again after the hold; with "reads-nothing" the workflow reads no secret.
+    aiorg claim >/dev/null
+    out="$HOME/publish.txt"
+    mkdir -p "$AIORG_WORKTREE/.github/workflows"
+    # The expression is the workflow's text, not shell.
+    # shellcheck disable=SC2016
+    step='echo "${{ secrets.DEPLOY_TOKEN }}"'
+    case "$request" in
+      *reads-nothing*) step='./dev check push' ;;
+    esac
+    printf 'on: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: %s\n' \
+      "$step" >"$AIORG_WORKTREE/.github/workflows/deploy.yml"
+    printf 'Add the deploy workflow\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+    aiorg push >>"$out" 2>&1
+    case "$request" in
+      *moves-on*)
+        printf 'moved on\n' >>"$AIORG_WORKTREE/README.md"
+        printf 'Move on\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        ;;
+    esac
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *identity-probe*) ;;
   *)
     printf '%s\n' "$request" | sh "$1"

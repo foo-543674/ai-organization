@@ -46,6 +46,20 @@
 - 依頼の前提: 今の段の遂行役の道具は `Read,Grep,Glob` と `aiorg` だけ (ADR 0004 決定 8)
 - 許可の一覧との関係 (2026-12-16、裁定の後に更新): 裁定 C は箱の守りを緩めないので、compose・`docker/box.Dockerfile`・許可の一覧の緩めは要らない。遂行役の git のディレクトリ (`executorGit.gitDir`) は `read-only` のまま。a3 は「本体がコミットする」形で作った (ADR 0007。コミットのために作業ツリーを読む git は起動のユーザーとして走り、本体は遂行役の書いたファイルを読まない)。プロセスを起動するファイル (`src/infrastructure/code/task-worktrees.ts`) の理由の文の更新は、一覧の変更なので別のブランチで承認を求める
 
+## DR-0022: 遂行役が workflow を変える push で、Organization の secret が外に出る経路をどう閉じるか
+
+- 状態: answered
+- 裁定: オーナーの決定 (2026-12-17。依頼の前にオーナーが決めて、依頼と一緒に渡した)。作業用の GitHub App に Workflows (write) を足し、遂行役が CI の変更も自走できるようにする。そのうえで、言葉どおり「差分でその値を使うような変更が入ったら、オーナーが一回承認を入れる。承認したら push してくれるならいい」
+- 裁定の理由 (依頼に書かれていたもの): 同じリポジトリのブランチに置いた workflow は、Organization の secret (Organization 全体に公開されたもの) を読める。作業先のリポジトリでは、そういう secret がいくつもブランチの workflow から見えていて、今ある workflow はどれも使っていない。だから「workflow を足す・変える push」だけが secret の出る経路になる。App のトークンを持って push するのは本体だけ (ADR 0007 決定 1) なので、本体の push の前の検査で閉じられる
+- 反映先: ADR 0007 決定 8 (判定・承認の流れ・引き受けること)。実装は `src/infrastructure/code/published-content.ts` (`findWorkflowSecretUse`)・`src/infrastructure/github/github-code-publication.ts` (`push`)・`src/application/publish-task-code.ts` (`pushTaskCode`)・`src/application/answer-escalation.ts` (承認で push する)。オーナーの手順は `docs/run-box.md` の 7。ブランチ `feat/workflow-secret-gate`
+- 依頼から AI が決めたこと (依頼の文と決定から答えが出るもの):
+  - 承認待ちに回す語は依頼のとおり (`secrets`・`id-token`・`environment`・`permissions` の `write`)。「文字列で保守的に倒す」から、`write` は `permissions` の下に限らずどの行でも当て、YAML のエスケープとタグ (語を書かずに綴れる)、`.github/workflows`・`.github/actions` の下のシンボリックリンクとサブモジュール (中身を読めない) も承認待ちにした。`action.yml` / `action.yaml` は `.github/actions/` の外でも見る (workflow はどこのローカルの action でも使える)
+  - オーナーの承認・却下は、`/api/escalations/<id>/decision` の本文に `"push": "approve" | "reject"` を足して受ける (判断の文から読み取らない)。push を保留したエスカレーションに `push` を付けずに答えると断る
+  - 承認の後に先頭が変わっていたら、本体は push せず、承認は使い切りにする。遂行役の次の `aiorg push` が新しいエスカレーションで聞き直し、前の承認が使われなかったことを遂行役に返す (依頼の「もう一度回す」)。同じコミットのまま push し直したときは、聞き直さずに同じエスカレーションを返す (同じ判断を二度聞かない)
+  - installation のトークンに `workflows: write` を足すのは、`.github/workflows` を変える push のときだけ (依頼にはないが、無いと GitHub が `.github/workflows/` の push を断るので要る。足した権限を持たない App でも他の push が通るように絞った)
+- 残る未確認と穴: ADR 0007 の「引き受けること」(GITHUB_TOKEN の既定の権限、途中のコミットの workflow、変えていない workflow が変えたファイルを読む経路、画面からはまだ `push` を付けて答えられないこと、本物の GitHub での `workflows: write` のトークン)
+- 依頼の前提: 作業先のリポジトリの今ある workflow は secret を使っていない (使い始めたら、変えていない workflow が変えたファイルを読む経路が開くので見直す)
+
 ## DR-0021: ブラウザ係の読むだけの作業で、オーナーの名前での発信を仕組みで止めきれない危険を受け入れるか
 
 - 状態: answered

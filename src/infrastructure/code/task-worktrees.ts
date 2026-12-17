@@ -47,9 +47,13 @@ export interface TaskWorktrees {
   ): Promise<Result<{ readonly commit: string; readonly parent: string }, CommitRefused>>;
   /**
    * What pushing the task's branch would publish: the commits after the last pushed one (or
-   * after the branch it started from).
+   * after the branch it started from). With `selectFiles`, it also reads the files changed
+   * between base and head whose paths it selects, as they are at head (deleted ones are left out).
    */
-  changesToPush(taskId: string): Promise<Result<ChangesToPush, PushRefused>>;
+  changesToPush(
+    taskId: string,
+    selectFiles?: (path: string) => boolean,
+  ): Promise<Result<ChangesToPush, PushRefused>>;
   /**
    * Pushes `head` (from changesToPush) to the task's branch of the repository, fast-forward only.
    * `authorization` is an HTTP Authorization header value for https remotes.
@@ -88,7 +92,15 @@ export interface ChangesToPush {
    * are indented by four spaces, and the patch (as text, no context lines) follows.
    */
   readonly log: string;
+  /** The changed files `selectFiles` selected, as they are at head, in git's path order. */
+  readonly files: readonly ChangedFile[];
 }
+
+/** A file as it is at the head of a push. */
+export type ChangedFile =
+  | { readonly kind: "file"; readonly path: string; readonly content: string }
+  /** A symlink or a submodule: what it points to is not part of the file. */
+  | { readonly kind: "not-a-file"; readonly path: string };
 
 /** The branch a task's commits are pushed to. The server chooses it; agents cannot. */
 export const taskBranch = (taskId: string): string => `aiorg/${taskId}`;
@@ -97,6 +109,10 @@ const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 /** Upper bounds: the pack of one commit, and the text of everything a push publishes. */
 const PACK_LIMIT = 200 * 1024 * 1024;
 const LOG_LIMIT = 64 * 1024 * 1024;
+/** Upper bound of one selected file read at the head of a push. */
+const FILE_LIMIT = 8 * 1024 * 1024;
+/** The modes of regular files in a git tree (the others are symlinks and submodules). */
+const FILE_MODES = new Set(["100644", "100755"]);
 
 interface Options {
   /** Changes an entry's owner without following symlinks. Tests replace it (they run as non-root). */
@@ -720,7 +736,46 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     return moved.ok ? ok({ commit: created, parent }) : failed(moved.error);
   };
 
-  const changesToPush = (taskId: string): Promise<Result<ChangesToPush, PushRefused>> =>
+  /** Reads the files changed between base and head that `select` picks, as they are at head. */
+  const readChangedFiles = async (
+    base: string,
+    head: string,
+    select: (path: string) => boolean,
+  ): Promise<Result<readonly ChangedFile[], string>> => {
+    // -z: paths come as they are, never quoted. Without renames a moved file is a deletion and an
+    // addition, so a file moved into a selected directory is read.
+    const raw = await asServer(
+      ["--git-dir", cloneDir, "diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, head],
+      LOG_LIMIT,
+    );
+    if (!raw.ok) return raw;
+    const fields = raw.value.split("\0");
+    const files: ChangedFile[] = [];
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
+      const [, newMode, , newId, status] = (fields[index] ?? "").split(" ");
+      const path = fields[index + 1] ?? "";
+      if (status === "D" || !select(path)) continue;
+      if (newMode === undefined || !FILE_MODES.has(newMode)) {
+        files.push({ kind: "not-a-file", path });
+        continue;
+      }
+      if (newId === undefined || !OBJECT_ID.test(newId))
+        return err(`git diff printed no object id for ${path}`);
+      const content = await asServer(
+        ["--git-dir", cloneDir, "cat-file", "blob", newId],
+        FILE_LIMIT,
+      );
+      if (!content.ok) return content;
+      files.push({ kind: "file", path, content: content.value });
+    }
+    return ok(files);
+  };
+
+  const changesToPush = (
+    taskId: string,
+    selectFiles?: (path: string) => boolean,
+  ): Promise<Result<ChangesToPush, PushRefused>> =>
     inTurn(async () => {
       const failed = (reason: string) => err({ kind: "git-failed", reason } as const);
       if (!validTaskId(taskId)) return failed("task id cannot name a worktree");
@@ -752,7 +807,10 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
         LOG_LIMIT,
       );
       if (!log.ok) return failed(log.error);
-      return ok({ head, base, log: log.value });
+      if (selectFiles === undefined) return ok({ head, base, log: log.value, files: [] });
+      const files = await readChangedFiles(base, head, selectFiles);
+      if (!files.ok) return failed(files.error);
+      return ok({ head, base, log: log.value, files: files.value });
     });
 
   const push = (

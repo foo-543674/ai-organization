@@ -300,8 +300,31 @@ describe("aiorg publishing commands (ADR 0007)", () => {
     ]);
     expect(h.out).toEqual(["committed c2 (parent c0)"]);
   });
+  it("prints the escalation a held push waits for, and a spent approval, without failing", async () => {
+    const held = harness(
+      () =>
+        json(202, {
+          state: "awaiting-approval",
+          escalationId: "q-2",
+          commit: "c3",
+          findings: [".github/workflows/d.yml:4 secrets", ".github/actions/x not-a-file"],
+          spentApproval: { escalationId: "q-1", commit: "c2" },
+        }),
+      ["push"],
+    );
+    expect(await runCli(held.deps)).toBe(EXIT_OK);
+    expect(held.out[0]).toContain("the owner approved c2 (escalation q-1)");
+    expect(held.out[1]).toBe("awaiting approval: escalation q-2");
+    expect(held.out[2]).toContain(
+      ".github/workflows/d.yml:4 secrets, .github/actions/x not-a-file",
+    );
+    expect(held.out[2]).toContain("Do not wait");
+  });
   it("pushes and opens a draft pull request with auto-merge", async () => {
-    const pushed = harness(() => json(201, { branch: "aiorg/t-1", commit: "c2" }), ["push"]);
+    const pushed = harness(
+      () => json(201, { state: "pushed", branch: "aiorg/t-1", commit: "c2" }),
+      ["push"],
+    );
     expect(await runCli(pushed.deps)).toBe(EXIT_OK);
     expect(pushed.sent).toEqual([{ url: "/api/tasks/t-1/push", body: {} }]);
     expect(pushed.out).toEqual(["pushed c2 to aiorg/t-1"]);

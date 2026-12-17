@@ -5,6 +5,7 @@ import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./sqlite-event-log.js";
+import { sqlitePushHoldRepository } from "./sqlite-push-hold-repository.js";
 import { sqliteTaskRepository } from "./sqlite-task-repository.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { DecisionJudgment } from "../../domain/decision-judgment.js";
@@ -97,6 +98,70 @@ describe("sqliteEscalationRepository", () => {
     });
     expect(await escalations.list(org)).toEqual([]);
     expect(await events.takeNextUndispatched(at)).toBeUndefined();
+  });
+
+  it("stores a held push with its escalation and decides it with the answer, or not at all", async () => {
+    const { db, tasks, escalations } = await setup();
+    const holds = sqlitePushHoldRepository(db);
+    await tasks.recordClaim(claimed);
+    const hold = {
+      state: "awaiting" as const,
+      escalationId: open.id,
+      organizationId: org,
+      taskId: task.id,
+      agentId: agent,
+      head: "h",
+      base: "b",
+    };
+    await expect(
+      escalations.raise(open, raised, { ...hold, taskId: "x" as TaskId }),
+    ).rejects.toThrow();
+    expect(await escalations.list(org)).toEqual([]);
+    expect(await escalations.raise(open, raised, hold)).toMatchObject({ ok: true });
+    expect(await holds.latestFor(org, task.id)).toEqual(hold);
+    expect(await holds.tasksWithPendingPush(org)).toEqual([task.id]);
+    // A second awaiting hold of the same commits is a bug (the use case asks once): not stored.
+    const second = "q2" as EscalationId;
+    await expect(
+      escalations.raise(
+        { ...open, id: second },
+        { ...raised, id: "raised-2" as EventId, escalationId: second },
+        { ...hold, escalationId: second },
+      ),
+    ).rejects.toThrow();
+    expect(await escalations.list(org)).toHaveLength(1);
+    // An answer without the push decision is a bug: nothing is written.
+    await expect(escalations.recordAnswer(answered, recorded)).rejects.toThrow();
+    expect(await escalations.find(org, open.id)).toMatchObject({ state: "open" });
+    expect(await holds.recordPush(org, open.id, { kind: "pushed" })).toBe(false);
+    expect(await escalations.recordAnswer(answered, recorded, "approved")).toMatchObject({
+      ok: true,
+    });
+    expect(await holds.find(org, open.id)).toEqual({
+      ...hold,
+      state: "approved",
+      push: { kind: "not-pushed" },
+    });
+    expect(await holds.recordPush(org, open.id, { kind: "not-pushed", failure: "x" })).toBe(true);
+    expect(await holds.find(org, open.id)).toMatchObject({
+      push: { kind: "not-pushed", failure: "x" },
+    });
+    // Awaiting, then approved and not pushed: the task's worktree is still needed (F-0003).
+    expect(await holds.tasksWithPendingPush(org)).toEqual([task.id]);
+    expect(await holds.tasksWithPendingPush("other" as OrganizationId)).toEqual([]);
+    expect(await holds.recordPush(org, open.id, { kind: "pushed" })).toBe(true);
+    expect(await holds.tasksWithPendingPush(org)).toEqual([]);
+    // Pushed is final.
+    expect(await holds.recordPush(org, open.id, { kind: "changed" })).toBe(false);
+    expect(await holds.find(org, open.id)).toMatchObject({ push: { kind: "pushed" } });
+  });
+
+  it("does not decide a push on an escalation that holds none", async () => {
+    const { tasks, escalations } = await setup();
+    await tasks.recordClaim(claimed);
+    await escalations.raise(open, raised);
+    await expect(escalations.recordAnswer(answered, recorded, "rejected")).rejects.toThrow();
+    expect(await escalations.find(org, open.id)).toMatchObject({ state: "open" });
   });
 
   it("does not raise, find or answer across organizations", async () => {

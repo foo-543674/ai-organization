@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TaskWork } from "../../application/code-publication.js";
 import type {
@@ -37,10 +37,13 @@ const fakeGitHub = () => {
     logs: new Map<number, string>(),
     failToken: false,
     checkCalls: 0,
+    /** Per issued token, whether it was asked to change workflows. */
+    workflowTokens: [] as boolean[],
   };
   const api: GitHubRepositoryApi = {
-    issueToken: () => {
+    issueToken: (options) => {
       state.tokens += 1;
+      state.workflowTokens.push(options?.workflows === true);
       return Promise.resolve(
         state.failToken ? err("no installation") : ok(`tok-${String(state.tokens)}`),
       );
@@ -71,7 +74,8 @@ const fakeGitHub = () => {
   return { state, api };
 };
 
-const setup = (terms = "zorblax\n") => {
+/** With `pushesOverHttps`, pushes ask for a token (git ignores its header on file:// remotes). */
+const setup = (terms = "zorblax\n", pushesOverHttps = false) => {
   const root = mkdtempSync(join(tmpdir(), "publication-"));
   dirs.push(root);
   const upstream = join(root, "upstream");
@@ -116,7 +120,7 @@ const setup = (terms = "zorblax\n") => {
         : undefined,
     author: { name: "aiorg[bot]", email: "bot@example.invalid" },
     baseBranch: "main",
-    pushesOverHttps: false,
+    pushesOverHttps,
     forbiddenContent: readForbiddenContent(termsFile, ["box-secret-value"]),
     checksWaitMs: 1000,
     checksPollMs: 100,
@@ -129,7 +133,19 @@ const setup = (terms = "zorblax\n") => {
   const edit = async (file: string, text: string) => {
     const prepared = await worktrees.prepare(work.taskId);
     if (!prepared.ok) throw new Error(prepared.error.reason);
+    mkdirSync(dirname(join(prepared.value.path, file)), { recursive: true });
     writeFileSync(join(prepared.value.path, file), text);
+  };
+  const remove = async (file: string) => {
+    const prepared = await worktrees.prepare(work.taskId);
+    if (!prepared.ok) throw new Error(prepared.error.reason);
+    rmSync(join(prepared.value.path, file));
+  };
+  const link = async (file: string, target: string) => {
+    const prepared = await worktrees.prepare(work.taskId);
+    if (!prepared.ok) throw new Error(prepared.error.reason);
+    mkdirSync(dirname(join(prepared.value.path, file)), { recursive: true });
+    symlinkSync(target, join(prepared.value.path, file));
   };
   return {
     upstream,
@@ -137,6 +153,8 @@ const setup = (terms = "zorblax\n") => {
     publication,
     work,
     edit,
+    remove,
+    link,
     termsFile,
     endRun: () => {
       running = false;
@@ -324,6 +342,176 @@ describe("gitHubCodePublication", () => {
       ok: false,
       error: { kind: "github-failed", reason: "no installation" },
     });
+  });
+});
+
+describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
+  const deploy = [
+    "on: push",
+    "jobs:",
+    "  deploy:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: ./deploy",
+    "        env:",
+    "          TOKEN: ${{ secrets.DEPLOY_TOKEN }}",
+    "",
+  ].join("\n");
+  const readOnly = "on: push\njobs:\n  gates:\n    runs-on: ubuntu-latest\n";
+  const remoteHead = (upstream: string) =>
+    git(["-C", upstream, "rev-parse", "--verify", "-q", "aiorg/task-1"]).stdout.trim();
+
+  const held = async (setupResult: ReturnType<typeof setup>) => {
+    const pushed = await setupResult.publication.push(setupResult.work);
+    if (pushed.ok || pushed.error.kind !== "workflow-needs-approval")
+      throw new Error(`expected a held push: ${JSON.stringify(pushed)}`);
+    return pushed.error;
+  };
+
+  it("holds a workflow that reaches secrets, naming the file, line and term", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    const made = await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    if (!made.ok) throw new Error("commit failed");
+    const { commits, findings } = await held(s);
+    expect(commits).toEqual({ head: made.value.commit, base: made.value.parent });
+    expect(findings).toEqual([
+      {
+        kind: "term",
+        path: ".github/workflows/deploy.yml",
+        line: 8,
+        term: "secrets",
+        text: "TOKEN: ${{ secrets.DEPLOY_TOKEN }}",
+      },
+    ]);
+    expect(remoteHead(s.upstream)).toBe("");
+  });
+
+  it("pushes exactly the approved commits, and reports them pushed if asked again", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    const { commits } = await held(s);
+    const pushed = await s.publication.push(s.work, commits);
+    expect(pushed).toEqual({ ok: true, value: { branch: "aiorg/task-1", commit: commits.head } });
+    expect(remoteHead(s.upstream)).toBe(commits.head);
+    expect(await s.publication.push(s.work, commits)).toEqual(pushed);
+  });
+
+  it("refuses approved commits once the task's commits moved on", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    const { commits } = await held(s);
+    await s.edit("README.md", "hello\nmore\n");
+    await s.publication.commit(s.work, message("[docs] More"), false);
+    expect(await s.publication.push(s.work, commits)).toEqual({
+      ok: false,
+      error: { kind: "changed-since-approval" },
+    });
+    expect(remoteHead(s.upstream)).toBe("");
+  });
+
+  it("pushes a workflow change that reaches no secret at once", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/gates.yml", readOnly);
+    await s.publication.commit(s.work, message("[ci] Gates"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+  });
+
+  it("does not look at workflows a push leaves unchanged, nor at deleted ones", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    await s.publication.push(s.work, (await held(s)).commits);
+    await s.edit("README.md", "hello\nagain\n");
+    await s.publication.commit(s.work, message("[docs] Again"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    await s.remove(".github/workflows/deploy.yml");
+    await s.publication.commit(s.work, message("[ci] Drop deploy"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+  });
+
+  it("reads a whole changed workflow, not only its changed lines", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    await s.publication.push(s.work, (await held(s)).commits);
+    await s.edit(".github/workflows/deploy.yml", deploy.replace("./deploy", "./deploy --fast"));
+    await s.publication.commit(s.work, message("[ci] Faster"), false);
+    expect((await held(s)).findings).toMatchObject([{ line: 8, term: "secrets" }]);
+  });
+
+  it("holds a file moved into the workflows directory", async () => {
+    const s = setup();
+    await s.edit("notes/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[docs] Draft"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    await s.remove("notes/deploy.yml");
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[ci] Move"), false);
+    expect((await held(s)).findings).toMatchObject([
+      { path: ".github/workflows/deploy.yml", term: "secrets" },
+    ]);
+  });
+
+  it("holds a composite action and a symlink among the workflows", async () => {
+    const s = setup();
+    await s.edit(
+      ".github/actions/release/action.yml",
+      "runs:\n  using: composite\n  steps:\n    - run: echo ${{ inputs.token }}\n      shell: bash\npermissions: write-all\n",
+    );
+    await s.link(".github/workflows/linked.yml", "../../README.md");
+    await s.publication.commit(s.work, message("[ci] Release"), false);
+    expect((await held(s)).findings).toEqual([
+      expect.objectContaining({
+        path: ".github/actions/release/action.yml",
+        line: 6,
+        term: "write",
+      }),
+      { kind: "not-a-file", path: ".github/workflows/linked.yml" },
+    ]);
+  });
+
+  it("checks business terms before workflows, so refused content never reaches the owner", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", `${deploy}# zorblax\n`);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({
+      ok: false,
+      error: { kind: "content-refused" },
+    });
+  });
+
+  it("asks for a token that may change workflows only for pushes that change them", async () => {
+    const s = setup("zorblax\n", true);
+    await s.edit("README.md", "hello\nplain\n");
+    await s.publication.commit(s.work, message("[docs] Plain"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    await s.edit(".github/workflows/gates.yml", readOnly);
+    await s.publication.commit(s.work, message("[ci] Gates"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    // An action outside .github/workflows is looked at, but GitHub asks no permission for it.
+    await s.edit(".github/actions/setup/action.yml", "runs:\n  using: composite\n");
+    await s.publication.commit(s.work, message("[ci] Setup"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    await s.edit(".github/workflows/deploy.yml", deploy);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    expect(await s.publication.push(s.work, (await held(s)).commits)).toMatchObject({ ok: true });
+    expect(s.github.state.workflowTokens).toEqual([false, true, false, true]);
+  });
+
+  it("checks the content again when pushing approved commits", async () => {
+    const s = setup();
+    await s.edit(".github/workflows/deploy.yml", `${deploy}# later-term\n`);
+    await s.publication.commit(s.work, message("[ci] Deploy"), false);
+    const { commits } = await held(s);
+    writeFileSync(s.termsFile, "later-term\n");
+    expect(await s.publication.push(s.work, commits)).toMatchObject({
+      ok: false,
+      error: { kind: "content-refused" },
+    });
+    expect(remoteHead(s.upstream)).toBe("");
   });
 });
 

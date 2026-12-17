@@ -1,6 +1,11 @@
 import { readPrivateFile } from "../config/read-private-file.js";
-import type { ContentFinding } from "../../application/code-publication.js";
+import type {
+  ContentFinding,
+  WorkflowFinding,
+  WorkflowTerm,
+} from "../../application/code-publication.js";
 import { err, ok, type Result } from "../../domain/result.js";
+import type { ChangedFile } from "./task-worktrees.js";
 
 /**
  * What the server looks for in everything a push or a pull request would make public (ADR 0007,
@@ -149,3 +154,94 @@ export const findInPushedLog = (
   }
   return found;
 };
+
+/**
+ * Whether GitHub may run the file as (part of) a workflow: anything under .github/workflows or
+ * .github/actions, the .github path itself (a symlink there could redirect both), and any
+ * action.yml / action.yaml (a workflow can use a local action from any directory). Compared
+ * without case, to err on the side of asking (ADR 0007).
+ */
+export const isWorkflowPath = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  const name = lower.slice(lower.lastIndexOf("/") + 1);
+  return (
+    lower === ".github" ||
+    [".github/workflows", ".github/actions"].some(
+      (dir) => lower === dir || lower.startsWith(`${dir}/`),
+    ) ||
+    name === "action.yml" ||
+    name === "action.yaml"
+  );
+};
+
+/**
+ * Whether pushing a change of the path takes a token with `workflows: write`: GitHub asks for it
+ * for workflow files. `.github` itself is included (a symlink there could stand for the directory).
+ * NOTE: GitHub's exact rule (e.g. for symlinks) is not observed; erring towards asking only costs a
+ * refused push on an App without that permission.
+ */
+export const needsWorkflowsPermission = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  return (
+    lower === ".github" || lower === ".github/workflows" || lower.startsWith(".github/workflows/")
+  );
+};
+
+/**
+ * Each term is looked for as plain text, without case, anywhere in a line, comments included: a
+ * needless question to the owner is preferred to a missed one (the owner's decision of
+ * 2026-12-17). GitHub's expressions ignore case (`${{ SECRETS.X }}` works), and YAML double-quoted
+ * escapes (`\x65`, `\u` and four hex digits, a backslash ending a line), tags and other encodings
+ * could spell a term without writing it, so those count as well.
+ */
+const WORKFLOW_TERMS: readonly (readonly [WorkflowTerm, RegExp])[] = [
+  ["secrets", /secrets/i],
+  ["id-token", /id-token/i],
+  ["environment", /environment/i],
+  ["write", /write/i],
+  // Escapes, a backslash ending the line (it joins lines in a double-quoted scalar), tags
+  // (`!!binary`, a %TAG handle `!e!`, verbatim `!<...>`) and directives (`%TAG`).
+  ["yaml-escape", /\\(?:[xuU]|$)|![\w-]*!|!<|^\s*%/],
+  // NUL (U+0000) or U+FFFD, which stands for bytes that are not UTF-8 (UTF-16 or UTF-32 files).
+  ["encoding", new RegExp(`[${String.fromCodePoint(0x0, 0xfffd)}]`)],
+];
+
+/**
+ * Every line break YAML (or a YAML library) may honor, not only LF: CRLF, CR, NEL (U+0085), LS
+ * (U+2028) and PS (U+2029). A backslash before a bare CR would otherwise join two lines unseen.
+ */
+const LINE_BREAK = new RegExp(`\r\n|[\n\r${String.fromCodePoint(0x85, 0x2028, 0x2029)}]`);
+
+/** U+0131, dotless i. */
+const DOTLESS_I = new RegExp(String.fromCodePoint(0x131), "g");
+
+/**
+ * The line as compared: compatibility forms folded (NFKC turns U+017F long s into s and the
+ * Kelvin sign into K), and dotless i as i, since GitHub may upper-case both to ASCII.
+ */
+const comparable = (line: string): string => line.normalize("NFKC").replace(DOTLESS_I, "i");
+
+/** How much of a line a finding quotes. */
+export const WORKFLOW_LINE_MAX = 160;
+
+/**
+ * Finds what in the changed workflow and action files of a push may reach the Organization's
+ * secrets, reading each whole file (not only the changed lines: a changed line elsewhere in a job
+ * that gets secrets still runs with them).
+ */
+export const findWorkflowSecretUse = (files: readonly ChangedFile[]): readonly WorkflowFinding[] =>
+  files.flatMap((file): WorkflowFinding[] => {
+    if (!isWorkflowPath(file.path)) return [];
+    if (file.kind === "not-a-file") return [{ kind: "not-a-file", path: file.path }];
+    return file.content.split(LINE_BREAK).flatMap((line, index) =>
+      WORKFLOW_TERMS.filter(([, pattern]) => pattern.test(comparable(line))).map(
+        ([term]): WorkflowFinding => ({
+          kind: "term",
+          path: file.path,
+          line: index + 1,
+          term,
+          text: line.trim().slice(0, WORKFLOW_LINE_MAX),
+        }),
+      ),
+    );
+  });

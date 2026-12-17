@@ -114,4 +114,23 @@ export const migrations: readonly string[] = [
      CHECK ((abandoned_at IS NULL) = (run_ending IS NULL)
         AND (abandoned_at IS NULL) = (output_tail IS NULL)
         AND (abandoned_at IS NULL OR (claimed_by IS NOT NULL AND completed_at IS NULL)));`,
+  // A push held for the owner's approval because its workflow changes may reach the
+  // Organization's secrets (ADR 0007). One per escalation; the owner's answer sets `decision` in
+  // the same transaction as the escalation's, and an approved push records what came of it.
+  `CREATE TABLE push_holds (
+     escalation_id TEXT PRIMARY KEY REFERENCES escalations (id),
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     head TEXT NOT NULL,
+     base TEXT NOT NULL,
+     decision TEXT CHECK (decision IN ('approved', 'rejected')),
+     push TEXT CHECK (push IN ('not-pushed', 'pushed', 'changed')),
+     push_failure TEXT,
+     CHECK ((decision IS 'approved') = (push IS NOT NULL)),
+     CHECK (push_failure IS NULL OR push IS 'not-pushed')
+   ) STRICT;
+   CREATE INDEX push_holds_by_task ON push_holds (organization_id, task_id);
+   -- The owner is asked once per held commits (the use case also takes pushes in turn per task).
+   CREATE UNIQUE INDEX push_holds_awaiting ON push_holds (organization_id, task_id, head, base)
+     WHERE decision IS NULL;`,
 ];

@@ -87,6 +87,17 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
   const list = db.prepare(
     "SELECT * FROM escalations WHERE organization_id = ? ORDER BY raised_at, rowid",
   );
+  const insertHold = db.prepare(
+    `INSERT INTO push_holds (escalation_id, organization_id, task_id, head, base)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+  const decideHold = db.prepare(
+    `UPDATE push_holds SET decision = ?, push = ?
+     WHERE organization_id = ? AND escalation_id = ? AND decision IS NULL`,
+  );
+  const findHold = db.prepare(
+    "SELECT 1 FROM push_holds WHERE organization_id = ? AND escalation_id = ?",
+  );
   const insertEvent = db.prepare(
     `INSERT INTO events (id, organization_id, task_id, escalation_id, kind, occurred_at, recorded_by_kind, recorded_by_agent, recorded_by_role)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -114,10 +125,18 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
   };
 
   return {
-    raise: (item, event) =>
+    raise: (item, event, hold) =>
       Promise.resolve().then(() =>
         inTransaction(db, (): Result<OpenEscalation, RaiseRejected> => {
           const { id, organizationId, taskId, raisedBy, question, raisedAt } = item;
+          if (
+            hold !== undefined &&
+            (hold.escalationId !== id ||
+              hold.organizationId !== organizationId ||
+              hold.taskId !== taskId ||
+              hold.agentId !== raisedBy)
+          )
+            throw new Error("push hold does not match escalation");
           const result = insert.run(
             id,
             question,
@@ -127,6 +146,8 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
             raisedBy,
           );
           if (Number(result.changes) === 1) {
+            if (hold !== undefined)
+              insertHold.run(id, organizationId, taskId, hold.head, hold.base);
             announce(item, event);
             return ok(item);
           }
@@ -143,7 +164,7 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
       return Promise.resolve(row === undefined ? undefined : toEscalation(row));
     },
 
-    recordAnswer: (item, event) =>
+    recordAnswer: (item, event, pushDecision) =>
       Promise.resolve().then(() =>
         inTransaction(db, (): Result<AnsweredEscalation, AnswerRejected> => {
           const { id, organizationId, taskId, decision } = item;
@@ -156,6 +177,13 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
             taskId,
           );
           if (Number(result.changes) === 1) {
+            if (pushDecision !== undefined) {
+              const push = pushDecision === "approved" ? "not-pushed" : null;
+              const decided = decideHold.run(pushDecision, push, organizationId, id);
+              if (Number(decided.changes) !== 1) throw new Error("no undecided push hold");
+            } else if (findHold.get(organizationId, id) !== undefined) {
+              throw new Error("a push hold needs a push decision");
+            }
             announce(item, event);
             return ok(item);
           }

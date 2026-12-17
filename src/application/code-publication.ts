@@ -19,6 +19,40 @@ export interface ContentFinding {
   readonly where: string;
 }
 
+/** What in a changed workflow or action file may reach the Organization's secrets. */
+export type WorkflowTerm =
+  | "secrets"
+  | "id-token"
+  | "environment"
+  /** `write` or `write-all`, as `permissions` grant them. */
+  | "write"
+  /** A YAML escape, tag or directive, which could spell any of the above without writing it. */
+  | "yaml-escape"
+  /** Text that is not UTF-8 (a NUL, or bytes that do not decode): it cannot be read as written. */
+  | "encoding";
+
+/**
+ * Why a push needs the owner's approval: a line of a changed workflow or action file, as it is at
+ * the pushed head, or such a path that is not a plain file (a symlink or a submodule).
+ */
+export type WorkflowFinding =
+  | {
+      readonly kind: "term";
+      readonly path: string;
+      /** 1-based. */
+      readonly line: number;
+      readonly term: WorkflowTerm;
+      /** The line, trimmed and shortened. Workflows hold no secret values, only their names. */
+      readonly text: string;
+    }
+  | { readonly kind: "not-a-file"; readonly path: string };
+
+/** The commits a push would publish: `head` on top of the last public commit `base`. */
+export interface PushedCommits {
+  readonly head: string;
+  readonly base: string;
+}
+
 export type PublicationRefused =
   | { readonly kind: "publication-not-configured" }
   /** The agent has no running run with the task's worktree (the run ended, or no worktree). */
@@ -29,6 +63,17 @@ export type PublicationRefused =
   | { readonly kind: "content-refused"; readonly findings: readonly ContentFinding[] }
   /** The business-term list is missing, unreadable or empty: nothing is published unchecked. */
   | { readonly kind: "content-check-unavailable"; readonly reason: string }
+  /**
+   * The push changes a workflow or an action in a way that may reach the Organization's secrets
+   * (any workflow on a branch of the repository can read them): only the owner can let it out.
+   */
+  | {
+      readonly kind: "workflow-needs-approval";
+      readonly commits: PushedCommits;
+      readonly findings: readonly WorkflowFinding[];
+    }
+  /** The task's commits are no longer the approved ones; nothing was pushed. */
+  | { readonly kind: "changed-since-approval" }
   | { readonly kind: "git-failed"; readonly reason: string }
   | { readonly kind: "github-failed"; readonly reason: string };
 
@@ -92,7 +137,13 @@ export interface CodePublication {
     message: CommitMessage,
     replaceUnpushed: boolean,
   ): Promise<Result<CommitMade, PublicationRefused>>;
-  push(work: TaskWork): Promise<Result<BranchPushed, PublicationRefused>>;
+  /**
+   * Pushes the task's branch after checking its content. Without `approved`, a push whose
+   * workflow changes may reach secrets is refused (`workflow-needs-approval`). With `approved`,
+   * only exactly those commits are pushed (the workflows are not looked at again); other commits
+   * are refused (`changed-since-approval`), and commits already pushed are reported as pushed.
+   */
+  push(work: TaskWork, approved?: PushedCommits): Promise<Result<BranchPushed, PublicationRefused>>;
   openPullRequest(
     work: TaskWork,
     request: PullRequestRequest,

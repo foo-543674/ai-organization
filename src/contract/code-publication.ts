@@ -9,7 +9,22 @@ export const commitBody = z.object({
 export const commitResponse = z.object({ commit: z.string(), parent: z.string() });
 export type CommitResponse = z.infer<typeof commitResponse>;
 
-export const pushResponse = z.object({ branch: z.string(), commit: z.string() });
+/**
+ * A push either went out, or waits for the owner's approval because its workflow changes may
+ * reach the Organization's secrets (ADR 0007); then the server pushes it if the owner approves.
+ */
+export const pushResponse = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("pushed"), branch: z.string(), commit: z.string() }),
+  z.object({
+    state: z.literal("awaiting-approval"),
+    escalationId: z.string(),
+    commit: z.string(),
+    /** Where: "<path>:<line> <term>", or "<path> not-a-file". */
+    findings: z.array(z.string()),
+    /** The owner approved earlier commits of the task, but the commits changed after that. */
+    spentApproval: z.object({ escalationId: z.string(), commit: z.string() }).optional(),
+  }),
+]);
 export type PushResponse = z.infer<typeof pushResponse>;
 
 export const pullRequestBody = z.object({
