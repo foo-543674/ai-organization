@@ -1,6 +1,9 @@
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkAgentIsolation } from "./infrastructure/agents/check-agent-isolation.js";
+import {
+  checkAgentIsolation,
+  privateFilesOf,
+} from "./infrastructure/agents/check-agent-isolation.js";
 import { ownerKey, privateDirectory } from "./infrastructure/config/owner-key.js";
 import { parseIsolationCheck, readConfig } from "./infrastructure/config/read-config.js";
 import { prepareContextDirectory } from "./infrastructure/context/file-context-store.js";
@@ -50,7 +53,9 @@ export const prepareStorage = async (mode: "serve" | "check") => {
   const db = openDatabase(dbPath);
   const hasAgents = Object.keys(config.value.agents).length > 0;
   if (mode === "check" || isolation.value === "always" || hasAgents) {
-    const paths = { dbPath, keyFile, contexts };
+    // The App's key and the business-term list are the server's alone (ADR 0007 decision 1).
+    const privateFiles = privateFilesOf(config.value.codeRepository?.publish);
+    const paths = { dbPath, keyFile, contexts, privateFiles };
     const result = await checkAgentIsolation(config.value.agentUsers, paths);
     if (!result.ok) {
       db.close();

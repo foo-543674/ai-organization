@@ -8,7 +8,7 @@ import { gitHubRepositoryApi } from "./infrastructure/github/github-api.js";
 import { gitHubCodePublication } from "./infrastructure/github/github-code-publication.js";
 import { once } from "node:events";
 import { dirname, resolve } from "node:path";
-import { agentUserPool } from "./infrastructure/agents/agent-user-pool.js";
+import { agentUserPool, ownedByAgentUser } from "./infrastructure/agents/agent-user-pool.js";
 import { prepareStorage } from "./prepare-storage.js";
 import { readPeerCredentials } from "./infrastructure/peer-credentials/read-peer-credentials.js";
 import { fileContextStore } from "./infrastructure/context/file-context-store.js";
@@ -130,10 +130,7 @@ const dispatch = dispatchEvents({
 const settling = new Set<Promise<void>>();
 
 const notConfigured = () => Promise.resolve(err({ kind: "publication-not-configured" as const }));
-/** Whether a uid is one of the agents' users: their files are never trusted as private. */
-const agentOwned = (uid: number): boolean =>
-  uid >= config.value.agentUsers.firstUid &&
-  uid < config.value.agentUsers.firstUid + config.value.agentUsers.count;
+const agentOwned = ownedByAgentUser(config.value.agentUsers);
 const publication: CodePublication =
   publishing === undefined || worktrees === undefined || code === undefined
     ? {
