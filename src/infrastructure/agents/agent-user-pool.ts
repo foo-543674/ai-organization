@@ -61,6 +61,15 @@ const hasLiveProcess = async (root: string, uid: number): Promise<boolean> => {
   return false;
 };
 
+/**
+ * Whether a uid is one of the agents' users. Their files are never trusted as private: the
+ * startup check and the server's reads of its private files judge owners by this one range.
+ */
+export const ownedByAgentUser =
+  ({ firstUid, count }: Pick<AppConfig["agentUsers"], "firstUid" | "count">) =>
+  (uid: number): boolean =>
+    uid >= firstUid && uid < firstUid + count;
+
 export const agentUserPool = (
   { firstUid, count, homes }: AppConfig["agentUsers"],
   options: Options,

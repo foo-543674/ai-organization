@@ -223,7 +223,7 @@ const identityTests = () => {
     const a = await executor();
     const b = await executor();
     const steps = await probeAccess(
-      { dbPath, keyFile, contexts: [join(workDir, "organization")] },
+      { dbPath, keyFile, contexts: [join(workDir, "organization")], privateFiles: [] },
       a.pid,
       [serverPid(), 1],
       a.agentId,

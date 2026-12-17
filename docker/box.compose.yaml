@@ -4,6 +4,17 @@
 # (e.g. CLAUDE_CODE_OAUTH_TOKEN). Only passEnv names are forwarded to agents.
 # AIORG_BOX_PORT (default 8787): same loopback and server port for Host validation.
 # AIORG_ORGANIZATION_ID (default default): organization served by this box.
+# AIORG_BOX_GITHUB_APP_KEY (required): absolute host path to the Organization's GitHub App
+# private key, seen at /run/secrets/github_app_key (the config's default privateKeyFile).
+# AIORG_BOX_BUSINESS_TERMS (required): absolute host path to the business-term list, seen
+# read-only at /etc/aiorg/business-terms.
+# Both must be files only the owner can read (mode 600): the box refuses to start when an
+# agent's user could read either, whatever the config says (ADR 0007 decision 1). Recreate the
+# box (up --force-recreate) after replacing either file: a file bind keeps the old file. The policy
+# (tests/agent-policy.yaml) allows no defaults, so both are always required. A box that does
+# not publish yet, or whose config sets businessTermsCheck "off", points them at an empty
+# mode-600 file: the server reads the key only with codeRepository.publish and the list only
+# with businessTermsFile.
 services:
   box:
     image: localhost/aiorg-box:dev
@@ -27,10 +38,22 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: "${AIORG_BOX_BUSINESS_TERMS:?Set AIORG_BOX_BUSINESS_TERMS}"
+        target: /etc/aiorg/business-terms
+        read_only: true
+        bind:
+          create_host_path: false
       - storage:/box
+    secrets:
+      - github_app_key
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     stop_grace_period: 30s
 
 volumes:
   storage:
+
+secrets:
+  github_app_key:
+    file: "${AIORG_BOX_GITHUB_APP_KEY:?Set AIORG_BOX_GITHUB_APP_KEY}"

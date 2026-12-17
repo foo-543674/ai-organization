@@ -28,16 +28,25 @@ printf 'token: '; read -rs token; printf '\n'
 unset token
 ```
 
+箱の compose は、GitHub App の鍵と業務の語の一覧のファイルも必ず求める (7 で使う。許可の一覧 `tests/agent-policy.yaml` が既定の値を許さないので、使わない箱でも省けない)。7 に進むまでは、中身の無い、自分だけが読めるファイルを置いておく (無いときだけ作る。7 で本物に置き換える)。本体はこの 2 つを、設定が名指すときだけ読む
+
+```sh
+[ -e "$HOME/.aiorg/default/github-app.pem" ] || install -m 600 /dev/null "$HOME/.aiorg/default/github-app.pem"
+[ -e "$HOME/.aiorg/default/business-terms" ] || install -m 600 /dev/null "$HOME/.aiorg/default/business-terms"
+```
+
 会社の仕事の Organization には、会社用のアカウントで別のトークンを作り、別のディレクトリ (例: `$HOME/.aiorg/<organization>/box.env`) に置く。Organization の間でトークンを共有しない (ADR 0002 決定 2)。
 
 ## 2. 箱を操作する短縮を作る (端末を開くたびに)
 
 ```sh
 export AIORG_BOX_SECRETS="$HOME/.aiorg/default/box.env"
+export AIORG_BOX_GITHUB_APP_KEY="$HOME/.aiorg/default/github-app.pem"
+export AIORG_BOX_BUSINESS_TERMS="$HOME/.aiorg/default/business-terms"
 box() { docker compose -f docker/box.compose.yaml -p aiorg-default "$@"; }
 ```
 
-`-p aiorg-default` が Organization の名前 (ボリュームが分かれる)。別の Organization は名前と `AIORG_BOX_SECRETS` を変え、同時に動かすなら `export AIORG_BOX_PORT=8788` 等で口も変える。
+`-p aiorg-default` が Organization の名前 (ボリュームが分かれる)。別の Organization は名前と 3 つの `AIORG_BOX_*` のファイル (`SECRETS`・`GITHUB_APP_KEY`・`BUSINESS_TERMS`) を変え、同時に動かすなら `export AIORG_BOX_PORT=8788` 等で口も変える。
 
 ## 3. 仮のエージェントで箱が動くことを確かめる (LLM を呼ばない)
 
@@ -154,33 +163,50 @@ NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ�
 
 設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログを読んで直す。トークンは本体だけが持つ。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
 
-NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0007「引き受けること」の NOTE)。箱の compose に App の鍵と業務の語の一覧を渡す配線は、まだ `docker/box.compose.yaml` に入っていない (計画の「a2・a3 (試す、push と PR) の範囲」の 3)。入るまでは、下の 2 の環境変数を設定しても箱に届かず、`aiorg push` は断られる。
+箱の compose は、`AIORG_BOX_GITHUB_APP_KEY` のファイルを `/run/secrets/github_app_key` (設定の `privateKeyFile` の既定) に、`AIORG_BOX_BUSINESS_TERMS` のファイルを `/etc/aiorg/business-terms` に読み取りだけで渡す。箱は起動のたびに、この 2 つ (と、設定が別の場所を名指すならその鍵と一覧) が、本体から見て通常のファイルで、グループと他のユーザーが読めず、エージェントのユーザーの持ち物でないことと、エージェントのユーザーが読めないことを点検し、外れたら起動しない。設定に `publish` が無いときも、語の検査を外したときも点検する (`box logs box` の `Agent isolation check failed` に `github app key` か `business-term list` と原因が出る。中身は出ない)。直すときは、ホストのファイルを `chmod 600` にしてから `box up -d --force-recreate` で作り直す。ファイルが無いときは点検を通り、push と PR の時に断られる。
+
+1 つのファイルの bind は、箱を作ったときのファイルを指したままになる。`install` やエディタの保存でファイルが置き換わると (中身の無いファイルを本物の鍵にしたとき等)、作り直すまで箱には古い中身が見える。compose は設定もイメージも変わらなければ作り直さないので、鍵や一覧を変えた後は `--force-recreate` を付けて起こす。NOTE: 未検証。compose が secret のファイルの中身の変化で作り直すかは確かめていない (付けておけば、どちらでも作り直る)。
+
+NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0007「引き受けること」の NOTE)。OrbStack・Docker Desktop で、bind のファイル (compose の secret も bind で渡る) が箱の中でどの持ち主・モードに見え、箱の root が `600` のファイルを読めるかも観測していない。確かめ方: 下の 3 で箱を作り直した後に `box logs box` に `agent isolation check: ok` が出ること (出なければ、`Agent isolation check failed` の `github app key`・`business-term list` の行の原因を判断依頼に書く) と、`box exec -T box stat -c '%u %a' /run/secrets/github_app_key /etc/aiorg/business-terms` の持ち主とモードを見る。
 
 1. Organization の GitHub App を用意する (最初の 1 回。オーナーの作業)。権限は Repository permissions の Contents: Read and write、Pull requests: Read and write、Checks: Read-only、Actions: Read-only、Workflows: Read and write (Metadata: Read-only は自動で付く。Workflows は遂行役に CI の変更もさせるとき。無くても他の push は出せる。下の 8)。作業先のリポジトリ (まず ai-organization) にだけインストールする。秘密鍵 (PEM) を作ってダウンロードし、App の id と、App の bot のユーザーの id を控える (`https://api.github.com/users/<App の slug>%5Bbot%5D` の `id`)。個人の Organization と仕事の Organization で App を共有しない (ADR 0002 決定 2)
 
 2. 鍵と業務の語の一覧を、リポジトリの外の自分だけが読めるファイルに置く。一覧は 1 行 1 語 (空の行と `#` で始まる行は無視。大文字小文字は区別しない)。一覧が無い・読めない・空なら、本体は push も PR も断る (空のファイルを作った直後もまだ断る。語を書いてから効く)
 
-   行き先のリポジトリがすべて Organization の中だけで見られる (internal) Organization では、業務の語が出ても社外への漏えいにならないので、語の検査を外せる。外すときは一覧を置かず (下の例の `business-terms` の `install` と `AIORG_BOX_BUSINESS_TERMS` の行を飛ばす)、3 で写した設定の `codeRepository.publish` から `businessTermsFile` を消して `"businessTermsCheck": "off"` を書く (一覧を空にしても外れない。両方を書くと本体は起動しない)。箱の秘密の値は外しても照らす。外すと `box logs box` の起動の行に `business-term check is off` が出る。公開リポジトリに push する Organization (個人の Organization) では外さない (ADR 0007 決定 4)
+   行き先のリポジトリがすべて Organization の中だけで見られる (internal) Organization では、業務の語が出ても社外への漏えいにならないので、語の検査を外せる (仕事の Organization)。外すときは一覧に語を書かず (1 で作った中身の無い `business-terms` をそのまま残す。箱の compose が `AIORG_BOX_BUSINESS_TERMS` を求めるので消さない。本体は読まない)、3 で設定に `"businessTermsCheck": "off"` を書く (一覧を空にしただけでは外れない)。箱の秘密の値は外しても照らす。公開リポジトリに push する Organization (個人の Organization) では外さない (ADR 0007 決定 4)
 
    ```sh
    install -m 600 ~/Downloads/<App の鍵>.pem "$HOME/.aiorg/default/github-app.pem"
-   install -m 600 /dev/null "$HOME/.aiorg/default/business-terms"
    ```
 
-   `business-terms` を自分のエディタで開いて語を書く (この手順書・リポジトリ・判断依頼に語を書かない)。2 の後に、2 の短縮に次の 2 行を足す (箱の compose がこの 2 つを読む。配線が入るまでは効かない)
-
-   ```sh
-   export AIORG_BOX_GITHUB_APP_KEY="$HOME/.aiorg/default/github-app.pem"
-   export AIORG_BOX_BUSINESS_TERMS="$HOME/.aiorg/default/business-terms"
-   ```
+   語の検査をする Organization では、`business-terms` を自分のエディタで開いて語を書く (この手順書・リポジトリ・判断依頼に語を書かない)。どちらのファイルも 2 の短縮の `AIORG_BOX_GITHUB_APP_KEY`・`AIORG_BOX_BUSINESS_TERMS` が指していて、箱の compose が箱に渡す。ファイルのモードは `600` のままにする (エディタが保存で変えたら `chmod 600` で戻す。他のユーザーが読めると箱は起動しない)
 
 3. 設定を写して、`codeRepository.publish` の `github.appId` に App の id を、`author.name` に `<App の slug>[bot]` を、`author.email` に `<bot のユーザーの id>+<App の slug>[bot]@users.noreply.github.com` を書く。`github.repository` は `codeRepository.url` と同じリポジトリ (`owner/name`) にする (違うと本体が起動しない)
 
    ```sh
    cp config/box-claude-agents.example.json "$HOME/.aiorg/default/agents.json"
    export AIORG_BOX_CONFIG="$HOME/.aiorg/default/agents.json"
-   box up -d --build
    ```
+
+   語の検査を外す Organization (2 の仕事の Organization) では、写した設定の `codeRepository.publish` から `"businessTermsFile": "/etc/aiorg/business-terms"` の行を消し、代わりに `"businessTermsCheck": "off"` を書く (両方を書くと本体は起動しない。どちらも無いと起動はして、push も PR も断る)。`publish` の他の項目は上と同じ。`github.repository` と `codeRepository.url` は、その Organization の作業先のリポジトリにする
+
+   ```json
+   "publish": {
+     "github": { "repository": "<owner>/<name>", "appId": "<App の id>", "privateKeyFile": "/run/secrets/github_app_key" },
+     "author": { "name": "<App の slug>[bot]", "email": "<bot のユーザーの id>+<App の slug>[bot]@users.noreply.github.com" },
+     "businessTermsCheck": "off"
+   }
+   ```
+
+   箱を作り直し、起動の点検を見る
+
+   ```sh
+   box up -d --build --force-recreate
+   for i in $(seq 60); do box logs box | grep -q 'ai-organization listening' && break; sleep 2; done
+   box logs box | grep -E 'agent isolation check: ok|business-term check is off|listening'
+   ```
+
+   `agent isolation check: ok` が出れば、鍵と一覧がエージェントのユーザーから読めないことを点検が確かめている。外した Organization では `business-term check is off` の行も出る
 
 4. 小さな依頼を出す。遂行役は CI を待つので、完了まで数分〜数十分かかる (起動の上限は 60 分)
 
@@ -213,4 +239,4 @@ box start
 
 `box down` はコンテナを消す (ボリュームは残る)。`box down -v` はこの Organization のボリューム (DB・コンテキスト・オーナーの口の鍵) を消す。
 
-設定・イメージを変えたら `box up -d --build` で作り直す。`docker/box.compose.yaml`・`docker/box.Dockerfile` は作業ツリーから直接使う (オーナーが受け入れたリスク、DR-0003)。
+設定・イメージを変えたら `box up -d --build` で作り直す。App の鍵・業務の語の一覧のファイルを変えたら `--force-recreate` も付ける (7 の上)。`docker/box.compose.yaml`・`docker/box.Dockerfile` は作業ツリーから直接使う (オーナーが受け入れたリスク、DR-0003)。

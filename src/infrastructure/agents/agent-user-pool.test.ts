@@ -2,7 +2,16 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, statSync } f
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { it, expect, afterEach } from "vitest";
-import { agentUserPool } from "./agent-user-pool.js";
+import { agentUserPool, ownedByAgentUser } from "./agent-user-pool.js";
+
+it.each([
+  [60999, false],
+  [61000, true],
+  [61003, true],
+  [61004, false],
+])("counts uid %i as an agent's user: %s", (uid, owned) => {
+  expect(ownedByAgentUser({ firstUid: 61000, count: 4 })(uid)).toBe(owned);
+});
 
 const dirs: string[] = [];
 afterEach(() => {

@@ -3,13 +3,45 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { dirname } from "node:path";
 import { err, ok, type Result } from "../../domain/result.js";
-import type { AppConfig } from "../config/read-config.js";
-import { agentUserPool } from "./agent-user-pool.js";
+import type { AppConfig, CodePublishing } from "../config/read-config.js";
+import { readPrivateFile } from "../config/read-private-file.js";
+import { agentUserPool, ownedByAgentUser } from "./agent-user-pool.js";
+
+/** A file only the server may read: the GitHub App's key, the business-term list (ADR 0007). */
+export interface PrivateFile {
+  readonly name: string;
+  readonly path: string;
+}
+
+/** Where docker/box.compose.yaml puts the App's key (a secret) and the business-term list. */
+export const BOX_APP_KEY = "/run/secrets/github_app_key";
+export const BOX_BUSINESS_TERMS = "/etc/aiorg/business-terms";
+
+/**
+ * The files the startup check keeps from the agents: the ones the config names, and always the
+ * box compose's mounts, because the compose mounts them whatever the config says (a real key
+ * before publish is configured, a list left behind after the check is turned off). Absent paths
+ * pass the check, so outside the box the mounts cost nothing.
+ */
+export const privateFilesOf = (publish: CodePublishing | undefined): readonly PrivateFile[] => {
+  const named = [
+    { name: "github app key", path: publish?.github.privateKeyFile ?? BOX_APP_KEY },
+    { name: "github app key", path: BOX_APP_KEY },
+    {
+      name: "business-term list",
+      path:
+        publish?.businessTerms.kind === "list" ? publish.businessTerms.file : BOX_BUSINESS_TERMS,
+    },
+    { name: "business-term list", path: BOX_BUSINESS_TERMS },
+  ];
+  return named.filter((file, at) => named.findIndex((other) => other.path === file.path) === at);
+};
 
 interface Paths {
   readonly dbPath: string;
   readonly keyFile: string;
   readonly contexts: readonly string[];
+  readonly privateFiles: readonly PrivateFile[];
 }
 
 interface Step {
@@ -67,6 +99,7 @@ export const probeAccess = async (
     await read("server environment", `/proc/${String(serverPid)}/environ`);
   }
   await read("owner key", paths.keyFile);
+  for (const file of paths.privateFiles) await read(file.name, file.path);
   await read("database", paths.dbPath);
   await deny("database directory", "ls", ["--", dirname(paths.dbPath)]);
   for (const context of paths.contexts) {
@@ -77,6 +110,35 @@ export const probeAccess = async (
 };
 
 type Report = readonly Step[];
+
+/**
+ * Checks from the server's side that each private file is a regular file that no agent's user
+ * owns and that only its owner may read (the mode the box sees for a bind mount). An absent file
+ * passes: it leaks nothing, and publishing refuses when it needs the file (ADR 0007). The files
+ * that are present go on to the probe that reads them as an agent's user. The detail names the
+ * cause, never the content.
+ */
+export const checkPrivateFiles = async (
+  files: readonly PrivateFile[],
+  agentOwned: (uid: number) => boolean,
+): Promise<{ readonly steps: readonly Step[]; readonly present: readonly PrivateFile[] }> => {
+  const steps: Step[] = [];
+  const present: PrivateFile[] = [];
+  for (const file of files) {
+    const read = await readPrivateFile(file.path, agentOwned);
+    if (!read.ok && read.error === "ENOENT") {
+      steps.push({ name: file.name, passed: true, detail: "absent" });
+      continue;
+    }
+    steps.push({
+      name: file.name,
+      passed: read.ok,
+      detail: read.ok ? "private to the server" : read.error,
+    });
+    if (read.ok) present.push(file);
+  }
+  return { steps, present };
+};
 
 /**
  * Stops the probe through the pool's kill path (kill -1 as the agent user), so the check also
@@ -116,6 +178,10 @@ export const checkAgentIsolation = async (
     if (!passed) return err(steps);
   }
 
+  const privateFiles = await checkPrivateFiles(paths.privateFiles, ownedByAgentUser(users));
+  steps.push(...privateFiles.steps);
+  const probed = { ...paths, privateFiles: privateFiles.present };
+
   const secret = randomBytes(32).toString("hex");
   const child = spawn("sleep", ["60"], {
     uid,
@@ -127,7 +193,7 @@ export const checkAgentIsolation = async (
     await once(child, "spawn");
     if (child.pid === undefined) throw new Error("Missing probe pid");
     const serverPids = [...new Set([process.pid, 1])];
-    steps.push(...(await probeAccess(paths, child.pid, serverPids, secret, runAs(uid + 1))));
+    steps.push(...(await probeAccess(probed, child.pid, serverPids, secret, runAs(uid + 1))));
     const alive = child.exitCode === null && child.signalCode === null;
     steps.push({ name: "probe", passed: alive, detail: "must survive all access checks" });
   } catch {
