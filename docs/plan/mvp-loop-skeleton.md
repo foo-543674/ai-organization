@@ -105,13 +105,15 @@
 
 ## a2・a3 (試す、push と PR) の範囲
 
-PR は 3 本に分ける。基準ファイルとそれ以外を混ぜない (AGENTS.md)。2 と 3 は互いの上に積まない (DR-0012)。
+PR は 4 本に分ける。基準ファイルとそれ以外を混ぜない (AGENTS.md)。2 と 3、3 と 4 は互いの上に積まない (DR-0012)。
 
 1. `feat/a3-push-and-pr` (保護の外): 本体のコードの公開 (`aiorg commit` / `push` / `pr` / `checks`、本体の App のトークン、業務の語と秘密の検査)、遂行役の道具と仕事の説明、DR-0010 の裁定の記録、DR-0009 の書き直し、計画・設計・ADR 0007・`docs/run-box.md` の 7
    - DoD: 結合テスト `tests/integration/code-publication.test.ts` (仮の遂行役と仮の GitHub) が CI の `gates` の「Box integration tests」で通る。`./dev check push` と `scripts/review/ledger check push` が通る。本物の観測は `docs/run-box.md` の 7 に手順を書き、観測するまで ADR 0007 の NOTE を残す
 2. `docs/a3-ruling-c-rules` (基準ファイル。オーナーの approve が要る): `tests/agent-policy.test.ts` の「宣言していない secret」の場合を、compose の宣言を消してから作る形に直す (今の compose でも通る)。`tests/agent-policy.yaml` の `code-repository-push` と `task-worktrees.ts` の理由の文。AGENTS.md・`docs/review-contract.md` を裁定 C に合わせる案 (箱の遂行役は手元のゲートと hook を走らせず、決定的ゲートは CI の `gates` が受け持ち、レビューと台帳のスナップショットは箱の外のレビュー主体が引き取る)。1 と独立にマージできる。PR #32 で 2026-12-17 にマージした
 3. `feat/box-compose-app-key` (保護の外。2 がマージされた後に `origin/main` から切った): `docker/box.compose.yaml` に App の鍵の secret (`github_app_key`、`AIORG_BOX_GITHUB_APP_KEY`) と業務の語の一覧の読み取りだけの bind (`/etc/aiorg/business-terms`、`AIORG_BOX_BUSINESS_TERMS`) を足す。形は許可の一覧に前もって書いたもの (`tests/agent-policy.test.ts` の「a3 と b1 に前もって与えたもの」)。許可の一覧は既定の値 (`:-`) を許さないので、2 つの変数は常に要る。まだ公開しない箱と `businessTermsCheck: "off"` の箱は、空の `600` のファイルを指す (本体は設定が名指すときだけ読む)。起動の点検 (`AIORG_ISOLATION_CHECK`) が、compose の 2 つのマウント先 (設定が別の場所を名指すならそれも。`publish` が無いときと検査を外したときも) について、本体から見て通常のファイルで、`600` 相当 (グループと他が読めない) で、エージェントのユーザーの持ち物でないことと、エージェントのユーザーが読めないことを確かめ、外れたら箱は起動しない
-   - DoD: `tests/agent-policy.test.ts` が今の compose で通る。点検の単体テスト (`src/infrastructure/agents/check-agent-isolation.test.ts`) と、鍵と一覧を設定した本体のエージェントが読めないことを確かめる結合テスト (`tests/integration/agent-isolation.test.ts`、CI の `box-test`) が通る。`./dev check push` と `scripts/review/ledger check push` が通る
+   - DoD: `tests/agent-policy.test.ts` が今の compose で通る。点検の単体テスト (`src/infrastructure/agents/check-agent-isolation.test.ts`) が通り、今の結合テスト (`tests/integration/agent-isolation.test.ts`、CI の `box-test`) が変えずに通る (設定に `publish` が無く、compose のマウント先が無いので、点検は 2 つのファイルを「absent」で通す)。`./dev check push` と `scripts/review/ledger check push` が通る
+4. `test/agent-isolation-app-key` (基準ファイル。オーナーの approve が要る。3 がマージされた後に `origin/main` の上で作る): 結合テスト `tests/integration/agent-isolation.test.ts` に、設定の `codeRepository.publish` が名指す App の鍵と業務の語の一覧 (`600` のファイル) を置き、エージェントのユーザーがどちらも読めないことと、それを含めて起動の点検が `ok` になることを足す。3 の点検を本物のユーザーの切り替えで確かめる試験で、3 の中身に依存する
+   - DoD: CI の `box-test` で通る。`./dev check push` と `scripts/review/ledger check push` が通る
 
 ## DoD (ブランチ `feat/resume-after-decision`)
 

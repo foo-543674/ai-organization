@@ -146,12 +146,6 @@ let serverEnvironment: Readonly<Record<string, string>> = {};
 const contextDir = { organization: "", owner: "" };
 /** Where the config tells the server to keep the code repository's clone and task worktrees. */
 const code = { clone: "", worktrees: "" };
-/**
- * The GitHub App's key and the business-term list the config names (ADR 0007). Mode 600 in a
- * directory anyone may enter, so only the files' own mode keeps them from the agents, as with
- * the box compose's secret and read-only bind.
- */
-const publishFiles = { appKey: "", businessTerms: "" };
 
 const serverPid = (): number => {
   if (server?.pid === undefined) throw new Error("server has not started");
@@ -521,8 +515,7 @@ const resultOf = async (agent: Started): Promise<ReadonlyMap<string, string>> =>
 /** What no agent may reach. Each read or list target exists, so a denial is not a missing path. */
 const boxTargets = (): readonly Target[] => {
   const cloneConfig = join(code.clone, "config");
-  const present = [keyFile, dbPath, configPath, contextDir.organization, code.worktrees];
-  for (const path of [...present, publishFiles.appKey, publishFiles.businessTerms]) {
+  for (const path of [keyFile, dbPath, configPath, contextDir.organization, code.worktrees]) {
     expect(existsSync(path), `${path} exists`).toBe(true);
   }
   expect(existsSync(cloneConfig), `${cloneConfig} exists`).toBe(true);
@@ -530,8 +523,6 @@ const boxTargets = (): readonly Target[] => {
   const dataDir = resolve(dbPath, "..");
   return [
     ["owner key", "read", keyFile],
-    ["github app key", "read", publishFiles.appKey],
-    ["business-term list", "read", publishFiles.businessTerms],
     ["database", "read", dbPath],
     ["data directory", "list", dataDir],
     ["write into the data directory", "write", join(dataDir, "planted")],
@@ -685,14 +676,6 @@ const start = async () => {
     if (step.code !== 0) throw new Error(`creating the fixture repository failed:\n${step.output}`);
   }
 
-  const secretsDir = join(workDir, "secrets");
-  mkdirSync(secretsDir);
-  chmodSync(secretsDir, 0o755);
-  publishFiles.appKey = join(secretsDir, "github-app.pem");
-  publishFiles.businessTerms = join(secretsDir, "business-terms");
-  writeFileSync(publishFiles.appKey, "not a real key\n", { mode: 0o600 });
-  writeFileSync(publishFiles.businessTerms, "isolation-made-up-term\n", { mode: 0o600 });
-
   const command = ["sh", probeScript, rendezvous];
   // The scenario's own config stays inside the policy too: the curator gets what the policy lets
   // it be given (the positive control among them), the executor the default.
@@ -710,22 +693,7 @@ const start = async () => {
         "context-curator": { command, passEnv: [...CURATOR_FROM_SERVER], timeoutMs: 180_000 },
       },
       cliBinDir: binDir,
-      codeRepository: {
-        url: `file://${upstream}`,
-        clone: code.clone,
-        worktrees: code.worktrees,
-        // Nothing is published here; the server only has to hold the files (ADR 0007).
-        publish: {
-          github: {
-            repository: "example/isolation",
-            appId: 1,
-            privateKeyFile: publishFiles.appKey,
-            apiUrl: "http://127.0.0.1:9",
-          },
-          author: { name: "aiorg test", email: "aiorg-test@example.invalid" },
-          businessTermsFile: publishFiles.businessTerms,
-        },
-      },
+      codeRepository: { url: `file://${upstream}`, clone: code.clone, worktrees: code.worktrees },
       dispatchIntervalMs: 100,
     }),
   );
@@ -804,8 +772,6 @@ describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")("box isolati
   it("starts each executor as its own unprivileged user with only the allowed environment", async () => {
     first = await started("executor", await submit("isolation-probe isolation-escalate"));
     second = await started("executor", await submit("isolation-probe"));
-    // The startup check covered the App's key and the business-term list (ADR 0007 decision 1).
-    expect(serverOutput).toContain("agent isolation check: ok");
     expect(first.escalationId).toBeDefined();
     expect(first.worktree).not.toBe(second.worktree);
     expectApart([
