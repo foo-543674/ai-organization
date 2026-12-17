@@ -2,9 +2,9 @@ import { lstatSync } from "node:fs";
 import { chmod, mkdir, unlink } from "node:fs/promises";
 import { readPrivateFile } from "./infrastructure/config/read-private-file.js";
 import type { CodePublication } from "./application/code-publication.js";
-import { err } from "./domain/result.js";
+import { err, ok } from "./domain/result.js";
 import { readForbiddenContent } from "./infrastructure/code/published-content.js";
-import { gitHubRepositoryApi } from "./infrastructure/github/github-api.js";
+import { gitAuthorization, gitHubRepositoryApi } from "./infrastructure/github/github-api.js";
 import { gitHubCodePublication } from "./infrastructure/github/github-code-publication.js";
 import { once } from "node:events";
 import { dirname, resolve } from "node:path";
@@ -18,7 +18,7 @@ import { createServer } from "node:http";
 import { dispatchEvents } from "./application/dispatch-events.js";
 import { parseOrganizationId } from "./domain/ids.js";
 import { commandAgentLauncher } from "./infrastructure/agents/command-agent-launcher.js";
-import { taskWorktrees } from "./infrastructure/code/task-worktrees.js";
+import { isHttpsUrl, taskWorktrees } from "./infrastructure/code/task-worktrees.js";
 import { systemClock } from "./infrastructure/clock/system-clock.js";
 import {
   randomAgentIdIssuer,
@@ -75,8 +75,44 @@ const pool = agentUserPool(config.value.agentUsers, {
   },
 });
 const code = config.value.codeRepository;
+const publishing = code?.publish;
+const agentOwned = ownedByAgentUser(config.value.agentUsers);
+// The Organization's GitHub App (ADR 0007). Its tokens stay in the server: one is issued for each
+// clone-and-fetch (read only) and each publishing operation.
+const github =
+  publishing === undefined
+    ? undefined
+    : gitHubRepositoryApi({
+        apiUrl: publishing.github.apiUrl,
+        appId: publishing.github.appId,
+        ...(publishing.github.installationId === undefined
+          ? {}
+          : { installationId: publishing.github.installationId }),
+        // Refused when other users (the agents) could read it.
+        privateKey: async () => {
+          const key = await readPrivateFile(publishing.github.privateKeyFile, agentOwned);
+          if (!key.ok) throw new Error(`the App's private key cannot be read (${key.error})`);
+          return key.value;
+        },
+        owner: publishing.github.owner,
+        repository: publishing.github.repository,
+      });
 const worktrees =
-  code === undefined ? undefined : taskWorktrees(code, { leftBehind: pool.leftBehind });
+  code === undefined
+    ? undefined
+    : taskWorktrees(code, {
+        leftBehind: pool.leftBehind,
+        // Lets the server clone a repository only the Organization can see (ADR 0006 decision 1).
+        // The worktrees use it for https URLs only.
+        ...(github === undefined
+          ? {}
+          : {
+              readAuthorization: async () => {
+                const token = await github.issueReadToken();
+                return token.ok ? ok(gitAuthorization(token.value)) : token;
+              },
+            }),
+      });
 if (worktrees !== undefined) {
   // Only a claimed task can still be resumed, and a held push still needs the commits of its
   // task's worktree, also after the task ended (ADR 0007 decision 8); the other worktrees are no
@@ -88,7 +124,6 @@ if (worktrees !== undefined) {
   await worktrees.removeExcept(new Set([...claimed, ...holding])).catch(reportError);
 }
 
-const publishing = code?.publish;
 if (publishing?.businessTerms.kind === "off")
   console.log(
     "business-term check is off (codeRepository.publish.businessTermsCheck); secrets are still checked before a push or a pull request",
@@ -130,9 +165,8 @@ const dispatch = dispatchEvents({
 const settling = new Set<Promise<void>>();
 
 const notConfigured = () => Promise.resolve(err({ kind: "publication-not-configured" as const }));
-const agentOwned = ownedByAgentUser(config.value.agentUsers);
 const publication: CodePublication =
-  publishing === undefined || worktrees === undefined || code === undefined
+  publishing === undefined || github === undefined || worktrees === undefined || code === undefined
     ? {
         commit: notConfigured,
         push: notConfigured,
@@ -141,25 +175,11 @@ const publication: CodePublication =
       }
     : gitHubCodePublication({
         worktrees,
-        github: gitHubRepositoryApi({
-          apiUrl: publishing.github.apiUrl,
-          appId: publishing.github.appId,
-          ...(publishing.github.installationId === undefined
-            ? {}
-            : { installationId: publishing.github.installationId }),
-          // Refused when other users (the agents) could read it.
-          privateKey: async () => {
-            const key = await readPrivateFile(publishing.github.privateKeyFile, agentOwned);
-            if (!key.ok) throw new Error(`the App's private key cannot be read (${key.error})`);
-            return key.value;
-          },
-          owner: publishing.github.owner,
-          repository: publishing.github.repository,
-        }),
+        github,
         readerOf: (work) => agents.readerOf(work.agentId, work.taskId),
         author: publishing.author,
         baseBranch: code.branch,
-        pushesOverHttps: code.url.startsWith("https://"),
+        pushesOverHttps: isHttpsUrl(code.url),
         // The values of the variables passed to any agent: none of them may leave the box in a
         // push or a pull request (ADR 0007). PATH and HOME are not secrets.
         forbiddenContent: readForbiddenContent(

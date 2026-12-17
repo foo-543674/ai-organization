@@ -19,6 +19,7 @@ import { findInPushedLog } from "./published-content.js";
 import {
   agentGitEnvironment,
   changedLinesInPatch,
+  isHttpsUrl,
   taskWorktrees,
   type TaskWorktree,
 } from "./task-worktrees.js";
@@ -143,6 +144,166 @@ it("reports git's failure when the repository cannot be cloned", async () => {
   expect(result).toMatchObject({ ok: false, error: { kind: "worktree-unavailable" } });
   expect(!result.ok && result.error.reason).toMatch(/git clone failed/);
   expect(existsSync(join(root, "c.git"))).toBe(false);
+});
+
+describe("isHttpsUrl", () => {
+  it("reads the scheme as the config check does, whatever its case", () => {
+    expect(isHttpsUrl("https://github.com/o/r.git")).toBe(true);
+    expect(isHttpsUrl("HTTPS://github.com/o/r.git")).toBe(true);
+    expect(isHttpsUrl("file:///srv/repo")).toBe(false);
+    expect(isHttpsUrl("http://github.com/o/r.git")).toBe(false);
+    expect(isHttpsUrl("not a url")).toBe(false);
+  });
+});
+
+describe("cloning and fetching with the App's read token (ADR 0006 decision 1)", () => {
+  const HTTPS_URL = "https://example.invalid/org/repo.git";
+  const TOKEN = "Basic c2VjcmV0LXRva2Vu";
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+
+  interface NetworkRun {
+    readonly argv: string;
+    readonly header: string;
+  }
+
+  /**
+   * Worktrees whose clone, fetch and push go through a wrapper of git that records argv and the
+   * config passed in the environment, then runs git with the https URL swapped for the upstream
+   * on disk (no network in tests).
+   */
+  const networkSetup = (
+    url: (upstream: string) => string,
+    readAuthorization?: () => Promise<{ ok: true; value: string } | { ok: false; error: string }>,
+  ) => {
+    const base = setup();
+    const log = join(base.root, "network.log");
+    const wrapper = join(base.root, "git-wrapper");
+    writeFileSync(
+      wrapper,
+      [
+        "#!/bin/sh",
+        "{",
+        "  printf 'argv'",
+        '  for arg in "$@"; do printf \' %s\' "$arg"; done',
+        '  printf \'\\nheader %s=%s\\n\' "${GIT_CONFIG_KEY_0-}" "${GIT_CONFIG_VALUE_0-}"',
+        `} >> '${log}'`,
+        "first=1",
+        'for arg in "$@"; do',
+        '  if [ "$first" = 1 ]; then set --; first=0; fi',
+        `  if [ "$arg" = '${HTTPS_URL}' ]; then arg='file://${base.upstream}'; fi`,
+        '  set -- "$@" "$arg"',
+        "done",
+        `exec '${realGit}' "$@"`,
+        "",
+      ].join("\n"),
+    );
+    chmodSync(wrapper, 0o755);
+    const repository = { ...base.repository, url: url(base.upstream) };
+    const issued: number[] = [];
+    const worktrees = taskWorktrees(repository, {
+      setOwner: () => Promise.resolve(),
+      leftBehind: () => Promise.resolve(false),
+      switchUser: false,
+      networkGit: wrapper,
+      ...(readAuthorization === undefined
+        ? {}
+        : {
+            readAuthorization: () => {
+              issued.push(issued.length + 1);
+              return readAuthorization();
+            },
+          }),
+    });
+    const runs = (): NetworkRun[] => {
+      if (!existsSync(log)) return [];
+      const lines = readFileSync(log, "utf8").trimEnd().split("\n");
+      const result: NetworkRun[] = [];
+      for (let index = 0; index + 1 < lines.length; index += 2)
+        result.push({ argv: lines[index] ?? "", header: lines[index + 1] ?? "" });
+      return result;
+    };
+    const subcommand = (run: NetworkRun) =>
+      run.argv.includes(" clone ") ? "clone" : run.argv.includes(" fetch ") ? "fetch" : "other";
+    return { ...base, repository, worktrees, issued, runs, subcommand };
+  };
+
+  it("sends a read token's header with the clone and every fetch of an https repository", async () => {
+    const s = networkSetup(
+      () => HTTPS_URL,
+      () => Promise.resolve({ ok: true, value: TOKEN }),
+    );
+    const first = await prepared(s.worktrees, "task-1");
+    expect(readFileSync(join(first.path, "README.md"), "utf8")).toBe("hello\n");
+    await prepared(s.worktrees, "task-2");
+
+    const runs = s.runs();
+    expect(runs.map(s.subcommand)).toEqual(["clone", "fetch", "fetch"]);
+    for (const run of runs)
+      expect(run.header).toBe(`header http.extraHeader=Authorization: ${TOKEN}`);
+    // One token per clone-and-fetch, asked for each new worktree.
+    expect(s.issued).toEqual([1, 2]);
+  });
+
+  it("leaves the token out of git's argv and the clone's config", async () => {
+    const s = networkSetup(
+      () => HTTPS_URL,
+      () => Promise.resolve({ ok: true, value: TOKEN }),
+    );
+    await prepared(s.worktrees, "task-1");
+    const runs = s.runs();
+    expect(runs.length).toBeGreaterThan(0);
+    for (const run of runs) expect(run.argv).not.toContain("c2VjcmV0LXRva2Vu");
+    const config = readFileSync(join(s.repository.cloneDir, "config"), "utf8");
+    expect(config).not.toContain("c2VjcmV0LXRva2Vu");
+    expect(config).not.toMatch(/extraHeader/i);
+  });
+
+  it("carries no credentials without the App, nor for a file:// repository", async () => {
+    const withoutApp = networkSetup(() => HTTPS_URL);
+    await prepared(withoutApp.worktrees, "task-1");
+    expect(withoutApp.runs().map((run) => run.header)).toEqual(["header =", "header ="]);
+
+    const local = networkSetup(
+      (upstream) => `file://${upstream}`,
+      () => Promise.resolve({ ok: true, value: TOKEN }),
+    );
+    await prepared(local.worktrees, "task-1");
+    expect(local.runs().map((run) => run.header)).toEqual(["header =", "header ="]);
+    expect(local.issued).toEqual([]);
+  });
+
+  it("creates no worktree when the token cannot be issued, before or after the clone exists", async () => {
+    let fail = true;
+    const s = networkSetup(
+      () => HTTPS_URL,
+      () =>
+        Promise.resolve(
+          fail
+            ? { ok: false, error: "issuing an installation token: HTTP 401" }
+            : { ok: true, value: TOKEN },
+        ),
+    );
+    const refused = await s.worktrees.prepare("task-1");
+    expect(refused).toEqual({
+      ok: false,
+      error: {
+        kind: "worktree-unavailable",
+        reason:
+          "cannot issue a token to read the repository: issuing an installation token: HTTP 401",
+      },
+    });
+    expect(s.runs()).toEqual([]);
+    expect(existsSync(s.repository.cloneDir)).toBe(false);
+    expect(existsSync(join(s.repository.worktreesDir, "task-1"))).toBe(false);
+
+    fail = false;
+    await prepared(s.worktrees, "task-1");
+    fail = true;
+    const later = await s.worktrees.prepare("task-2");
+    expect(later).toMatchObject({ ok: false, error: { kind: "worktree-unavailable" } });
+    expect(s.runs().map(s.subcommand)).toEqual(["clone", "fetch"]);
+    expect(existsSync(join(s.repository.worktreesDir, "task-2"))).toBe(false);
+  });
 });
 
 it("lends every entry except shared hard links and takes back only the top directory", async () => {

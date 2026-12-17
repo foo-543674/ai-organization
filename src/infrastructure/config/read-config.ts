@@ -16,8 +16,11 @@ const agentCommandSchema = z.strictObject({
 });
 
 /**
- * Where the Organization's code is cloned from: a public repository over HTTPS (read without
- * credentials) or a local repository by absolute file URL (tests). Other transports, including
+ * Where the Organization's code is cloned from: a repository over HTTPS or a local repository by
+ * absolute file URL (tests). The URL never carries credentials: with `publish`, the server sends
+ * a read-only App token in git's environment to clone and fetch over https (ADR 0006 decision 1),
+ * so a repository only the Organization can see works too; without it, the repository must be
+ * public. Other transports, including
  * ones that run commands (ext::) or carry credentials in the URL, are refused.
  */
 const repositoryUrl = z.string().refine((raw) => {
