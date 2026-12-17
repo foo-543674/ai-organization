@@ -318,7 +318,18 @@ const renderers: Record<Command["kind"], (json: unknown) => readonly string[] | 
   },
   push: (json) => {
     const pushed = pushResponse.safeParse(json);
-    return pushed.success ? [`pushed ${pushed.data.commit} to ${pushed.data.branch}`] : undefined;
+    if (!pushed.success) return undefined;
+    const done = pushed.data;
+    if (done.state === "pushed") return [`pushed ${done.commit} to ${done.branch}`];
+    return [
+      ...(done.spentApproval === undefined
+        ? []
+        : [
+            `not pushed: the owner approved ${done.spentApproval.commit} (escalation ${done.spentApproval.escalationId}), but your commits changed after that, so the owner is asked again`,
+          ]),
+      `awaiting approval: escalation ${done.escalationId}`,
+      `${done.commit} changes a workflow or an action in a way that may reach the Organization's secrets (${done.findings.join(", ")}). It is not pushed. The server pushes this exact commit if the owner approves; changing your commits before that means asking again. Do not wait: go on with work that does not need the push.`,
+    ];
   },
   pr: (json) => {
     const opened = pullRequestResponse.safeParse(json);

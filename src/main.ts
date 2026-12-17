@@ -28,6 +28,7 @@ import {
   randomTaskIdIssuer,
 } from "./infrastructure/ids/random-id-issuers.js";
 import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
+import { sqlitePushHoldRepository } from "./infrastructure/sqlite/sqlite-push-hold-repository.js";
 import { sqliteEventLog } from "./infrastructure/sqlite/sqlite-event-log.js";
 import { sqliteTaskRepository } from "./infrastructure/sqlite/sqlite-task-repository.js";
 import {
@@ -62,6 +63,7 @@ if (stale) {
 }
 
 const escalations = sqliteEscalationRepository(db);
+const pushHolds = sqlitePushHoldRepository(db);
 const tasks = sqliteTaskRepository(db);
 const reportError = (error: unknown): void => {
   console.error(error);
@@ -76,12 +78,14 @@ const code = config.value.codeRepository;
 const worktrees =
   code === undefined ? undefined : taskWorktrees(code, { leftBehind: pool.leftBehind });
 if (worktrees !== undefined) {
-  // Only a claimed task can still be resumed; the others' worktrees are no longer needed
-  // (ADR 0006). Nothing has been dispatched yet, so no agent is using any of them.
+  // Only a claimed task can still be resumed, and a held push still needs the commits of its
+  // task's worktree, also after the task ended (ADR 0007 decision 8); the other worktrees are no
+  // longer needed (ADR 0006). Nothing has been dispatched yet, so no agent is using any of them.
   const claimed = (await tasks.list(organization.value))
     .filter((task) => task.state === "claimed")
     .map((task) => task.id);
-  await worktrees.removeExcept(new Set(claimed)).catch(reportError);
+  const holding = await pushHolds.tasksWithPendingPush(organization.value);
+  await worktrees.removeExcept(new Set([...claimed, ...holding])).catch(reportError);
 }
 
 const publishing = code?.publish;
@@ -177,6 +181,7 @@ const publication: CodePublication =
 const deps = {
   tasks,
   escalations,
+  pushHolds,
   contextStore: fileContextStore(config.value.contextDirs),
   additions: sqliteContextAdditionRepository(db),
   additionIds: randomContextAdditionIdIssuer,

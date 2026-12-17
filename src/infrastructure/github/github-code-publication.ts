@@ -7,7 +7,14 @@ import type {
   TaskWork,
 } from "../../application/code-publication.js";
 import { err, ok, type Result } from "../../domain/result.js";
-import { findInPushedLog, findInText, type ForbiddenContent } from "../code/published-content.js";
+import {
+  findInPushedLog,
+  findInText,
+  findWorkflowSecretUse,
+  isWorkflowPath,
+  needsWorkflowsPermission,
+  type ForbiddenContent,
+} from "../code/published-content.js";
 import {
   taskBranch,
   type CommitAuthor,
@@ -81,16 +88,42 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
       return made.ok ? made : err(made.error);
     },
 
-    push: async (work) => {
+    push: async (work, approved) => {
       const content = await forbidden();
       if (!content.ok) return content;
-      const changes = await options.worktrees.changesToPush(work.taskId);
-      if (!changes.ok) return err(changes.error);
+      const changes = await options.worktrees.changesToPush(work.taskId, isWorkflowPath);
+      if (!changes.ok) {
+        // Pushed in between (by the agent's own push of the approved commits, or an earlier try).
+        if (
+          changes.error.kind === "nothing-to-push" &&
+          approved !== undefined &&
+          (await options.worktrees.pushedCommit(work.taskId)) === approved.head
+        )
+          return ok({ branch: taskBranch(work.taskId), commit: approved.head });
+        if (changes.error.kind === "nothing-to-push" && approved !== undefined)
+          return err({ kind: "changed-since-approval" });
+        return err(changes.error);
+      }
+      const { head, base } = changes.value;
+      if (approved !== undefined && (approved.head !== head || approved.base !== base))
+        return err({ kind: "changed-since-approval" });
+      // Business terms and secret values first: a refused push never reaches the owner's screen.
       const findings = findInPushedLog(changes.value.log, content.value);
       if (findings.length > 0) return err({ kind: "content-refused", findings });
+      if (approved === undefined) {
+        const workflow = findWorkflowSecretUse(changes.value.files);
+        if (workflow.length > 0)
+          return err({
+            kind: "workflow-needs-approval",
+            commits: { head, base },
+            findings: workflow,
+          });
+      }
       let authorization: string | undefined;
       if (options.pushesOverHttps) {
-        const token = await options.github.issueToken();
+        // GitHub asks for the permission only for changes under .github/workflows (F-0006).
+        const workflows = changes.value.files.some((file) => needsWorkflowsPermission(file.path));
+        const token = await options.github.issueToken({ workflows });
         if (!token.ok) return githubFailed(token.error);
         authorization = `Basic ${Buffer.from(`x-access-token:${token.value}`).toString("base64")}`;
       }

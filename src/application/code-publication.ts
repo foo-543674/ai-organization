@@ -5,6 +5,7 @@ import type {
 } from "../domain/code-change-text.js";
 import type { AgentId, TaskId } from "../domain/ids.js";
 import type { Result } from "../domain/result.js";
+import type { WorkflowFinding } from "../domain/workflow-finding.js";
 
 /** The task whose code changes are published, and the agent working on it. */
 export interface TaskWork {
@@ -19,6 +20,14 @@ export interface ContentFinding {
   readonly where: string;
 }
 
+export type { WorkflowFinding, WorkflowTerm } from "../domain/workflow-finding.js";
+
+/** The commits a push would publish: `head` on top of the last public commit `base`. */
+export interface PushedCommits {
+  readonly head: string;
+  readonly base: string;
+}
+
 export type PublicationRefused =
   | { readonly kind: "publication-not-configured" }
   /** The agent has no running run with the task's worktree (the run ended, or no worktree). */
@@ -29,6 +38,17 @@ export type PublicationRefused =
   | { readonly kind: "content-refused"; readonly findings: readonly ContentFinding[] }
   /** The business-term list is missing, unreadable or empty: nothing is published unchecked. */
   | { readonly kind: "content-check-unavailable"; readonly reason: string }
+  /**
+   * The push changes a workflow or an action in a way that may reach the Organization's secrets
+   * (any workflow on a branch of the repository can read them): only the owner can let it out.
+   */
+  | {
+      readonly kind: "workflow-needs-approval";
+      readonly commits: PushedCommits;
+      readonly findings: readonly WorkflowFinding[];
+    }
+  /** The task's commits are no longer the approved ones; nothing was pushed. */
+  | { readonly kind: "changed-since-approval" }
   | { readonly kind: "git-failed"; readonly reason: string }
   | { readonly kind: "github-failed"; readonly reason: string };
 
@@ -92,7 +112,13 @@ export interface CodePublication {
     message: CommitMessage,
     replaceUnpushed: boolean,
   ): Promise<Result<CommitMade, PublicationRefused>>;
-  push(work: TaskWork): Promise<Result<BranchPushed, PublicationRefused>>;
+  /**
+   * Pushes the task's branch after checking its content. Without `approved`, a push whose
+   * workflow changes may reach secrets is refused (`workflow-needs-approval`). With `approved`,
+   * only exactly those commits are pushed (the workflows are not looked at again); other commits
+   * are refused (`changed-since-approval`), and commits already pushed are reported as pushed.
+   */
+  push(work: TaskWork, approved?: PushedCommits): Promise<Result<BranchPushed, PublicationRefused>>;
   openPullRequest(
     work: TaskWork,
     request: PullRequestRequest,

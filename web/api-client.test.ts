@@ -28,6 +28,35 @@ describe("createApiClient", () => {
     ]);
   });
 
+  it("posts the push decision with the answer", async () => {
+    const sent: unknown[] = [];
+    const api = createApiClient((_, init) => {
+      sent.push(init?.body);
+      return Promise.resolve(new Response("{}"));
+    });
+    await api.answerEscalation("q", { judgment: "A", reason: "fast", push: "approve" });
+    expect(sent).toEqual([JSON.stringify({ judgment: "A", reason: "fast", push: "approve" })]);
+  });
+
+  it.each([
+    [
+      "push-decision-required",
+      "この要求は push を止めています。「push を承認」か「push を却下」で答えてください",
+    ],
+    ["no-held-push", "この要求は push を止めていません。画面を読み込み直してください"],
+    ["invalid-request", "判断は1〜4000文字、理由は1〜4000文字で入力してください"],
+  ])("tells the owner what to do when the answer is refused with %s", async (code, message) => {
+    const api = createApiClient(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: { code, message: "server text" } }), { status: 400 }),
+      ),
+    );
+    expect(await api.answerEscalation("q", { judgment: "A", reason: "fast" })).toEqual({
+      ok: false,
+      message,
+    });
+  });
+
   it("reports a network failure as a failed result instead of rejecting", async () => {
     const api = createApiClient(() => Promise.reject(new TypeError("Failed to fetch")));
     expect(await api.fetchWorkBoard()).toEqual({

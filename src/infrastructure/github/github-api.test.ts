@@ -1,6 +1,6 @@
 import { generateKeyPairSync, verify } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { TOKEN_PERMISSIONS, gitHubRepositoryApi } from "./github-api.js";
+import { TOKEN_PERMISSIONS, WORKFLOW_PERMISSIONS, gitHubRepositoryApi } from "./github-api.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const pem = privateKey.export({ type: "pkcs8", format: "pem" });
@@ -38,6 +38,22 @@ const settings = {
   owner: "octo",
   repository: "repo",
 };
+
+describe("issueToken with workflows", () => {
+  it("adds workflows write to the token's permissions only when asked", async () => {
+    const { seen, fetchImpl } = fakeFetch((request) =>
+      request.url.endsWith("/installation") ? json({ id: 77 }) : json({ token: "t" }, 201),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl, () => 1_800_000_000);
+    await api.issueToken({ workflows: true });
+    await api.issueToken({ workflows: false });
+    const issued = seen.filter((request) => request.url.endsWith("/access_tokens"));
+    expect(issued.map((request) => request.body)).toEqual([
+      { repositories: ["repo"], permissions: { ...TOKEN_PERMISSIONS, ...WORKFLOW_PERMISSIONS } },
+      { repositories: ["repo"], permissions: TOKEN_PERMISSIONS },
+    ]);
+  });
+});
 
 describe("issueToken", () => {
   it("signs as the App, finds the installation, and asks for a token of one repository", async () => {
