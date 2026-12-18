@@ -3,7 +3,12 @@ import type { AgentId } from "../../domain/ids.js";
 import type { VerifiedRecorder, RecordedBy } from "../../domain/organization-event.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { EventLog } from "../../application/event-log.js";
-import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
+import type {
+  EscalationId,
+  OrganizationId,
+  PullRequestHandoffId,
+  TaskId,
+} from "../../domain/ids.js";
 import type { EventId, OrganizationEvent } from "../../domain/organization-event.js";
 
 export const recorderColumns = (actor: VerifiedRecorder) => {
@@ -14,7 +19,7 @@ export const recorderColumns = (actor: VerifiedRecorder) => {
 
 const readRecorder = (row: Record<string, unknown>): RecordedBy => {
   const kind = row["recorded_by_kind"];
-  if (kind === "owner" || kind === "unverified") return { kind };
+  if (kind === "owner" || kind === "server" || kind === "unverified") return { kind };
   const role = ROLE_IDS.find((value) => value === row["recorded_by_role"]);
   const agentId = row["recorded_by_agent"];
   if (kind === "agent" && role !== undefined && typeof agentId === "string")
@@ -55,6 +60,10 @@ const toEvent = (row: EventRow & Record<string, unknown>): OrganizationEvent => 
     row.escalation_id !== null
   ) {
     return { ...facts, kind: row.kind, escalationId: row.escalation_id as EscalationId };
+  }
+  const handoffId = row["handoff_id"];
+  if (row.kind === "pull-request-blocked" && typeof handoffId === "string") {
+    return { ...facts, kind: row.kind, handoffId: handoffId as PullRequestHandoffId };
   }
   throw new Error(`events row has an unexpected kind or escalation id: ${row.kind}`);
 };

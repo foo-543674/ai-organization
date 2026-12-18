@@ -35,6 +35,7 @@ import type {
 } from "./code-publication.js";
 import type { EscalationIdIssuer, EscalationRepository } from "./escalation-repository.js";
 import type { EventIdIssuer } from "./event-log.js";
+import type { OwnerWording } from "./owner-wording.js";
 import { pushApprovalQuestion } from "./push-approval-question.js";
 import type { PushHoldRepository } from "./push-hold-repository.js";
 import type { TaskRepository } from "./task-repository.js";
@@ -47,6 +48,8 @@ export interface PublishTaskCodeDeps {
   readonly eventIds: EventIdIssuer;
   readonly pushHolds: PushHoldRepository;
   readonly clock: Clock;
+  /** The language of the questions the server writes to the owner itself (ADR 0008). */
+  readonly ownerWording: OwnerWording;
 }
 
 interface Caller {
@@ -215,7 +218,9 @@ const pushInTurn = (
       case "ask-owner":
         break;
     }
-    const question = parseEscalationQuestion(pushApprovalQuestion(input.taskId, commits, findings));
+    const question = parseEscalationQuestion(
+      pushApprovalQuestion(input.taskId, commits, findings, deps.ownerWording),
+    );
     if (!question.ok) throw new Error("the push approval question does not fit");
     const task = await deps.tasks.find(input.organizationId, input.taskId);
     if (task === undefined) return err({ kind: "not-found" });
@@ -284,7 +289,18 @@ export const openTaskPullRequest =
         draft: input.draft,
         autoMerge: input.autoMerge,
       });
-      if (opened.ok || opened.error.kind !== "not-pushed") return opened;
+      if (opened.ok) {
+        // A report while it is open makes the task wait for its outcome (ADR 0008).
+        const { number, url } = opened.value;
+        await deps.tasks.recordPullRequest(
+          input.organizationId,
+          input.taskId,
+          { number, url },
+          deps.clock.now(),
+        );
+        return opened;
+      }
+      if (opened.error.kind !== "not-pushed") return opened;
       const latest = await deps.pushHolds.latestFor(input.organizationId, input.taskId);
       return latest?.state === "awaiting"
         ? err({ kind: "push-awaits-approval", escalationId: latest.escalationId })

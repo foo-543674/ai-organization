@@ -23,13 +23,40 @@ export interface ClaimedTask extends TaskFacts {
   readonly claimedAt: Date;
 }
 
-/** A task the agent that claimed it has finished, with the artifact it reported. */
+/** The pull request the server opened (or found open) for a task's branch (ADR 0007). */
+export interface PullRequestRef {
+  readonly number: number;
+  readonly url: string;
+}
+
+/** How a task's pull request ended: merged, or closed without merging (ADR 0008). */
+export type PullRequestOutcome = "merged" | "closed";
+
+/**
+ * A task the agent that claimed it has finished, with the artifact it reported. A task whose code
+ * went out in a pull request finishes when that pull request is merged or closed (ADR 0008).
+ */
 export interface CompletedTask extends TaskFacts {
   readonly state: "completed";
   readonly claimedBy: AgentId;
   readonly claimedAt: Date;
   readonly completedAt: Date;
   readonly artifact: ArtifactText;
+  readonly pullRequest?: PullRequestRef & { readonly outcome: PullRequestOutcome };
+}
+
+/**
+ * A task whose agent reported while the task's pull request is still open: the task waits for
+ * the pull request's outcome, and the same agent goes on fixing it when it is blocked (ADR 0008).
+ */
+export interface AwaitingPullRequestTask extends TaskFacts {
+  readonly state: "awaiting-pull-request";
+  readonly claimedBy: AgentId;
+  readonly claimedAt: Date;
+  readonly reportedAt: Date;
+  /** The latest artifact the agent reported. */
+  readonly artifact: ArtifactText;
+  readonly pullRequest: PullRequestRef;
 }
 
 /**
@@ -53,7 +80,11 @@ export interface AbandonedTask extends TaskFacts {
   readonly outputTail: AgentOutputTail;
 }
 
-export type Task = UnclaimedTask | ClaimedTask | CompletedTask | AbandonedTask;
+export type Task =
+  UnclaimedTask | ClaimedTask | AwaitingPullRequestTask | CompletedTask | AbandonedTask;
+
+/** A task its agent is still working on: claimed, or awaiting the outcome of its pull request. */
+export type HeldTask = ClaimedTask | AwaitingPullRequestTask;
 
 export interface TaskAlreadyClaimed {
   readonly kind: "already-claimed";
@@ -66,7 +97,15 @@ export type CompletionRefused =
   | { readonly kind: "already-completed" }
   | { readonly kind: "abandoned" };
 
-export type AbandonmentRefused = CompletionRefused;
+export type AbandonmentRefused =
+  | CompletionRefused
+  /** The pull request is the task's result; the server's watch goes on with it (ADR 0008). */
+  | { readonly kind: "awaiting-pull-request" };
+
+export interface SettlementRefused {
+  readonly kind: "not-awaiting-pull-request";
+  readonly state: Exclude<Task["state"], "awaiting-pull-request">;
+}
 
 export const openTask = (facts: TaskFacts): UnclaimedTask => ({ ...facts, state: "unclaimed" });
 
@@ -81,10 +120,11 @@ export const claimTask = (
     : err({ kind: "already-claimed", claimedBy: task.claimedBy });
 
 /**
- * The task, if the agent is still working on it: claimed by that agent and neither completed nor
- * abandoned. Only then may the agent act on the task's work (publish its code changes).
+ * The task, if the agent is still working on it: claimed by that agent, or awaiting the outcome of
+ * its pull request, and neither completed nor abandoned. Only then may the agent act on the task's
+ * work (publish its code changes).
  */
-export const heldBy = (task: Task, agentId: AgentId): Result<ClaimedTask, CompletionRefused> => {
+export const heldBy = (task: Task, agentId: AgentId): Result<HeldTask, CompletionRefused> => {
   switch (task.state) {
     case "unclaimed":
       return err({ kind: "not-claimed" });
@@ -93,31 +133,73 @@ export const heldBy = (task: Task, agentId: AgentId): Result<ClaimedTask, Comple
     case "abandoned":
       return err({ kind: "abandoned" });
     case "claimed":
+    case "awaiting-pull-request":
       return task.claimedBy === agentId
         ? ok(task)
         : err({ kind: "claimed-by-another-agent", claimedBy: task.claimedBy });
   }
 };
 
-/** Records the artifact of a task. Only the agent that claimed the task can complete it, once. */
-export const completeTask = (
+/**
+ * Records the artifact an agent reports for the task it holds. Without a pull request the task is
+ * completed, once. With the task's open pull request it waits for that pull request's outcome
+ * instead (ADR 0008), and the agent may report again while it waits (the new artifact replaces
+ * the old one).
+ */
+export const reportTask = (
   task: Task,
   agentId: AgentId,
   artifact: ArtifactText,
   at: Date,
-): Result<CompletedTask, CompletionRefused> => {
-  switch (task.state) {
-    case "unclaimed":
-      return err({ kind: "not-claimed" });
-    case "completed":
-      return err({ kind: "already-completed" });
-    case "abandoned":
-      return err({ kind: "abandoned" });
-    case "claimed":
-      return task.claimedBy === agentId
-        ? ok({ ...task, state: "completed", completedAt: at, artifact })
-        : err({ kind: "claimed-by-another-agent", claimedBy: task.claimedBy });
-  }
+  pullRequest: PullRequestRef | undefined,
+): Result<CompletedTask | AwaitingPullRequestTask, CompletionRefused> => {
+  const held = heldBy(task, agentId);
+  if (!held.ok) return held;
+  const { value } = held;
+  const facts = {
+    id: value.id,
+    organizationId: value.organizationId,
+    request: value.request,
+    createdAt: value.createdAt,
+    claimedBy: value.claimedBy,
+    claimedAt: value.claimedAt,
+    artifact,
+  };
+  if (value.state === "awaiting-pull-request")
+    return ok({
+      ...facts,
+      state: "awaiting-pull-request",
+      reportedAt: at,
+      pullRequest: value.pullRequest,
+    });
+  return pullRequest === undefined
+    ? ok({ ...facts, state: "completed", completedAt: at })
+    : ok({ ...facts, state: "awaiting-pull-request", reportedAt: at, pullRequest });
+};
+
+/**
+ * Finishes a task awaiting its pull request once the pull request was merged or closed. The last
+ * reported artifact stays the task's artifact (ADR 0008).
+ */
+export const settlePullRequest = (
+  task: Task,
+  outcome: PullRequestOutcome,
+  at: Date,
+): Result<CompletedTask, SettlementRefused> => {
+  if (task.state !== "awaiting-pull-request")
+    return err({ kind: "not-awaiting-pull-request", state: task.state });
+  return ok({
+    id: task.id,
+    organizationId: task.organizationId,
+    request: task.request,
+    createdAt: task.createdAt,
+    claimedBy: task.claimedBy,
+    claimedAt: task.claimedAt,
+    artifact: task.artifact,
+    state: "completed",
+    completedAt: at,
+    pullRequest: { ...task.pullRequest, outcome },
+  });
 };
 
 /**
@@ -138,6 +220,8 @@ export const abandonTask = (
       return err({ kind: "already-completed" });
     case "abandoned":
       return err({ kind: "abandoned" });
+    case "awaiting-pull-request":
+      return err({ kind: "awaiting-pull-request" });
     case "claimed":
       return task.claimedBy === agentId
         ? ok({ ...task, ...ending, state: "abandoned", abandonedAt: at })

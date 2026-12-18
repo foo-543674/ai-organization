@@ -92,6 +92,8 @@ const publishFields = z.strictObject({
   // the agent's tool kills it before it prints anything; the agent runs it again while pending.
   checksWaitMs: z.int().positive().max(110_000).default(90_000),
   checksPollMs: z.int().positive().default(15_000),
+  /** How often the server reads the pull requests of tasks awaiting them (ADR 0008 decision 3). */
+  pullRequestWatchMs: z.int().positive().default(60_000),
 });
 
 /** A list to check against and "do not check" contradict each other: the box does not start. */
@@ -218,6 +220,7 @@ export interface CodePublishing {
   readonly businessTerms: BusinessTermsCheck;
   readonly checksWaitMs: number;
   readonly checksPollMs: number;
+  readonly pullRequestWatchMs: number;
 }
 
 /**
@@ -293,8 +296,15 @@ export const parseConfig = (
     publish: z.infer<typeof publishSchema> | undefined,
   ): { publish?: CodePublishing } => {
     if (publish === undefined) return {};
-    const { github, author, businessTermsFile, businessTermsCheck, checksWaitMs, checksPollMs } =
-      publish;
+    const {
+      github,
+      author,
+      businessTermsFile,
+      businessTermsCheck,
+      checksWaitMs,
+      checksPollMs,
+      pullRequestWatchMs,
+    } = publish;
     const businessTerms: BusinessTermsCheck =
       businessTermsFile !== undefined
         ? { kind: "list", file: at(businessTermsFile) }
@@ -316,6 +326,7 @@ export const parseConfig = (
         businessTerms,
         checksWaitMs,
         checksPollMs,
+        pullRequestWatchMs,
       },
     };
   };

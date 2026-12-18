@@ -30,7 +30,7 @@
         "--setting-sources",
         "user",
         "--settings",
-        "{\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}",
+        "{\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false},\"includeGitInstructions\":false}",
         "--add-dir",
         "/box/contexts",
         "--add-dir",

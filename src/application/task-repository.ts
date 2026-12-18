@@ -4,9 +4,12 @@ import type { Result } from "../domain/result.js";
 import type {
   AbandonedTask,
   AbandonmentRefused,
+  AwaitingPullRequestTask,
   ClaimedTask,
   CompletedTask,
   CompletionRefused,
+  PullRequestRef,
+  SettlementRefused,
   Task,
   TaskAlreadyClaimed,
   UnclaimedTask,
@@ -27,10 +30,19 @@ export interface TaskRepository {
    */
   recordClaim(task: ClaimedTask): Promise<Result<ClaimedTask, TaskAlreadyClaimed>>;
   /**
-   * Persists a completion only if the task is still claimed by the completing agent and not yet
-   * completed. Atomic across processes, like recordClaim.
+   * Persists a report (a completion, or the artifact of a task awaiting its pull request) only if
+   * the task is still held by the reporting agent and neither completed nor abandoned, and a
+   * completion only if the task does not await a pull request. Atomic across processes, like
+   * recordClaim.
    */
-  recordCompletion(task: CompletedTask): Promise<Result<CompletedTask, CompletionRefused>>;
+  recordReport<T extends CompletedTask | AwaitingPullRequestTask>(
+    task: T,
+  ): Promise<Result<T, CompletionRefused>>;
+  /**
+   * Persists that a task's pull request was merged or closed, only if the task still awaits it.
+   * Atomic across processes, like recordClaim.
+   */
+  recordSettlement(task: CompletedTask): Promise<Result<CompletedTask, SettlementRefused>>;
   /**
    * Persists an abandonment only if the task is still claimed by the same agent, not completed,
    * and that agent raised no escalation on it at or after `unlessEscalatedSince` (the start of
@@ -41,6 +53,20 @@ export interface TaskRepository {
     unlessEscalatedSince: Date,
   ): Promise<Result<AbandonedTask, AbandonmentRefused | { readonly kind: "escalated" }>>;
   list(organizationId: OrganizationId): Promise<readonly Task[]>;
+  /**
+   * Remembers the pull request the server opened (or found open) for the task's branch, so a
+   * report knows the task waits for it (ADR 0008). The latest one recorded wins.
+   */
+  recordPullRequest(
+    organizationId: OrganizationId,
+    taskId: TaskId,
+    pullRequest: PullRequestRef,
+    at: Date,
+  ): Promise<void>;
+  findPullRequest(
+    organizationId: OrganizationId,
+    taskId: TaskId,
+  ): Promise<PullRequestRef | undefined>;
 }
 
 /** Issues identifiers for new tasks. */

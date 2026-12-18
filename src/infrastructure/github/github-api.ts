@@ -34,6 +34,12 @@ export const TOKEN_PERMISSIONS = {
 export const WORKFLOW_PERMISSIONS = { workflows: "write" } as const;
 
 /**
+ * What a token for the server's watch of the tasks' pull requests may do: read pull requests and
+ * checks, nothing else (ADR 0008 decision 3).
+ */
+export const WATCH_PERMISSIONS = { pull_requests: "read", checks: "read" } as const;
+
+/**
  * What a token for cloning and fetching may do: read the repository's contents, nothing else
  * (ADR 0006 decision 1, ADR 0007 decision 1). It lets the server clone a repository only the
  * Organization can see.
@@ -83,8 +89,19 @@ export interface CheckRun {
   readonly app: string | undefined;
 }
 
+/** A pull request as the server's watch reads it (ADR 0008). */
+export interface PullRequestState {
+  readonly state: "open" | "closed";
+  readonly merged: boolean;
+  /** The commit at the head of the pull request. */
+  readonly head: string;
+}
+
 /** Calls GitHub's API for the Organization's code repository. */
 export interface GitHubRepositoryApi {
+  /** A token that may only read pull requests and checks (WATCH_PERMISSIONS). */
+  issueWatchToken(): Promise<Result<string, string>>;
+  pullRequestState(token: string, number: number): Promise<Result<PullRequestState, string>>;
   /**
    * With `workflows`, the token may also change workflow files (GitHub refuses a push that adds or
    * changes .github/workflows without it). Asked for only for such pushes, so an installation
@@ -317,6 +334,24 @@ export const gitHubRepositoryApi = (
       ),
 
     issueReadToken: () => issue(READ_PERMISSIONS),
+
+    issueWatchToken: () => issue(WATCH_PERMISSIONS),
+
+    pullRequestState: async (token, number) => {
+      const read = await json(
+        "reading the pull request",
+        z.object({
+          state: z.enum(["open", "closed"]),
+          merged: z.boolean(),
+          head: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }),
+        }),
+        `${settings.apiUrl}${repoPath}/pulls/${String(number)}`,
+        { method: "GET", authorization: bearer(token) },
+      );
+      return read.ok
+        ? ok({ state: read.value.state, merged: read.value.merged, head: read.value.head.sha })
+        : read;
+    },
 
     findOpenPullRequest: async (token, branch) => {
       const head = encodeURIComponent(`${settings.owner}:${branch}`);

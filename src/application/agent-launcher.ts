@@ -1,7 +1,9 @@
 import type { AnsweredEscalation, OpenEscalation } from "../domain/escalation.js";
 import type { AgentId } from "../domain/ids.js";
 import type { EventOf } from "../domain/organization-event.js";
+import type { PullRequestBlocker } from "../domain/pull-request-watch.js";
 import type { RequestText } from "../domain/request-text.js";
+import type { PullRequestRef } from "../domain/task.js";
 import type { RoleId } from "../domain/role.js";
 
 /** What an agent needs to know to start acting in a role on an event. */
@@ -25,6 +27,16 @@ export type AssignmentEvent =
       readonly kind: "task-resumed";
       readonly event: EventOf<"decision-recorded">;
       readonly decisions: readonly AnsweredEscalation[];
+    }
+  | {
+      /**
+       * The agent that claimed a task continues it to fix the task's pull request, blocked by
+       * `blocker` (ADR 0008). The details are read with `aiorg checks`.
+       */
+      readonly kind: "pull-request-blocked";
+      readonly event: EventOf<"pull-request-blocked">;
+      readonly blocker: PullRequestBlocker;
+      readonly pullRequest: PullRequestRef;
     };
 
 export type AgentAssignment = AssignmentEvent & {

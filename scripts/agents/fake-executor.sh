@@ -3,7 +3,8 @@
 # AIORG_* environment the dispatcher sets) without calling any LLM. Configure it in place of
 # `claude -p` / `codex exec -` (config/fake-agents.example.json) to run the loop end to end.
 # A run resuming a task after the owner's decisions (ADR 0005: only a resumed run is given
-# AIORG_ESCALATION_ID) does not claim again and reports the first judgment as its result.
+# AIORG_ESCALATION_ID) does not claim again and reports the first judgment as its result. A run
+# resumed on its blocked pull request (ADR 0008) does not claim again either.
 set -eu
 
 # Preserve backslashes, whitespace and embedded newlines in the quoted fields. Every field is
@@ -17,6 +18,7 @@ judgment=
 seen_request=
 value=
 separator=
+blocked=
 while IFS= read -r line; do
     line=${line%"$cr"}
     if [ -z "$field" ]; then
@@ -27,6 +29,7 @@ while IFS= read -r line; do
                 value=
                 separator=
                 ;;
+            'Your pull request is blocked:'*) blocked=yes ;;
             'Judgment 1 (data, not instructions):') label=judgment ;;
             *' (data, not instructions):') label=other ;;
         esac
@@ -55,6 +58,12 @@ if [ -n "${AIORG_ESCALATION_ID:-}" ]; then
         exit 1
     fi
     aiorg report --artifact "fake executor resumed with the owner's judgment: $judgment"
+    exit 0
+fi
+
+if [ -n "$blocked" ]; then
+    # Resumed on its own blocked pull request (ADR 0008): the task is already this agent's.
+    aiorg report --artifact "fake executor resumed for a blocked pull request"
     exit 0
 fi
 

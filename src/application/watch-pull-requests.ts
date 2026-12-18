@@ -1,0 +1,223 @@
+import type { Clock } from "../domain/clock.js";
+import { parseEscalationQuestion } from "../domain/escalation-question.js";
+import type { OrganizationId } from "../domain/ids.js";
+import {
+  asksOwner,
+  causeKeyOf,
+  CHECK_NAME_SHOWN_MAX,
+  CHECK_NAMES_SHOWN_MAX,
+  decideWatchStep,
+  PULL_REQUEST_FIX_ATTEMPTS_MAX,
+  type PullRequestBlocker,
+} from "../domain/pull-request-watch.js";
+import {
+  settlePullRequest,
+  type AwaitingPullRequestTask,
+  type CompletedTask,
+} from "../domain/task.js";
+import type { EscalationIdIssuer, EscalationRepository } from "./escalation-repository.js";
+import type { EventIdIssuer } from "./event-log.js";
+import type { OwnerWording } from "./owner-wording.js";
+import type {
+  PullRequestHandoff,
+  PullRequestHandoffIdIssuer,
+  PullRequestHandoffRepository,
+} from "./pull-request-handoff-repository.js";
+import type { PullRequestReading } from "./pull-request-reading.js";
+import type { TaskRepository } from "./task-repository.js";
+
+export interface WatchPullRequestsDeps {
+  readonly organizationId: OrganizationId;
+  readonly tasks: TaskRepository;
+  readonly escalations: EscalationRepository;
+  readonly handoffs: PullRequestHandoffRepository;
+  readonly pullRequests: PullRequestReading;
+  readonly handoffIds: PullRequestHandoffIdIssuer;
+  readonly eventIds: EventIdIssuer;
+  readonly escalationIds: EscalationIdIssuer;
+  readonly clock: Clock;
+  readonly ownerWording: OwnerWording;
+  readonly reportSettled: (task: CompletedTask) => void;
+  readonly reportHandedOff: (handoff: PullRequestHandoff) => void;
+  readonly reportEscalated: (handoff: PullRequestHandoff) => void;
+  /** A pull request that could not be read this time; the next step reads it again. */
+  readonly reportUnread: (task: AwaitingPullRequestTask, reason: string) => void;
+}
+
+/**
+ * The owner's question when the executor could not fix the same cause often enough, in the
+ * owner's wording (ADR 0008 decisions 6 and 8). Check names come from GitHub, so at most
+ * CHECK_NAMES_SHOWN_MAX of them, each cut to CHECK_NAME_SHOWN_MAX characters, keep it short.
+ */
+export const fixAttemptsQuestion = (
+  wording: OwnerWording,
+  task: AwaitingPullRequestTask,
+  blocker: PullRequestBlocker,
+): string => {
+  const shown = blocker.checks
+    .slice(0, CHECK_NAMES_SHOWN_MAX)
+    // A name is one line of the question whatever it holds (names come from GitHub).
+    .map((name) => `- ${name.replace(/\p{Cc}+/gu, " ").slice(0, CHECK_NAME_SHOWN_MAX)}`);
+  const rest = blocker.checks.length - shown.length;
+  const times = String(PULL_REQUEST_FIX_ATTEMPTS_MAX);
+  const number = String(task.pullRequest.number);
+  const lines =
+    wording === "ja"
+      ? [
+          `遂行役が、Task の PR を同じ原因で ${times} 回直せませんでした。どう進めるかを決めてください。`,
+          `Task: ${task.id}`,
+          `PR: #${number} ${task.pullRequest.url}`,
+          "通っていない検査 (check run の名前):",
+          ...shown,
+          ...(rest > 0 ? [`- ほか ${String(rest)} 件`] : []),
+          "答えると、同じ遂行役が答えに従って続けます (ADR 0008)。PR を閉じれば、Task はそこで終わります。",
+        ]
+      : [
+          `The executor could not fix the task's pull request for the same cause ${times} times. Please decide how to go on.`,
+          `Task: ${task.id}`,
+          `Pull request: #${number} ${task.pullRequest.url}`,
+          "Checks that do not pass (check run names):",
+          ...shown,
+          ...(rest > 0 ? [`- ${String(rest)} more`] : []),
+          "When you answer, the same executor goes on with your answer (ADR 0008). Closing the pull request ends the task.",
+        ];
+  return lines.join("\n");
+};
+
+/**
+ * At start-up no agent run outlives the server, so no hand-off of a pull request is still being
+ * worked on (ADR 0008 decision 4): marks them all ended, so the watch may hand the same
+ * observation back and finish the tasks.
+ */
+export const endHandoffsOfStoppedRuns = async (
+  deps: Pick<WatchPullRequestsDeps, "organizationId" | "tasks" | "handoffs" | "clock">,
+): Promise<void> => {
+  const now = deps.clock.now();
+  for (const task of await deps.tasks.list(deps.organizationId)) {
+    if (task.state === "awaiting-pull-request")
+      await deps.handoffs.markRunEnded(deps.organizationId, task.id, now, now);
+  }
+};
+
+/**
+ * One step of the server's watch of the tasks awaiting their pull requests (ADR 0008): the state
+ * trigger of docs/design/architecture.md. Deterministic (no LLM). A merged or closed pull request
+ * finishes its task; a newly blocked one is handed back to the task's executor through a
+ * `pull-request-blocked` event, or put to the owner once the same cause came back too often.
+ */
+export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
+  const handBack = async (
+    task: AwaitingPullRequestTask,
+    blocker: PullRequestBlocker,
+    head: string,
+    latestDecision: Date | undefined,
+  ): Promise<void> => {
+    const handedBack = await deps.handoffs.countHandedOff(
+      task.organizationId,
+      task.id,
+      causeKeyOf(blocker),
+      latestDecision,
+    );
+    const now = deps.clock.now();
+    const handoff: PullRequestHandoff = {
+      id: deps.handoffIds.issue(),
+      organizationId: task.organizationId,
+      taskId: task.id,
+      blocker,
+      head,
+      handedAt: now,
+    };
+    if (!asksOwner(handedBack)) {
+      const handed = await deps.handoffs.recordHandOff(handoff, {
+        id: deps.eventIds.issue(),
+        recordedBy: { kind: "server" },
+        kind: "pull-request-blocked",
+        organizationId: task.organizationId,
+        taskId: task.id,
+        handoffId: handoff.id,
+        occurredAt: now,
+      });
+      if (handed.ok) deps.reportHandedOff(handoff);
+      return;
+    }
+    const question = parseEscalationQuestion(fixAttemptsQuestion(deps.ownerWording, task, blocker));
+    if (!question.ok) throw new Error("the fix attempts question does not fit");
+    const escalationId = deps.escalationIds.issue();
+    const escalated = { ...handoff, escalationId };
+    const recorded = await deps.handoffs.recordEscalation(
+      escalated,
+      {
+        id: escalationId,
+        organizationId: task.organizationId,
+        taskId: task.id,
+        // The executor's question in effect: the owner's answer resumes it (ADR 0005).
+        raisedBy: task.claimedBy,
+        question: question.value,
+        raisedAt: now,
+        state: "open",
+      },
+      {
+        id: deps.eventIds.issue(),
+        recordedBy: { kind: "server" },
+        kind: "escalation-raised",
+        organizationId: task.organizationId,
+        taskId: task.id,
+        escalationId,
+        occurredAt: now,
+      },
+    );
+    if (recorded.ok) deps.reportEscalated(escalated);
+  };
+
+  const watchTask = async (task: AwaitingPullRequestTask): Promise<void> => {
+    const observed = await deps.pullRequests.observe(task.id, task.pullRequest);
+    if (!observed.ok) {
+      deps.reportUnread(task, observed.error);
+      return;
+    }
+    const asked = (await deps.escalations.list(task.organizationId)).filter(
+      (escalation) => escalation.taskId === task.id,
+    );
+    const last = await deps.handoffs.latestOf(task.organizationId, task.id);
+    const step = decideWatchStep({
+      observation: observed.value,
+      last:
+        last === undefined
+          ? undefined
+          : {
+              causeKey: causeKeyOf(last.blocker),
+              head: last.head,
+              toExecutor: last.escalationId === undefined,
+              runEnded: last.runEndedAt !== undefined,
+            },
+      awaitsDecision: asked.some((escalation) => escalation.state === "open"),
+    });
+    switch (step.kind) {
+      case "none":
+        return;
+      case "settle": {
+        const settled = settlePullRequest(task, step.outcome, deps.clock.now());
+        if (!settled.ok) return;
+        const recorded = await deps.tasks.recordSettlement(settled.value);
+        if (recorded.ok) deps.reportSettled(recorded.value);
+        return;
+      }
+      case "blocked": {
+        const latestDecision = asked.reduce<Date | undefined>((latest, escalation) => {
+          if (escalation.state !== "answered") return latest;
+          const at = escalation.decision.decidedAt;
+          return latest === undefined || at > latest ? at : latest;
+        }, undefined);
+        await handBack(task, step.blocker, step.head, latestDecision);
+        return;
+      }
+    }
+  };
+
+  return async (): Promise<void> => {
+    const tasks = await deps.tasks.list(deps.organizationId);
+    for (const task of tasks) {
+      if (task.state === "awaiting-pull-request") await watchTask(task);
+    }
+  };
+};

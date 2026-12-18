@@ -5,6 +5,7 @@ import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./sqlite-event-log.js";
+import { sqlitePullRequestHandoffRepository } from "./sqlite-pull-request-handoff-repository.js";
 import { sqlitePushHoldRepository } from "./sqlite-push-hold-repository.js";
 import { sqliteTaskRepository } from "./sqlite-task-repository.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
@@ -76,7 +77,8 @@ const setup = async () => {
     kind: "unclaimed-task-exists",
   });
   await events.takeNextUndispatched(at);
-  return { db, tasks, events, escalations };
+  const handoffs = sqlitePullRequestHandoffRepository(db);
+  return { db, tasks, events, escalations, handoffs };
 };
 
 describe("sqliteEscalationRepository", () => {
@@ -91,7 +93,7 @@ describe("sqliteEscalationRepository", () => {
       ok: false,
       error: { kind: "claimed-by-another-agent", claimedBy: agent },
     });
-    await tasks.recordCompletion(completed);
+    await tasks.recordReport(completed);
     expect(await escalations.raise(open, raised)).toEqual({
       ok: false,
       error: { kind: "already-completed" },
@@ -273,7 +275,7 @@ describe("sqliteEscalationRepository", () => {
     const deps = await setup();
     await deps.tasks.recordClaim(claimed);
     await deps.escalations.raise(open, raised);
-    await deps.tasks.recordCompletion(completed);
+    await deps.tasks.recordReport(completed);
     await deps.escalations.recordAnswer(answered, recorded);
     const skipped: EventSkipped[] = [];
     const runs: AgentAssignment[] = [];

@@ -151,4 +151,65 @@ export const migrations: readonly string[] = [
      CHECK ((kind = 'term') = (term IS NOT NULL)),
      CHECK ((kind = 'term') = (text IS NOT NULL))
    ) STRICT;`,
+  // A task whose executor reported while its pull request is open waits for that pull request
+  // (ADR 0008): `reported_at` and `reported_artifact` hold the latest report until the server's
+  // watch sees the pull request merged or closed, which completes the task with that report.
+  // The watch's hand-offs of blocked pull requests, and the event that resumes the executor for
+  // one (events is rebuilt because SQLite cannot change a CHECK constraint; rowids are kept so
+  // the dispatch order stays). The server records its own events and questions as `server`.
+  `CREATE TABLE task_pull_requests (
+     task_id TEXT PRIMARY KEY REFERENCES tasks (id),
+     organization_id TEXT NOT NULL,
+     number INTEGER NOT NULL CHECK (number >= 1),
+     url TEXT NOT NULL,
+     recorded_at INTEGER NOT NULL
+   ) STRICT;
+   ALTER TABLE tasks ADD COLUMN reported_at INTEGER;
+   ALTER TABLE tasks ADD COLUMN reported_artifact TEXT
+     CHECK ((reported_at IS NULL) = (reported_artifact IS NULL)
+        AND (reported_at IS NULL OR claimed_by IS NOT NULL));
+   ALTER TABLE tasks ADD COLUMN pull_request_outcome TEXT
+     CHECK (pull_request_outcome IS NULL
+        OR (pull_request_outcome IN ('merged', 'closed')
+            AND completed_at IS NOT NULL AND reported_at IS NOT NULL));
+   CREATE TABLE pull_request_handoffs (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     cause TEXT NOT NULL CHECK (cause IN ('checks-failed')),
+     cause_key TEXT NOT NULL,
+     checks TEXT NOT NULL, -- a JSON array of the failing checks' names
+     head TEXT NOT NULL,
+     handed_at INTEGER NOT NULL,
+     run_ended_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id)
+   ) STRICT;
+   CREATE INDEX pull_request_handoffs_by_task
+     ON pull_request_handoffs (organization_id, task_id, handed_at);
+   CREATE TABLE events_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('unclaimed-task-exists', 'escalation-raised',
+                                        'decision-recorded', 'pull-request-blocked')),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     occurred_at INTEGER NOT NULL,
+     dispatched_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     handoff_id TEXT REFERENCES pull_request_handoffs (id),
+     recorded_by_kind TEXT NOT NULL DEFAULT 'unverified'
+       CHECK (recorded_by_kind IN ('owner', 'server', 'agent', 'unverified')),
+     recorded_by_agent TEXT,
+     recorded_by_role TEXT,
+     CHECK ((kind IN ('escalation-raised', 'decision-recorded')) = (escalation_id IS NOT NULL)),
+     CHECK ((kind = 'pull-request-blocked') = (handoff_id IS NOT NULL)),
+     CHECK ((recorded_by_kind = 'agent') = (recorded_by_agent IS NOT NULL)
+        AND (recorded_by_kind = 'agent') = (recorded_by_role IS NOT NULL))
+   ) STRICT;
+   INSERT INTO events_next (rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at,
+                            escalation_id, recorded_by_kind, recorded_by_agent, recorded_by_role)
+     SELECT rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at, escalation_id,
+            recorded_by_kind, recorded_by_agent, recorded_by_role FROM events;
+   DROP TABLE events;
+   ALTER TABLE events_next RENAME TO events;
+   CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
 ];

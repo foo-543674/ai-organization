@@ -21,7 +21,7 @@ import {
 } from "../../contract/escalations.js";
 import { claimTaskForAgent } from "../../application/claim-task.js";
 import { reportTaskResult } from "../../application/report-task-result.js";
-import { showWorkBoard } from "../../application/show-work-board.js";
+import { showWorkBoard, type ShowWorkBoardDeps } from "../../application/show-work-board.js";
 import {
   claimTaskBody,
   reportTaskBody,
@@ -60,7 +60,12 @@ import { toEscalation } from "./to-escalation.js";
 import { toWorkBoardTask } from "./to-work-board-task.js";
 
 export interface RequestListenerDeps
-  extends AcceptRequestDeps, RaiseEscalationDeps, AddContextDeps, PublishTaskCodeDeps {
+  extends
+    AcceptRequestDeps,
+    RaiseEscalationDeps,
+    AddContextDeps,
+    PublishTaskCodeDeps,
+    ShowWorkBoardDeps {
   readonly organizationId: OrganizationId;
   /** Host header values the server answers to, e.g. "127.0.0.1:8787" (DNS rebinding guard). */
   readonly allowedHosts: readonly string[];
@@ -758,7 +763,9 @@ export const createOwnerListener = (deps: RequestListenerDeps, key: string): Lis
 
     if (req.method === "GET" && path === "/api/work-board") {
       const tasks = await board({ organizationId: deps.organizationId });
-      const body: WorkBoardResponse = { tasks: tasks.map(toWorkBoardTask) };
+      const body: WorkBoardResponse = {
+        tasks: tasks.map((entry) => toWorkBoardTask(entry.task, entry.lastHandoff)),
+      };
       sendJson(res, 200, body);
       return;
     }

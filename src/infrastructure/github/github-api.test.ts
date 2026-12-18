@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   READ_PERMISSIONS,
   TOKEN_PERMISSIONS,
+  WATCH_PERMISSIONS,
   WORKFLOW_PERMISSIONS,
   gitAuthorization,
   gitHubRepositoryApi,
@@ -79,6 +80,43 @@ describe("issueReadToken", () => {
       ok: false,
       error: "issuing an installation token: HTTP 401 Bad credentials",
     });
+  });
+});
+
+describe("the watch's reading (ADR 0008)", () => {
+  it("asks for a token that may only read pull requests and checks", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ token: "ghs_watch" }, 201));
+    const api = gitHubRepositoryApi({ ...settings, installationId: 9 }, fetchImpl);
+    expect(await api.issueWatchToken()).toEqual({ ok: true, value: "ghs_watch" });
+    expect(seen.map((request) => request.body)).toEqual([
+      { repositories: ["repo"], permissions: { pull_requests: "read", checks: "read" } },
+    ]);
+    expect(WATCH_PERMISSIONS).toEqual({ pull_requests: "read", checks: "read" });
+  });
+
+  it("reads whether a pull request is open, merged, and its head commit", async () => {
+    const head = "d".repeat(40);
+    const { seen, fetchImpl } = fakeFetch(() =>
+      json({ number: 5, state: "closed", merged: true, head: { ref: "aiorg/t-1", sha: head } }),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.pullRequestState("tok", 5)).toEqual({
+      ok: true,
+      value: { state: "closed", merged: true, head },
+    });
+    expect(seen[0]).toMatchObject({
+      method: "GET",
+      url: "https://api.example.test/repos/octo/repo/pulls/5",
+    });
+    expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
+  });
+
+  it("refuses a pull request answer of an unexpected shape", async () => {
+    const { fetchImpl } = fakeFetch(() =>
+      json({ state: "draft", merged: false, head: { sha: "not-a-commit" } }),
+    );
+    const read = await gitHubRepositoryApi(settings, fetchImpl).pullRequestState("tok", 5);
+    expect(read.ok).toBe(false);
   });
 });
 

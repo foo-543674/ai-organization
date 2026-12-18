@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 // A stand-in for the GitHub API the server publishes through (ADR 0007), served from the test
 // process. It checks the App's JWT and the installation token like GitHub would, and plays CI:
 // a pushed commit whose README.md contains "BROKEN" fails the "gates" check, with a job log.
+// A pull request with auto-merge on is merged once its head passes (ADR 0008).
 
 export const FAKE_REPOSITORY = "octo/fixture";
 export const FAKE_APP_ID = "4242";
@@ -47,11 +48,11 @@ const validJwt = (jwt: string, publicKey: KeyObject): boolean => {
   return claims.iss === FAKE_APP_ID;
 };
 
-const readmeAt = (upstream: string, commit: string): Promise<string> =>
+const gitOutput = (upstream: string, args: readonly string[]): Promise<string> =>
   new Promise((done) => {
     execFile(
       "git",
-      ["--git-dir", `${upstream}/.git`, "show", `${commit}:README.md`],
+      ["--git-dir", `${upstream}/.git`, ...args],
       {
         env: {
           PATH: process.env["PATH"],
@@ -65,6 +66,13 @@ const readmeAt = (upstream: string, commit: string): Promise<string> =>
     );
   });
 
+const readmeAt = (upstream: string, commit: string): Promise<string> =>
+  gitOutput(upstream, ["show", `${commit}:README.md`]);
+
+/** The commit the upstream's branch points at, or "" if there is no such branch. */
+const branchHead = async (upstream: string, branch: string): Promise<string> =>
+  (await gitOutput(upstream, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).trim();
+
 const readBody = async (req: IncomingMessage): Promise<unknown> => {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -75,7 +83,14 @@ const readBody = async (req: IncomingMessage): Promise<unknown> => {
 export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const requests: FakeRequest[] = [];
-  const pulls: { number: number; head: string; title: string; body: string }[] = [];
+  const pulls: {
+    number: number;
+    head: string;
+    title: string;
+    body: string;
+    autoMerge: boolean;
+    merged: boolean;
+  }[] = [];
   const logs = new Map<number, string>();
   let nextJob = 1000;
   let url = "";
@@ -93,6 +108,21 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     html_url: `${url}/pull/${String(number)}`,
     node_id: `PR_${String(number)}`,
   });
+
+  /**
+   * How the fake CI judges a commit: "gates" fails if its README contains BROKEN, "acceptance"
+   * fails if an open pull request whose head is this commit has TODO in its description.
+   */
+  const verdictOf = async (commit: string) => {
+    const broken = (await readmeAt(upstream, commit)).includes("BROKEN");
+    const heads = await Promise.all(
+      pulls.map(async (pull) => ({ pull, sha: await branchHead(upstream, pull.head) })),
+    );
+    const incomplete = heads.some(
+      ({ pull, sha }) => !pull.merged && sha === commit && pull.body.includes("TODO"),
+    );
+    return { broken, incomplete };
+  };
 
   const answer = async (req: IncomingMessage, res: ServerResponse) => {
     const target = new URL(req.url ?? "/", "http://fake");
@@ -147,7 +177,14 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
         title: string;
         body: string;
       };
-      const pull = { number: pulls.length + 1, head, title, body: description };
+      const pull = {
+        number: pulls.length + 1,
+        head,
+        title,
+        body: description,
+        autoMerge: false,
+        merged: false,
+      };
       pulls.push(pull);
       return send(res, 201, pullResponse(pull));
     }
@@ -159,15 +196,34 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       pull.body = update.body;
       return send(res, 200, pullResponse(pull));
     }
+    if (method === "GET" && target.pathname.startsWith(`${repo}/pulls/`)) {
+      // Reading a pull request merges it first if auto-merge is on and its head passes, like
+      // GitHub would have done meanwhile (ADR 0008).
+      const pull = pulls.find((item) => target.pathname === `${repo}/pulls/${String(item.number)}`);
+      if (pull === undefined) return send(res, 404, { message: "Not Found" });
+      const sha = await branchHead(upstream, pull.head);
+      if (pull.autoMerge && !pull.merged && sha !== "") {
+        const verdict = await verdictOf(sha);
+        pull.merged = !verdict.broken && !verdict.incomplete;
+      }
+      return send(res, 200, {
+        ...pullResponse(pull),
+        state: pull.merged ? "closed" : "open",
+        merged: pull.merged,
+        head: { ref: pull.head, sha },
+      });
+    }
     if (method === "POST" && target.pathname === "/graphql") {
+      const { variables } = body as { variables: { id: string } };
+      const pull = pulls.find((item) => pullResponse(item).node_id === variables.id);
+      if (pull !== undefined) pull.autoMerge = true;
       return send(res, 200, { data: { enablePullRequestAutoMerge: { clientMutationId: null } } });
     }
     const checks = /^\/repos\/[^/]+\/[^/]+\/commits\/([0-9a-f]{40})\/check-runs$/.exec(
       target.pathname,
     );
     if (method === "GET" && checks?.[1] !== undefined) {
-      const broken = (await readmeAt(upstream, checks[1])).includes("BROKEN");
-      const incomplete = pulls.some((pull) => pull.body.includes("TODO"));
+      const { broken, incomplete } = await verdictOf(checks[1]);
       const id = (nextJob += 1);
       if (broken) logs.set(id, "step: check the README\nerror: README.md contains BROKEN\n");
       return send(res, 200, {

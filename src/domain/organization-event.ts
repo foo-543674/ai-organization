@@ -1,7 +1,9 @@
 import type { RoleId } from "./role-id.js";
-import type { AgentId, EscalationId, OrganizationId, TaskId } from "./ids.js";
+import type { AgentId, EscalationId, OrganizationId, PullRequestHandoffId, TaskId } from "./ids.js";
+/** `server` is the server's own watch of the tasks' pull requests (ADR 0008). */
 export type VerifiedRecorder =
   | { readonly kind: "owner" }
+  | { readonly kind: "server" }
   | { readonly kind: "agent"; readonly agentId: AgentId; readonly role: RoleId };
 
 export type RecordedBy = VerifiedRecorder | { readonly kind: "unverified" };
@@ -28,6 +30,8 @@ export type OrganizationEvent = EventFacts &
     | { readonly kind: "unclaimed-task-exists" }
     | { readonly kind: "escalation-raised"; readonly escalationId: EscalationId }
     | { readonly kind: "decision-recorded"; readonly escalationId: EscalationId }
+    /** The task's pull request is blocked by a new cause, for its executor to fix (ADR 0008). */
+    | { readonly kind: "pull-request-blocked"; readonly handoffId: PullRequestHandoffId }
   );
 
 export type EventKind = OrganizationEvent["kind"];

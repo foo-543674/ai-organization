@@ -9,7 +9,12 @@ import { claimTaskForAgent } from "../../application/claim-task.js";
 import type { TaskRepository } from "../../application/task-repository.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
 import type { EventId } from "../../domain/organization-event.js";
-import { openTask, type AbandonedTask, type UnclaimedTask } from "../../domain/task.js";
+import {
+  openTask,
+  type AbandonedTask,
+  type CompletedTask,
+  type UnclaimedTask,
+} from "../../domain/task.js";
 import type { AgentOutputTail } from "../../domain/agent-output-tail.js";
 import type { EscalationId } from "../../domain/ids.js";
 import type { EscalationQuestion } from "../../domain/escalation-question.js";
@@ -220,14 +225,93 @@ describe("sqliteTaskRepository completion", () => {
     const seen = await first.find(org, "t-1" as TaskId);
     if (seen?.state !== "claimed") throw new Error("the task should be claimed");
     const completed = { ...seen, state: "completed" as const, completedAt: done, artifact };
-    const results = [
-      await first.recordCompletion(completed),
-      await second.recordCompletion(completed),
-    ];
+    const results = [await first.recordReport(completed), await second.recordReport(completed)];
     expect(results).toEqual([
       { ok: true, value: completed },
       { ok: false, error: { kind: "already-completed" } },
     ]);
+  });
+});
+
+describe("sqliteTaskRepository with the task's pull request (ADR 0008)", () => {
+  const pullRequest = { number: 3, url: "https://github.example/octo/fixture/pull/3" };
+  const merged = new Date("2026-12-14T00:05:00Z");
+  const awaiting = async (repo: TaskRepository) => {
+    await announce(repo, task("t-1"));
+    await claimOn(repo, "t-1", alice);
+    await repo.recordPullRequest(org, "t-1" as TaskId, pullRequest, at);
+    expect((await reportOn(repo, alice)).ok).toBe(true);
+    const seen = await repo.find(org, "t-1" as TaskId);
+    if (seen?.state !== "awaiting-pull-request") throw new Error("the task should await its PR");
+    return seen;
+  };
+
+  it("keeps a task reported with its pull request open as awaiting that pull request", async () => {
+    const repo = sqliteTaskRepository(openDatabase(":memory:"));
+    expect(await awaiting(repo)).toEqual({
+      ...task("t-1"),
+      state: "awaiting-pull-request",
+      claimedBy: alice,
+      claimedAt: at,
+      reportedAt: done,
+      artifact,
+      pullRequest,
+    });
+    expect(await repo.findPullRequest(org, "t-1" as TaskId)).toEqual(pullRequest);
+  });
+
+  it("completes the awaiting task with its latest report and the pull request's outcome", async () => {
+    const repo = sqliteTaskRepository(openDatabase(":memory:"));
+    await awaiting(repo);
+    const expected: CompletedTask = {
+      ...task("t-1"),
+      state: "completed",
+      claimedBy: alice,
+      claimedAt: at,
+      completedAt: merged,
+      artifact,
+      pullRequest: { ...pullRequest, outcome: "merged" },
+    };
+    expect(await repo.recordSettlement(expected)).toEqual({ ok: true, value: expected });
+    expect(await repo.find(org, "t-1" as TaskId)).toEqual(expected);
+  });
+
+  it("lets exactly one of two connections settle the same pull request", async () => {
+    const path = tempDbPath();
+    const first = sqliteTaskRepository(openDatabase(path));
+    const second = sqliteTaskRepository(openDatabase(path));
+    const seen = await awaiting(first);
+    const settled = {
+      ...seen,
+      state: "completed" as const,
+      completedAt: merged,
+      pullRequest: { ...pullRequest, outcome: "closed" as const },
+    };
+    const results = [await first.recordSettlement(settled), await second.recordSettlement(settled)];
+    expect(results.map((result) => result.ok)).toEqual([true, false]);
+    expect(results[1]).toEqual({
+      ok: false,
+      error: { kind: "not-awaiting-pull-request", state: "completed" },
+    });
+  });
+
+  it("refuses to abandon a task awaiting its pull request", async () => {
+    const repo = sqliteTaskRepository(openDatabase(":memory:"));
+    await awaiting(repo);
+    const abandoned = await repo.recordAbandonment(
+      {
+        ...task("t-1"),
+        state: "abandoned",
+        claimedBy: alice,
+        claimedAt: at,
+        abandonedAt: merged,
+        runEnding: "ended-without-result",
+        outputTail: "" as AgentOutputTail,
+      },
+      at,
+    );
+    expect(abandoned.ok).toBe(false);
+    expect((await repo.find(org, "t-1" as TaskId))?.state).toBe("awaiting-pull-request");
   });
 });
 

@@ -1,4 +1,4 @@
-import type { AgentId, TaskId, EscalationId } from "./ids.js";
+import type { AgentId, TaskId, EscalationId, PullRequestHandoffId } from "./ids.js";
 import type { EventId } from "./organization-event.js";
 import type { RoleId } from "./role.js";
 import { ok, err, type Result } from "./result.js";
@@ -7,6 +7,7 @@ type Trigger = { readonly eventId: EventId; readonly taskId: TaskId } & (
   | { readonly kind: "unclaimed-task-exists" }
   | { readonly kind: "escalation-raised"; readonly escalationId: EscalationId }
   | { readonly kind: "decision-recorded"; readonly escalationId: EscalationId }
+  | { readonly kind: "pull-request-blocked"; readonly handoffId: PullRequestHandoffId }
 );
 export interface AgentIdentity {
   readonly role: RoleId;
@@ -35,8 +36,10 @@ export const authorizeAgentOperation = (
       : role === "executor" &&
         trigger.taskId === operation.taskId &&
         // A run started for a new task may claim it; a run resuming the task after the owner's
-        // decision continues the claim it already holds, so it may only report or escalate.
+        // decision or to fix its blocked pull request (ADR 0008) continues the claim it already
+        // holds, so it may report, escalate and publish, but not claim.
         (trigger.kind === "unclaimed-task-exists" ||
-          (trigger.kind === "decision-recorded" && operation.kind !== "claim"));
+          ((trigger.kind === "decision-recorded" || trigger.kind === "pull-request-blocked") &&
+            operation.kind !== "claim"));
   return permitted ? ok(undefined) : err({ kind: "not-permitted" });
 };

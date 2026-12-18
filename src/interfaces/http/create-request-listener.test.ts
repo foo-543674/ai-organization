@@ -18,6 +18,7 @@ import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "../../infrastructure/sqlite/open-database.js";
 import { sqliteTaskRepository } from "../../infrastructure/sqlite/sqlite-task-repository.js";
+import { sqlitePullRequestHandoffRepository } from "../../infrastructure/sqlite/sqlite-pull-request-handoff-repository.js";
 import { createOwnerListener, createAgentListener } from "./create-request-listener.js";
 import { BODY_LIMIT_BYTES } from "./read-json-body.js";
 import type {
@@ -149,6 +150,8 @@ beforeEach(async () => {
   updateRefusal = undefined;
   const deps = {
     pushHolds: sqlitePushHoldRepository(db),
+    handoffs: sqlitePullRequestHandoffRepository(db),
+    ownerWording: "ja" as const,
     contextStore: fileContextStore({
       organization: join(root, "organization"),
       owner: join(root, "owner"),

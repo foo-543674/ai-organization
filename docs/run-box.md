@@ -161,7 +161,7 @@ Task が「この仕事は止まっています」になったら、遂行役が
 
 ## 7. 遂行役にコミット・push・PR を出させる (計画の a2・a3)
 
-設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログと落ちた check run の output を読んで直す (理由が PR の題・本文にあれば、`aiorg pr --show` で今の題と本文を読み、直す箇所だけ変えた全文を `aiorg pr --update` で書く)。設定を自分で写しているなら、遂行役の起動のコマンドの `--settings` (Claude Code が既定で足す署名の行を外す) と、最上位の `ownerLanguage` (判断の要求と成果の報告を書く言語。無ければ依頼の言語) も写す (ADR 0007 決定 6・7)。`codeRepository.url` が `https://` なら、本体は 6 の clone と取り込みにも、そのたびに App の読むだけのトークン (`contents: read`) を発行して使う。だから Organization の中だけで見られる (internal・private の) リポジトリも作業先にできる (App をそのリポジトリにインストールしてあること)。トークンは本体だけが持ち、その git の環境変数にだけ渡す (ADR 0006 決定 1 の改訂、ADR 0007 決定 1)。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
+設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログと落ちた check run の output を読んで直す (理由が PR の題・本文にあれば、`aiorg pr --show` で今の題と本文を読み、直す箇所だけ変えた全文を `aiorg pr --update` で書く)。設定を自分で写しているなら、遂行役の起動のコマンドの `--settings` (Claude Code が既定で足す署名の行と、組み込みのコミット・PR の書き方の指示 (`includeGitInstructions: false`) を外す) と、最上位の `ownerLanguage` (判断の要求と成果の報告を書く言語。無ければ依頼の言語。本体が自分で書く判断の要求は、日本語か英語の決まった文言で書く) も写す (ADR 0007 決定 6・7、ADR 0008 決定 8・9)。遂行役は PR を開いたら CI を待たずに報告してよく、Task は PR の結果を待つ状態 (画面に「PR の結果を待っています」) になる。本体が `codeRepository.publish.pullRequestWatchMs` (既定 60000) ごとに PR を読み、CI が落ちたら同じ遂行役を再開し、マージか閉じられたら Task を完了にする (ADR 0008)。`codeRepository.url` が `https://` なら、本体は 6 の clone と取り込みにも、そのたびに App の読むだけのトークン (`contents: read`) を発行して使う。だから Organization の中だけで見られる (internal・private の) リポジトリも作業先にできる (App をそのリポジトリにインストールしてあること)。トークンは本体だけが持ち、その git の環境変数にだけ渡す (ADR 0006 決定 1 の改訂、ADR 0007 決定 1)。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
 
 箱の compose は、`AIORG_BOX_GITHUB_APP_KEY` のファイルを `/run/secrets/github_app_key` (設定の `privateKeyFile` の既定) に、`AIORG_BOX_BUSINESS_TERMS` のファイルを `/etc/aiorg/business-terms` に読み取りだけで渡す。箱は起動のたびに、この 2 つ (と、設定が別の場所を名指すならその鍵と一覧) が、本体から見て通常のファイルで、グループと他のユーザーが読めず、エージェントのユーザーの持ち物でないことと、エージェントのユーザーが読めないことを点検し、外れたら起動しない。設定に `publish` が無いときも、語の検査を外したときも点検する (`box logs box` の `Agent isolation check failed` に `github app key` か `business-term list` と原因が出る。中身は出ない)。直すときは、ホストのファイルを `chmod 600` にしてから `box up -d --force-recreate` で作り直す。ファイルが無いときは点検を通り、push と PR の時に断られる。
 
@@ -216,14 +216,15 @@ NOTE: 未検証。コミット・push・PR の段 (下の 4〜8) は、本物の
 
    `agent isolation check: ok` が出れば、鍵と一覧がエージェントのユーザーから読めないことを点検が確かめている。外した Organization では `business-term check is off` の行も出る
 
-4. 小さな依頼を出す。遂行役は CI を待つので、完了まで数分〜数十分かかる (起動の上限は 60 分)
+4. 小さな依頼を出す。遂行役は PR を開いたら報告し、Task は PR がマージされるか閉じられるまで「PR の結果を待っています」になる (ADR 0008)
 
    ```sh
    curl -s -H "authorization: Bearer $KEY" -H 'content-type: application/json' -d '{"text":"README の誤字を直して PR を出して"}' http://127.0.0.1:8787/api/requests
    ```
 
 5. 次を見る
-   - 画面の成果に、PR の URL、CI の最後の状態 (`success` か、3 回直しても落ちた `failure`)、変更の要約が出る
+   - 画面の Task に PR へのリンクと、遂行役の報告 (PR の URL、見た CI の状態、変更の要約) が出る。報告の後に CI が落ちると、見張りの間 (既定 60 秒) の内に「最後の止まり: 遂行役に直しを頼みました (そのとき通っていなかった検査: ...)」が出て、同じ遂行役が直して報告し直す。同じ原因で 3 回直せなければ、画面の「判断の要求」に問いが出る
+   - PR がマージされると (ai-organization では自動マージ)、Task が「完了しました (PR #N をマージしました)」になる。NOTE: 未検証 (ADR 0008「引き受けること」)。ならなければ `box logs box` の `pull request not read` の行を判断依頼に書く
    - GitHub の PR が `aiorg/<Task の id>` のブランチから出ていて、コミットの作者が App の bot で、コミットメッセージと PR の形が作業先の規則 (ai-organization なら `.agents/rules/writing.md` のコミット規約) に合っている。ai-organization では、規則に従って自動マージが予約されている
    - ai-organization への PR では、受け入れの判定 (`aiorg/acceptance`) が台帳のスナップショットの無いことで落ちたままになる。箱の外のレビュー主体 (ホストの AI) がレビューしてスナップショットを出すまでマージされない (ADR 0007「引き受けること」。引き取り方は `docs/review-contract.md`「箱の遂行役の変更のレビュー」)
    - `box logs box` にトークンの値が出ていない。遂行役の成果・PR の本文に、業務の語と箱の秘密が出ていない

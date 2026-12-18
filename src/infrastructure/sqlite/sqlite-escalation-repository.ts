@@ -18,7 +18,7 @@ import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../domain
 import type { NewEventOf } from "../../domain/organization-event.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import { inTransaction } from "./in-transaction.js";
-import { readTaskRow } from "./sqlite-task-repository.js";
+import { readTaskRow, SELECT_TASKS } from "./sqlite-task-repository.js";
 
 const toEscalation = (row: Record<string, unknown>): Escalation => {
   const {
@@ -82,7 +82,7 @@ export const sqliteEscalationRepository = (db: DatabaseSync): EscalationReposito
     `UPDATE escalations SET judgment = ?, reason = ?, decided_at = ?
      WHERE organization_id = ? AND id = ? AND task_id = ? AND decided_at IS NULL`,
   );
-  const findTask = db.prepare("SELECT * FROM tasks WHERE organization_id = ? AND id = ?");
+  const findTask = db.prepare(`${SELECT_TASKS} WHERE tasks.organization_id = ? AND tasks.id = ?`);
   const find = db.prepare("SELECT * FROM escalations WHERE organization_id = ? AND id = ?");
   const list = db.prepare(
     "SELECT * FROM escalations WHERE organization_id = ? ORDER BY raised_at, rowid",

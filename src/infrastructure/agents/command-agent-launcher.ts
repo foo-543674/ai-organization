@@ -199,7 +199,11 @@ const environmentFor = (
   env["AIORG_AGENT_ID"] = assignment.agentId;
   env["AIORG_EVENT_ID"] = assignment.event.id;
   env["AIORG_TASK_ID"] = assignment.event.taskId;
-  if (assignment.kind !== "unclaimed-task-exists") {
+  // A run fixing a blocked pull request has no question of its own (ADR 0008).
+  if (
+    assignment.event.kind === "escalation-raised" ||
+    assignment.event.kind === "decision-recorded"
+  ) {
     env["AIORG_ESCALATION_ID"] = assignment.event.escalationId;
   }
   return worktree === undefined ? env : { ...env, ...agentGitEnvironment(worktree) };
@@ -300,10 +304,15 @@ export const commandAgentLauncher = (
     });
   };
 
-  /** Only an executor working on its task (a new one or a resumed one) edits the code. */
+  /**
+   * Only an executor working on its task (a new one, a resumed one, or one fixing its pull
+   * request) edits the code.
+   */
   const writesCode = (assignment: AgentAssignment): boolean =>
     assignment.role === "executor" &&
-    (assignment.kind === "unclaimed-task-exists" || assignment.kind === "task-resumed");
+    (assignment.kind === "unclaimed-task-exists" ||
+      assignment.kind === "task-resumed" ||
+      assignment.kind === "pull-request-blocked");
 
   const run = async (assignment: AgentAssignment): Promise<AgentRunOutcome> => {
     const agent = options.agents[assignment.role];
@@ -326,7 +335,9 @@ export const commandAgentLauncher = (
       const trigger =
         event.kind === "unclaimed-task-exists"
           ? { ...facts, kind: event.kind }
-          : { ...facts, kind: event.kind, escalationId: event.escalationId };
+          : event.kind === "pull-request-blocked"
+            ? { ...facts, kind: event.kind, handoffId: event.handoffId }
+            : { ...facts, kind: event.kind, escalationId: event.escalationId };
       identities.set(user.uid, { agentId, role, trigger });
       if (worktree !== undefined)
         readers.set(agentId, {

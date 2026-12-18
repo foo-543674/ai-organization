@@ -14,6 +14,7 @@ import { openTask } from "../../domain/task.js";
 import { migrations } from "./migrations.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteEventLog } from "./sqlite-event-log.js";
+import { sqlitePullRequestHandoffRepository } from "./sqlite-pull-request-handoff-repository.js";
 import { sqliteTaskRepository } from "./sqlite-task-repository.js";
 
 const org = "org" as OrganizationId;
@@ -51,7 +52,9 @@ const tempDbPath = (): string => {
 describe("sqliteEventLog", () => {
   it("excludes unverified recorders from new task announcements", () => {
     type Announcement = Parameters<TaskRepository["open"]>[1];
-    expectTypeOf<Announcement["recordedBy"]["kind"]>().toEqualTypeOf<"owner" | "agent">();
+    expectTypeOf<Announcement["recordedBy"]["kind"]>().toEqualTypeOf<
+      "owner" | "server" | "agent"
+    >();
   });
 
   it("hands out events oldest first, each once, then nothing", async () => {
@@ -101,6 +104,7 @@ describe("dispatchEvents with the SQLite event table", () => {
       events: sqliteEventLog(db),
       tasks,
       escalations: sqliteEscalationRepository(db),
+      handoffs: sqlitePullRequestHandoffRepository(db),
       agents: {
         launch: (assignment) => {
           launched.push(assignment);
@@ -201,6 +205,34 @@ describe("migrations", () => {
       recordedBy: { kind: "unverified" },
     });
     expect(await events.takeNextUndispatched(at)).toBeUndefined();
+    db.close();
+  });
+
+  it("keeps events and their recorders across the migration that added pull request hand-offs", async () => {
+    const path = tempDbPath();
+    const old = new DatabaseSync(path);
+    const before = migrations.length - 1;
+    old.exec("CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT");
+    old.exec(migrations.slice(0, before).join("\n"));
+    old.exec(`INSERT INTO schema_version VALUES (${String(before)})`);
+    old.exec(`INSERT INTO tasks (id,organization_id,request,created_at) VALUES ('t-1','org','first',1),('t-2','org','second',2);
+    INSERT INTO events (id,organization_id,kind,task_id,occurred_at,dispatched_at,recorded_by_kind)
+      VALUES ('e-1','org','unclaimed-task-exists','t-1',1,0,'owner'),
+             ('e-2','org','unclaimed-task-exists','t-2',2,NULL,'owner')`);
+    old.close();
+    const db = openDatabase(path);
+    const events = sqliteEventLog(db);
+    expect(await events.takeNextUndispatched(at)).toMatchObject({
+      id: "e-2",
+      taskId: "t-2",
+      recordedBy: { kind: "owner" },
+    });
+    expect(await events.takeNextUndispatched(at)).toBeUndefined();
+    const tasks = await sqliteTaskRepository(db).list(org);
+    expect(tasks.map((task) => [task.id, task.state])).toEqual([
+      ["t-1", "unclaimed"],
+      ["t-2", "unclaimed"],
+    ]);
     db.close();
   });
 

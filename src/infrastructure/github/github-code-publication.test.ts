@@ -68,6 +68,9 @@ const fakeGitHub = () => {
     },
     // Publication never clones or fetches; worktrees ask for read tokens (see main.ts).
     issueReadToken: () => Promise.reject(new Error("publication must not ask for a read token")),
+    // The watch reads pull requests on its own (github-pull-request-reading.ts).
+    issueWatchToken: () => Promise.reject(new Error("publication must not ask for a watch token")),
+    pullRequestState: () => Promise.reject(new Error("publication must not read the state")),
     findOpenPullRequest: (_token, branch) => {
       const found = state.pulls.find((pull) => pull.head === branch);
       if (found === undefined || !state.listWithoutText) return Promise.resolve(ok(found));
