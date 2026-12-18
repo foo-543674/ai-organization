@@ -9,13 +9,18 @@ import type { RequestText } from "../../domain/request-text.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
   abandonTask,
-  completeTask,
+  reportTask,
+  settlePullRequest,
   type AbandonedTask,
   type AbandonmentRefused,
+  type AwaitingPullRequestTask,
   type ClaimedTask,
   type CompletedTask,
   type CompletionRefused,
+  type PullRequestOutcome,
+  type PullRequestRef,
   type RunEnding,
+  type SettlementRefused,
   type Task,
   type TaskAlreadyClaimed,
   type UnclaimedTask,
@@ -34,7 +39,22 @@ interface TaskRow {
   readonly abandoned_at: number | null;
   readonly run_ending: string | null;
   readonly output_tail: string | null;
+  readonly reported_at: number | null;
+  readonly reported_artifact: string | null;
+  readonly pull_request_outcome: string | null;
+  readonly pull_request_number: number | null;
+  readonly pull_request_url: string | null;
 }
+
+/**
+ * Selects tasks with the pull request recorded for each (ADR 0008). Every reader of task rows
+ * uses it, so `readTaskRow` always sees the pull request columns.
+ */
+export const SELECT_TASKS = `SELECT tasks.*, task_pull_requests.number AS pull_request_number,
+         task_pull_requests.url AS pull_request_url
+  FROM tasks LEFT JOIN task_pull_requests
+    ON task_pull_requests.task_id = tasks.id
+   AND task_pull_requests.organization_id = tasks.organization_id`;
 
 const RUN_ENDINGS: readonly RunEnding[] = [
   "ended-without-result",
@@ -42,6 +62,8 @@ const RUN_ENDINGS: readonly RunEnding[] = [
   "timed-out",
   "not-started",
 ];
+
+const OUTCOMES: readonly PullRequestOutcome[] = ["merged", "closed"];
 
 const isNullOr = (value: unknown, type: "string" | "number"): boolean =>
   value === null || typeof value === type;
@@ -57,7 +79,17 @@ const isTaskRow = (row: Record<string, unknown>): row is Record<string, unknown>
   isNullOr(row["artifact"], "string") &&
   isNullOr(row["abandoned_at"], "number") &&
   isNullOr(row["run_ending"], "string") &&
-  isNullOr(row["output_tail"], "string");
+  isNullOr(row["output_tail"], "string") &&
+  isNullOr(row["reported_at"], "number") &&
+  isNullOr(row["reported_artifact"], "string") &&
+  isNullOr(row["pull_request_outcome"], "string") &&
+  isNullOr(row["pull_request_number"], "number") &&
+  isNullOr(row["pull_request_url"], "string");
+
+const pullRequestOf = (row: TaskRow): PullRequestRef | undefined =>
+  row.pull_request_number === null || row.pull_request_url === null
+    ? undefined
+    : { number: row.pull_request_number, url: row.pull_request_url };
 
 // Rows were validated by the domain before they were written, so they are re-branded here.
 const toTask = (row: TaskRow): Task => {
@@ -84,14 +116,31 @@ const toTask = (row: TaskRow): Task => {
       outputTail: row.output_tail as AgentOutputTail,
     };
   }
-  return row.completed_at !== null && row.artifact !== null
-    ? {
-        ...claimed,
-        state: "completed",
-        completedAt: new Date(row.completed_at),
-        artifact: row.artifact as ArtifactText,
-      }
-    : { ...claimed, state: "claimed" };
+  const pullRequest = pullRequestOf(row);
+  if (row.completed_at !== null && row.artifact !== null) {
+    const completed: CompletedTask = {
+      ...claimed,
+      state: "completed",
+      completedAt: new Date(row.completed_at),
+      artifact: row.artifact as ArtifactText,
+    };
+    if (row.pull_request_outcome === null) return completed;
+    const outcome = OUTCOMES.find((value) => value === row.pull_request_outcome);
+    if (outcome === undefined || pullRequest === undefined)
+      throw new Error("tasks row has an unexpected pull request outcome");
+    return { ...completed, pullRequest: { ...pullRequest, outcome } };
+  }
+  if (row.reported_at !== null && row.reported_artifact !== null) {
+    if (pullRequest === undefined) throw new Error("a task awaits a pull request it has not");
+    return {
+      ...claimed,
+      state: "awaiting-pull-request",
+      reportedAt: new Date(row.reported_at),
+      artifact: row.reported_artifact as ArtifactText,
+      pullRequest,
+    };
+  }
+  return { ...claimed, state: "claimed" };
 };
 
 export const readTaskRow = (row: Record<string, unknown> | undefined): Task | undefined => {
@@ -125,12 +174,22 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
   const complete = db.prepare(
     "UPDATE tasks SET completed_at = ?, artifact = ? " +
       "WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NULL " +
+      "AND abandoned_at IS NULL AND reported_at IS NULL",
+  );
+  const reportAwaiting = db.prepare(
+    "UPDATE tasks SET reported_at = ?, reported_artifact = ? " +
+      "WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NULL " +
       "AND abandoned_at IS NULL",
+  );
+  const settle = db.prepare(
+    "UPDATE tasks SET completed_at = ?, artifact = reported_artifact, pull_request_outcome = ? " +
+      "WHERE id = ? AND organization_id = ? AND reported_at IS NOT NULL " +
+      "AND completed_at IS NULL AND abandoned_at IS NULL",
   );
   const abandon = db.prepare(
     `UPDATE tasks SET abandoned_at = ?, run_ending = ?, output_tail = ?
      WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NULL
-       AND abandoned_at IS NULL
+       AND abandoned_at IS NULL AND reported_at IS NULL
        AND NOT EXISTS (SELECT 1 FROM escalations
                        WHERE escalations.organization_id = tasks.organization_id
                          AND escalations.task_id = tasks.id
@@ -141,9 +200,18 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
     `SELECT 1 FROM escalations
      WHERE organization_id = ? AND task_id = ? AND raised_by = ? AND raised_at >= ?`,
   );
-  const findById = db.prepare("SELECT * FROM tasks WHERE organization_id = ? AND id = ?");
+  const recordPullRequest = db.prepare(
+    `INSERT INTO task_pull_requests (task_id, organization_id, number, url, recorded_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (task_id) DO UPDATE SET number = excluded.number, url = excluded.url,
+                                         recorded_at = excluded.recorded_at`,
+  );
+  const findPullRequest = db.prepare(
+    "SELECT number, url FROM task_pull_requests WHERE organization_id = ? AND task_id = ?",
+  );
+  const findById = db.prepare(`${SELECT_TASKS} WHERE tasks.organization_id = ? AND tasks.id = ?`);
   const listByOrganization = db.prepare(
-    "SELECT * FROM tasks WHERE organization_id = ? ORDER BY created_at, id",
+    `${SELECT_TASKS} WHERE tasks.organization_id = ? ORDER BY tasks.created_at, tasks.id`,
   );
   const findTask = (organizationId: string, taskId: string): Task | undefined =>
     readTaskRow(findById.get(organizationId, taskId));
@@ -182,20 +250,59 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
       return Promise.resolve(err({ kind: "already-claimed", claimedBy: winner.claimedBy }));
     },
 
-    recordCompletion: (task: CompletedTask): Promise<Result<CompletedTask, CompletionRefused>> => {
-      const { changes } = complete.run(
-        task.completedAt.getTime(),
-        task.artifact,
-        task.id,
-        task.organizationId,
-        task.claimedBy,
-      );
+    recordReport: <T extends CompletedTask | AwaitingPullRequestTask>(
+      task: T,
+    ): Promise<Result<T, CompletionRefused>> => {
+      const { changes } =
+        task.state === "completed"
+          ? complete.run(
+              task.completedAt.getTime(),
+              task.artifact,
+              task.id,
+              task.organizationId,
+              task.claimedBy,
+            )
+          : reportAwaiting.run(
+              task.reportedAt.getTime(),
+              task.artifact,
+              task.id,
+              task.organizationId,
+              task.claimedBy,
+            );
       if (Number(changes) === 1) return Promise.resolve(ok(task));
       // The task changed in the meantime: let the domain rule explain why on the current state.
       const current = findTask(task.organizationId, task.id);
-      if (current === undefined) throw new Error("a completed task disappeared from storage");
-      const refusal = completeTask(current, task.claimedBy, task.artifact, task.completedAt);
-      if (refusal.ok) throw new Error("a completion failed to persist, but the rule allows it");
+      if (current === undefined) throw new Error("a reported task disappeared from storage");
+      const at = task.state === "completed" ? task.completedAt : task.reportedAt;
+      const refusal = reportTask(
+        current,
+        task.claimedBy,
+        task.artifact,
+        at,
+        task.state === "completed" ? undefined : task.pullRequest,
+      );
+      if (refusal.ok) throw new Error("a report failed to persist, but the rule allows it");
+      return Promise.resolve(refusal);
+    },
+
+    recordSettlement: (task: CompletedTask): Promise<Result<CompletedTask, SettlementRefused>> => {
+      if (task.pullRequest === undefined)
+        throw new Error("a settlement needs the pull request's outcome");
+      const { changes } = settle.run(
+        task.completedAt.getTime(),
+        task.pullRequest.outcome,
+        task.id,
+        task.organizationId,
+      );
+      if (Number(changes) === 1) {
+        const stored = findTask(task.organizationId, task.id);
+        if (stored?.state !== "completed") throw new Error("a settled task did not complete");
+        return Promise.resolve(ok(stored));
+      }
+      const current = findTask(task.organizationId, task.id);
+      if (current === undefined) throw new Error("a settled task disappeared from storage");
+      const refusal = settlePullRequest(current, task.pullRequest.outcome, task.completedAt);
+      if (refusal.ok) throw new Error("a settlement failed to persist, but the rule allows it");
       return Promise.resolve(refusal);
     },
 
@@ -236,5 +343,33 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
           .map((row) => readTaskRow(row))
           .filter((task): task is Task => task !== undefined),
       ),
+
+    recordPullRequest: (
+      organizationId: OrganizationId,
+      taskId: TaskId,
+      pullRequest: PullRequestRef,
+      at: Date,
+    ): Promise<void> =>
+      runAsPromise(() => {
+        recordPullRequest.run(
+          taskId,
+          organizationId,
+          pullRequest.number,
+          pullRequest.url,
+          at.getTime(),
+        );
+      }),
+
+    findPullRequest: (
+      organizationId: OrganizationId,
+      taskId: TaskId,
+    ): Promise<PullRequestRef | undefined> => {
+      const row = findPullRequest.get(organizationId, taskId);
+      if (row === undefined) return Promise.resolve(undefined);
+      const { number, url } = row;
+      if (typeof number !== "number" || typeof url !== "string")
+        throw new Error("task_pull_requests row has an unexpected shape");
+      return Promise.resolve({ number, url });
+    },
   };
 };

@@ -13,6 +13,8 @@ events:
     description: まだ誰も引き受けていない Task がある
   - id: decision-recorded
     description: Decision (判断と理由) が記録された
+  - id: pull-request-blocked
+    description: PR の結果を待つ Task の PR が、マージできない新しい原因で止まった
 
 roles:
   - id: front-desk
@@ -49,6 +51,8 @@ roles:
       - 自分を起動した Task を、まだ誰も引き受けていなければ引き受ける (aiorg claim)
       - 自分が引き受けて、まだ終えていない Task についてだけ、Escalation を出し (aiorg escalate)、成果を報告する (aiorg report)
       - 自分が出した Escalation がすべて答えられたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
+      # PR は、マージされるか閉じられるまで、出した Agent が持つ (ADR 0008)
+      - 自分が出した PR が止まって再開されたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
       - Context を読む (書かない)
       # 作業ツリーは起動の間だけ貸し出される (architecture.md「Task の作業ツリー」、ADR 0006)
       - 起動された Task の作業ツリーのファイルを変え、変更を git status・git diff で見る (コミット・push・テストの実行はしない)
@@ -58,10 +62,12 @@ roles:
       - 組織とオーナーのコンテキスト
       - Organization のコードのリポジトリ (起動された Task の作業ツリー)
     # decision-recorded では新しい Agent を起動しない。その Task を引き受けた Agent が再開する
-    # (architecture.md「判断を待つ Task の再開」、ADR 0005)
+    # (architecture.md「判断を待つ Task の再開」、ADR 0005)。pull-request-blocked も同じく、
+    # その PR を出した Agent が再開する (architecture.md「PR の結果を待つ Task」、ADR 0008)
     starts_when:
       - unclaimed-task-exists
       - decision-recorded
+      - pull-request-blocked
     judgment_criteria:
       undecided: 自分で判断するか Escalation にするかの基準は、コンテキストの更新で育てる
     metrics:

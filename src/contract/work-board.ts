@@ -38,6 +38,39 @@ export const workBoardTask = z.discriminatedUnion("state", [
     claimedAt: z.iso.datetime(),
     completedAt: z.iso.datetime(),
     artifact: z.string(),
+    /** The task's pull request, when the task finished with it (ADR 0008). */
+    pullRequest: z
+      .object({
+        number: z.int().positive(),
+        url: z.string(),
+        outcome: z.enum(["merged", "closed"]),
+      })
+      .optional(),
+  }),
+  z.object({
+    id: z.string(),
+    request: z.string(),
+    /** Reported, while the task's pull request is open (ADR 0008). */
+    state: z.literal("awaiting-pull-request"),
+    claimedBy: z.string(),
+    createdAt: z.iso.datetime(),
+    claimedAt: z.iso.datetime(),
+    reportedAt: z.iso.datetime(),
+    /** The latest artifact the agent reported. */
+    artifact: z.string(),
+    pullRequest: z.object({ number: z.int().positive(), url: z.string() }),
+    /**
+     * What the server's watch last handed back for the pull request. It stays until the next hand-off
+     * or the end of the task, so the executor may have fixed it since.
+     */
+    blocker: z
+      .object({
+        checks: z.array(z.string()),
+        handedAt: z.iso.datetime(),
+        /** Whether the owner was asked instead of the executor (the same cause failed again). */
+        askedOwner: z.boolean(),
+      })
+      .optional(),
   }),
   z.object({
     id: z.string(),

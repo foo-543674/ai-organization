@@ -239,6 +239,7 @@ const start = async (identity: boolean) => {
           businessTermsFile: termsPath,
           checksWaitMs: 20_000,
           checksPollMs: 200,
+          pullRequestWatchMs: 300,
         },
       },
       dispatchIntervalMs: 100,

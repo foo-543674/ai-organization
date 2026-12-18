@@ -4,7 +4,14 @@ import type { AgentIdIssuer } from "../../application/agent-launcher.js";
 import type { EscalationIdIssuer } from "../../application/escalation-repository.js";
 import type { EventIdIssuer } from "../../application/event-log.js";
 import type { TaskIdIssuer } from "../../application/task-repository.js";
-import type { AgentId, ContextAdditionId, EscalationId, TaskId } from "../../domain/ids.js";
+import type { PullRequestHandoffIdIssuer } from "../../application/pull-request-handoff-repository.js";
+import type {
+  AgentId,
+  ContextAdditionId,
+  EscalationId,
+  PullRequestHandoffId,
+  TaskId,
+} from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 
 /** Issues random UUIDs, which satisfy the TaskId format. */
@@ -24,4 +31,8 @@ export const randomEscalationIdIssuer: EscalationIdIssuer = {
 
 export const randomContextAdditionIdIssuer: ContextAdditionIdIssuer = {
   issue: () => randomUUID() as ContextAdditionId,
+};
+
+export const randomPullRequestHandoffIdIssuer: PullRequestHandoffIdIssuer = {
+  issue: () => randomUUID() as PullRequestHandoffId,
 };

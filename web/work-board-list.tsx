@@ -1,6 +1,7 @@
 import type { WorkBoardTask } from "../src/contract/work-board";
 
 type AbandonedTask = Extract<WorkBoardTask, { state: "abandoned" }>;
+type AwaitingTask = Extract<WorkBoardTask, { state: "awaiting-pull-request" }>;
 
 const RUN_ENDINGS: Readonly<Record<AbandonedTask["runEnding"], string>> = {
   "ended-without-result": "成果の報告も判断の要求もせずに終わりました",
@@ -15,12 +16,25 @@ const describeAssignee = (task: WorkBoardTask): string => {
       return "まだ誰も引き受けていません";
     case "claimed":
       return `${task.claimedBy} が進めています`;
+    case "awaiting-pull-request":
+      return `${task.claimedBy} が報告し、PR の結果を待っています`;
     case "completed":
-      return `${task.claimedBy} が完了しました`;
+      return task.pullRequest === undefined
+        ? `${task.claimedBy} が完了しました`
+        : `${task.claimedBy} が完了しました (PR #${String(task.pullRequest.number)} ${task.pullRequest.outcome === "merged" ? "をマージしました" : "は閉じられました"})`;
     case "abandoned":
       return `${task.claimedBy} が${RUN_ENDINGS[task.runEnding]}。この仕事は止まっています (続けるにはもう一度依頼してください)`;
   }
 };
+
+const describeBlocker = (blocker: NonNullable<AwaitingTask["blocker"]>): string =>
+  `最後の止まり: ${blocker.askedOwner ? "同じ原因で直せなかったので、判断を求めました" : "遂行役に直しを頼みました"} (そのとき通っていなかった検査: ${blocker.checks.join(", ")})`;
+
+const PullRequestLink = ({ number, url }: { readonly number: number; readonly url: string }) => (
+  <a href={url} target="_blank" rel="noreferrer">
+    PR #{number}
+  </a>
+);
 
 /** Shows who is working on what. Pure presentation: state comes in through props. */
 export const WorkBoardList = ({ tasks }: { readonly tasks: readonly WorkBoardTask[] }) =>
@@ -31,8 +45,16 @@ export const WorkBoardList = ({ tasks }: { readonly tasks: readonly WorkBoardTas
       {tasks.map((task) => (
         <li key={task.id}>
           <span>{task.request}</span> — <span>{describeAssignee(task)}</span>
+          {task.state === "awaiting-pull-request" && (
+            <section aria-label="PR">
+              <PullRequestLink {...task.pullRequest} />
+              {task.blocker !== undefined && <p>{describeBlocker(task.blocker)}</p>}
+              <pre>{task.artifact}</pre>
+            </section>
+          )}
           {task.state === "completed" && (
             <section aria-label="成果">
+              {task.pullRequest !== undefined && <PullRequestLink {...task.pullRequest} />}
               <pre>{task.artifact}</pre>
             </section>
           )}

@@ -281,6 +281,47 @@ describe("App", () => {
     expect(screen.getByText("集めた資料の一覧")).toBeDefined();
   });
 
+  it("shows a task awaiting its pull request with the link, the blocker and the latest report", async () => {
+    const awaiting: WorkBoardTask = {
+      ...claimed,
+      state: "awaiting-pull-request",
+      reportedAt: "2026-12-14T00:02:00.000Z",
+      artifact: "README を直した",
+      pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
+      blocker: {
+        checks: ["gates", "lint"],
+        handedAt: "2026-12-14T00:03:00.000Z",
+        askedOwner: false,
+      },
+    };
+    render(<App api={fakeApi([awaiting]).api} />);
+    expect(await screen.findByText("agent-a が報告し、PR の結果を待っています")).toBeDefined();
+    expect(screen.getByRole("link", { name: "PR #7" }).getAttribute("href")).toBe(
+      "https://github.example/octo/fixture/pull/7",
+    );
+    expect(
+      screen.getByText(
+        "最後の止まり: 遂行役に直しを頼みました (そのとき通っていなかった検査: gates, lint)",
+      ),
+    ).toBeDefined();
+    expect(screen.getByText("README を直した")).toBeDefined();
+  });
+
+  it("shows a task completed by its merged pull request", async () => {
+    const completed: WorkBoardTask = {
+      ...claimed,
+      state: "completed",
+      completedAt: "2026-12-14T00:04:00.000Z",
+      artifact: "README を直した",
+      pullRequest: { number: 7, url: "https://github.example/pull/7", outcome: "merged" },
+    };
+    render(<App api={fakeApi([completed]).api} />);
+    expect(
+      await screen.findByText("agent-a が完了しました (PR #7 をマージしました)"),
+    ).toBeDefined();
+    expect(screen.getByRole("link", { name: "PR #7" })).toBeDefined();
+  });
+
   it("shows an abandoned task with how its agent's run ended and the end of its output", async () => {
     const abandoned: WorkBoardTask = {
       ...claimed,

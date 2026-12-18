@@ -35,12 +35,20 @@ agentSuite("publishing a task's code", () => {
     });
     expect(response.status).toBe(201);
     const { taskId } = submitRequestResponse.parse(await response.json());
+    // Reported with its pull request open and without auto-merge, so the task waits on it (ADR 0008).
     const task = await waitFor(async () => {
       const found = (await fetchBoard()).find((item) => item.id === taskId);
-      return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
+      return found?.state === "awaiting-pull-request" ||
+        found?.state === "completed" ||
+        found?.state === "abandoned"
+        ? found
+        : undefined;
     }, 90_000);
-    expect(task.state).toBe("completed");
-    const artifact = task.state === "completed" ? task.artifact : "";
+    expect(task.state).toBe("awaiting-pull-request");
+    const artifact = task.state === "awaiting-pull-request" ? task.artifact : "";
+    if (task.state === "awaiting-pull-request") {
+      expect(task.pullRequest).toEqual({ number: 1, url: `${github?.url ?? ""}/pull/1` });
+    }
 
     // The push with the business term was refused, naming the place but not the term.
     expect(artifact).toContain("aiorg: refused (content-refused)");
@@ -103,6 +111,38 @@ agentSuite("publishing a task's code", () => {
     expect(issued.length).toBeGreaterThan(0);
     expect(issued[0]?.body).toMatchObject({ repositories: ["fixture"] });
   }, 120_000);
+
+  it("resumes the executor on its failed pull request and completes the task once it is merged (ADR 0008)", async () => {
+    const response = await ownerFetch(`${baseUrl}/api/requests`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "lifecycle-probe: README を変えて" }),
+    });
+    expect(response.status).toBe(201);
+    const { taskId } = submitRequestResponse.parse(await response.json());
+    // Reported with CI about to fail → the watch sees the failure and resumes the same agent →
+    // it fixes and pushes → the checks pass → auto-merge merges → the task completes.
+    const task = await waitFor(async () => {
+      const found = (await fetchBoard()).find((item) => item.id === taskId);
+      return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
+    }, 120_000);
+    expect(task.state).toBe("completed");
+    if (task.state !== "completed") return;
+    expect(task.pullRequest?.outcome).toBe("merged");
+    const number = task.pullRequest?.number ?? 0;
+    expect(task.pullRequest?.url).toBe(`${github?.url ?? ""}/pull/${String(number)}`);
+    // The result is the resumed run's report, made by the agent that claimed the task, told
+    // which check failed.
+    expect(task.artifact).toContain(`resumed by ${task.claimedBy} on: gates`);
+    expect(task.artifact).toMatch(/pushed [0-9a-f]{40} to aiorg\//);
+
+    const branch = `aiorg/${taskId}`;
+    expect((await git("show", `${branch}:README.md`)).output).toBe("# fixture\nfixed\n");
+    const requests = github?.requests ?? [];
+    const pullPath = `/repos/${FAKE_REPOSITORY}/pulls/${String(number)}`;
+    expect(requests.some((r) => r.method === "GET" && r.path === pullPath)).toBe(true);
+    expect(requests.some((r) => r.path === "/graphql")).toBe(true);
+  }, 180_000);
 });
 
 // A workflow on a branch of the repository can read the Organization's secrets, so a push whose

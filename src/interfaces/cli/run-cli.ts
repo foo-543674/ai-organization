@@ -294,7 +294,9 @@ const parseCommand = (deps: CliDeps): Parsed => {
 const describeTask = (task: WorkBoardTask): string =>
   task.state === "unclaimed"
     ? `${task.id} unclaimed`
-    : `${task.id} ${task.state} by ${task.claimedBy}`;
+    : task.state === "awaiting-pull-request"
+      ? `${task.id} awaiting-pull-request by ${task.claimedBy}: waits for pull request #${String(task.pullRequest.number)} ${task.pullRequest.url}`
+      : `${task.id} ${task.state} by ${task.claimedBy}`;
 
 /**
  * Prefix every line of external text so the agent reads it as quoted data.

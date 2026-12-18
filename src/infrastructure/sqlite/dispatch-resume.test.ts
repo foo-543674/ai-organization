@@ -14,6 +14,7 @@ import { openTask, type AbandonedTask } from "../../domain/task.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./sqlite-event-log.js";
+import { sqlitePullRequestHandoffRepository } from "./sqlite-pull-request-handoff-repository.js";
 import { sqlitePushHoldRepository } from "./sqlite-push-hold-repository.js";
 import { err } from "../../domain/result.js";
 
@@ -37,7 +38,9 @@ const identityOf = (assignment: AgentAssignment): AgentIdentity => {
     trigger:
       event.kind === "unclaimed-task-exists"
         ? { ...facts, kind: event.kind }
-        : { ...facts, kind: event.kind, escalationId: event.escalationId },
+        : event.kind === "pull-request-blocked"
+          ? { ...facts, kind: event.kind, handoffId: event.handoffId }
+          : { ...facts, kind: event.kind, escalationId: event.escalationId },
   };
 };
 
@@ -50,6 +53,8 @@ const setup = async () => {
   const deps = {
     tasks: sqliteTaskRepository(db),
     escalations: sqliteEscalationRepository(db),
+    handoffs: sqlitePullRequestHandoffRepository(db),
+    ownerWording: "ja" as const,
     clock,
     escalationIds: { issue: () => next("q") as EscalationId },
     eventIds: { issue: () => next("e") as EventId },

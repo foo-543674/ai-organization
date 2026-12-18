@@ -7,7 +7,13 @@ import type { AgentAssignment } from "../../src/application/agent-launcher.js";
 import type { DecisionJudgment } from "../../src/domain/decision-judgment.js";
 import type { DecisionReason } from "../../src/domain/decision-reason.js";
 import type { EscalationQuestion } from "../../src/domain/escalation-question.js";
-import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../src/domain/ids.js";
+import type {
+  AgentId,
+  EscalationId,
+  OrganizationId,
+  PullRequestHandoffId,
+  TaskId,
+} from "../../src/domain/ids.js";
 import type { EventId } from "../../src/domain/organization-event.js";
 import type { RequestText } from "../../src/domain/request-text.js";
 import { describeAssignment } from "../../src/infrastructure/agents/describe-assignment.js";
@@ -121,6 +127,27 @@ describe("fake executor resuming a task after the owner's decisions", () => {
     const { status, calls } = await runExecutor(input, { AIORG_ESCALATION_ID: escalationId });
     expect(status).toBe(1);
     expect(calls).toEqual([]);
+  });
+
+  it("reports without claiming when resumed on its blocked pull request (ADR 0008)", async () => {
+    const blocked: AgentAssignment = {
+      ...base,
+      role: "executor",
+      kind: "pull-request-blocked",
+      event: {
+        ...event,
+        kind: "pull-request-blocked",
+        handoffId: "handoff" as PullRequestHandoffId,
+      },
+      blocker: { kind: "checks-failed", checks: ["gates"] },
+      pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
+    };
+    const input = describeAssignment(blocked, "D-1", places, dir);
+    const { status, stderr, calls } = await runExecutor(input, {});
+    expect(status, stderr).toBe(0);
+    expect(calls).toEqual([
+      ["report", "--artifact", "fake executor resumed for a blocked pull request"],
+    ]);
   });
 
   it("claims first and escalates when it is not given an escalation id", async () => {

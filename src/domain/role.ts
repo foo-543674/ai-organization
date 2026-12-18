@@ -12,6 +12,8 @@ export const ROLES_STARTING_ON: Readonly<Record<EventKind, readonly RoleId[]>> =
   "escalation-raised": ["front-desk"],
   // The executor started on a decision is not a new agent: the one that asked resumes its task.
   "decision-recorded": ["context-curator", "executor"],
+  // Likewise the executor that claimed the task resumes it to fix its pull request (ADR 0008).
+  "pull-request-blocked": ["executor"],
 };
 
 /** Tells which roles an event of the given kind starts. */

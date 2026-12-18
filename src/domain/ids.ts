@@ -8,6 +8,8 @@ export type EscalationId = Brand<string, "EscalationId">;
 export type TaskId = Brand<string, "TaskId">;
 export type AgentId = Brand<string, "AgentId">;
 export type OrganizationId = Brand<string, "OrganizationId">;
+/** One observation of a blocked pull request the server's watch acted on (ADR 0008). */
+export type PullRequestHandoffId = Brand<string, "PullRequestHandoffId">;
 
 export interface InvalidId {
   readonly kind: "invalid-id";

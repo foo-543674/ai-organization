@@ -3,7 +3,7 @@ import type { AnsweredEscalation } from "../domain/escalation.js";
 import type { AgentId } from "../domain/ids.js";
 import type { EventOf, OrganizationEvent } from "../domain/organization-event.js";
 import { rolesStartingOn } from "../domain/role.js";
-import type { AbandonedTask, RunEnding } from "../domain/task.js";
+import type { AbandonedTask, RunEnding, Task } from "../domain/task.js";
 import { abandonTaskWithoutResult } from "./abandon-task-without-result.js";
 import type {
   AgentAssignment,
@@ -14,6 +14,10 @@ import type {
 } from "./agent-launcher.js";
 import type { EscalationRepository } from "./escalation-repository.js";
 import type { EventLog } from "./event-log.js";
+import type {
+  PullRequestHandoff,
+  PullRequestHandoffRepository,
+} from "./pull-request-handoff-repository.js";
 import type { TaskRepository } from "./task-repository.js";
 
 /** Why an event was taken but no agent was started for it. */
@@ -22,7 +26,7 @@ export type EventSkipped =
   | { readonly kind: "task-not-found"; readonly event: OrganizationEvent }
   | {
       readonly kind: "task-taken";
-      readonly state: "claimed" | "completed" | "abandoned";
+      readonly state: Exclude<Task["state"], "unclaimed">;
       readonly event: OrganizationEvent;
     }
   | {
@@ -34,10 +38,12 @@ export type EventSkipped =
       /** The task still has a question the owner has not answered; its answer will resume it. */
       readonly kind: "resume-awaits-decisions";
       readonly event: OrganizationEvent;
-    };
+    }
+  | { readonly kind: "handoff-not-found"; readonly event: OrganizationEvent };
 
 export interface DispatchEventsDeps {
   readonly escalations: EscalationRepository;
+  readonly handoffs: PullRequestHandoffRepository;
   readonly events: EventLog;
   readonly tasks: TaskRepository;
   readonly agents: AgentLauncher;
@@ -105,6 +111,14 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
     const outcome = await deps.agents.launch(assignment);
     deps.reportRun(assignment, outcome);
     if (assignment.role !== "executor") return;
+    // The pull request hand-offs this run took on may go again if it left them as they were.
+    await deps.handoffs.markRunEnded(
+      assignment.event.organizationId,
+      assignment.event.taskId,
+      runStartedAt,
+      deps.clock.now(),
+    );
+    // A task awaiting its pull request is never abandoned: the watch goes on with it (ADR 0008).
     const settled = await abandon({
       organizationId: assignment.event.organizationId,
       taskId: assignment.event.taskId,
@@ -118,7 +132,11 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
   /** Checked when the run would start: the agent's previous run may have changed the task. */
   const resume = async (event: EventOf<"decision-recorded">, agentId: AgentId): Promise<void> => {
     const task = await deps.tasks.find(event.organizationId, event.taskId);
-    if (task?.state !== "claimed" || task.claimedBy !== agentId) {
+    // A task awaiting its pull request resumes on the owner's answer too (ADR 0008).
+    if (
+      (task?.state !== "claimed" && task?.state !== "awaiting-pull-request") ||
+      task.claimedBy !== agentId
+    ) {
       deps.reportSkip({ kind: "resume-not-needed", event });
       return;
     }
@@ -143,6 +161,46 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
     });
   };
 
+  /**
+   * Checked when the run would start, like `resume`: the task must still await its pull request
+   * for this agent, with no question waiting for the owner (the answer resumes it instead).
+   */
+  const resumeBlocked = async (
+    event: EventOf<"pull-request-blocked">,
+    handoff: PullRequestHandoff,
+    agentId: AgentId,
+  ): Promise<void> => {
+    // No run takes the hand-off on: the watch may hand the same observation back, and may finish
+    // the task, as if the run had ended.
+    const release = () => {
+      const now = deps.clock.now();
+      return deps.handoffs.markRunEnded(event.organizationId, event.taskId, now, now);
+    };
+    const task = await deps.tasks.find(event.organizationId, event.taskId);
+    if (task?.state !== "awaiting-pull-request" || task.claimedBy !== agentId) {
+      await release();
+      deps.reportSkip({ kind: "resume-not-needed", event });
+      return;
+    }
+    const asked = (await deps.escalations.list(event.organizationId)).some(
+      (escalation) => escalation.taskId === task.id && escalation.state === "open",
+    );
+    if (asked) {
+      await release();
+      deps.reportSkip({ kind: "resume-awaits-decisions", event });
+      return;
+    }
+    await execute({
+      role: "executor",
+      agentId,
+      kind: "pull-request-blocked",
+      event,
+      blocker: handoff.blocker,
+      pullRequest: task.pullRequest,
+      taskRequest: task.request,
+    });
+  };
+
   return async (): Promise<readonly Promise<void>[]> => {
     const runs: Promise<void>[] = [];
     for (;;) {
@@ -151,6 +209,23 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
       const task = await deps.tasks.find(event.organizationId, event.taskId);
       if (task === undefined) {
         deps.reportSkip({ kind: "task-not-found", event });
+        continue;
+      }
+      if (event.kind === "pull-request-blocked") {
+        // Only the executor that claimed the task fixes its pull request (ADR 0008).
+        const handoff = await deps.handoffs.find(event.organizationId, event.handoffId);
+        if (handoff?.taskId !== task.id) {
+          deps.reportSkip({ kind: "handoff-not-found", event });
+          continue;
+        }
+        if (task.state !== "awaiting-pull-request") {
+          const now = deps.clock.now();
+          await deps.handoffs.markRunEnded(event.organizationId, event.taskId, now, now);
+          deps.reportSkip({ kind: "resume-not-needed", event });
+          continue;
+        }
+        const agentId = task.claimedBy;
+        runs.push(inTurn(agentId, () => resumeBlocked(event, handoff, agentId)));
         continue;
       }
       let trigger: AssignmentEvent;

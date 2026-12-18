@@ -3,7 +3,19 @@ import type { AgentOutputTail } from "./agent-output-tail.js";
 import type { ArtifactText } from "./artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
-import { abandonTask, claimTask, completeTask, heldBy, openTask } from "./task.js";
+import {
+  abandonTask,
+  claimTask,
+  heldBy,
+  openTask,
+  reportTask,
+  settlePullRequest,
+  type Task,
+} from "./task.js";
+
+/** A report without a pull request completes the task. */
+const completeTask = (task: Task, agentId: AgentId, artifact: ArtifactText, at: Date) =>
+  reportTask(task, agentId, artifact, at, undefined);
 
 const facts = {
   id: "t-1" as TaskId,
@@ -188,5 +200,95 @@ describe("heldBy", () => {
     ["abandoned", abandonedByAlice, "abandoned"],
   ] as const)("refuses a %s task", (_state, task, kind) => {
     expect(heldBy(task(), alice)).toEqual({ ok: false, error: { kind } });
+  });
+
+  it("gives back a task awaiting its pull request to the agent that claimed it", () => {
+    const task = awaitingByAlice();
+    expect(heldBy(task, alice)).toEqual({ ok: true, value: task });
+    expect(heldBy(task, bob)).toEqual({
+      ok: false,
+      error: { kind: "claimed-by-another-agent", claimedBy: alice },
+    });
+  });
+});
+
+const pullRequest = { number: 7, url: "https://github.example/octo/fixture/pull/7" };
+const awaitingByAlice = () => {
+  const reported = reportTask(claimedByAlice(), alice, artifact, done, pullRequest);
+  if (!reported.ok || reported.value.state !== "awaiting-pull-request")
+    throw new Error("the report should make the task wait");
+  return reported.value;
+};
+const merged = new Date("2026-12-14T00:09:00Z");
+
+describe("reportTask with the task's pull request (ADR 0008)", () => {
+  it("makes a claimed task wait for its open pull request instead of completing it", () => {
+    expect(reportTask(claimedByAlice(), alice, artifact, done, pullRequest)).toEqual({
+      ok: true,
+      value: {
+        ...facts,
+        state: "awaiting-pull-request",
+        claimedBy: alice,
+        claimedAt: at,
+        reportedAt: done,
+        artifact,
+        pullRequest,
+      },
+    });
+  });
+
+  it("replaces the artifact when the agent reports again while the task waits", () => {
+    const again = new Date("2026-12-14T00:05:00Z");
+    const fixed = "直した" as ArtifactText;
+    expect(reportTask(awaitingByAlice(), alice, fixed, again, undefined)).toEqual({
+      ok: true,
+      value: { ...awaitingByAlice(), reportedAt: again, artifact: fixed },
+    });
+  });
+
+  it("refuses a report by another agent while the task waits", () => {
+    expect(reportTask(awaitingByAlice(), bob, artifact, done, pullRequest)).toEqual({
+      ok: false,
+      error: { kind: "claimed-by-another-agent", claimedBy: alice },
+    });
+  });
+
+  it("refuses to abandon a task awaiting its pull request", () => {
+    expect(abandonTask(awaitingByAlice(), alice, ending, stopped)).toEqual({
+      ok: false,
+      error: { kind: "awaiting-pull-request" },
+    });
+  });
+});
+
+describe("settlePullRequest", () => {
+  it.each(["merged", "closed"] as const)(
+    "completes a waiting task with its last report when the pull request was %s",
+    (outcome) => {
+      expect(settlePullRequest(awaitingByAlice(), outcome, merged)).toEqual({
+        ok: true,
+        value: {
+          ...facts,
+          state: "completed",
+          claimedBy: alice,
+          claimedAt: at,
+          completedAt: merged,
+          artifact,
+          pullRequest: { ...pullRequest, outcome },
+        },
+      });
+    },
+  );
+
+  it.each([
+    ["unclaimed", () => openTask(facts)],
+    ["claimed", claimedByAlice],
+    ["completed", completedByAlice],
+    ["abandoned", abandonedByAlice],
+  ] as const)("refuses a %s task", (state, task) => {
+    expect(settlePullRequest(task(), "merged", merged)).toEqual({
+      ok: false,
+      error: { kind: "not-awaiting-pull-request", state },
+    });
   });
 });

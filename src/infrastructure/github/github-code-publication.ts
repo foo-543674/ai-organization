@@ -111,7 +111,9 @@ const checkOutput = async (
   return { ...fields, annotations };
 };
 
-const PASSING = new Set(["success", "neutral", "skipped"]);
+/** Conclusions of a completed check run that let a pull request through. */
+export const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(["success", "neutral", "skipped"]);
+const PASSING = PASSING_CONCLUSIONS;
 
 /** Pending until every check run exists and completed; then failure if any did not pass. */
 export const summarizeChecks = (runs: readonly CheckRun[]): ChecksReport["state"] => {

@@ -25,8 +25,13 @@ import {
   randomContextAdditionIdIssuer,
   randomEscalationIdIssuer,
   randomEventIdIssuer,
+  randomPullRequestHandoffIdIssuer,
   randomTaskIdIssuer,
 } from "./infrastructure/ids/random-id-issuers.js";
+import { ownerWordingOf } from "./application/owner-wording.js";
+import { endHandoffsOfStoppedRuns, watchPullRequests } from "./application/watch-pull-requests.js";
+import { gitHubPullRequestReading } from "./infrastructure/github/github-pull-request-reading.js";
+import { sqlitePullRequestHandoffRepository } from "./infrastructure/sqlite/sqlite-pull-request-handoff-repository.js";
 import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
 import { sqlitePushHoldRepository } from "./infrastructure/sqlite/sqlite-push-hold-repository.js";
 import { sqliteEventLog } from "./infrastructure/sqlite/sqlite-event-log.js";
@@ -65,6 +70,7 @@ if (stale) {
 const escalations = sqliteEscalationRepository(db);
 const pushHolds = sqlitePushHoldRepository(db);
 const tasks = sqliteTaskRepository(db);
+const handoffs = sqlitePullRequestHandoffRepository(db);
 const reportError = (error: unknown): void => {
   console.error(error);
 };
@@ -114,21 +120,34 @@ const worktrees =
             }),
       });
 if (worktrees !== undefined) {
-  // Only a claimed task can still be resumed, and a held push still needs the commits of its
-  // task's worktree, also after the task ended (ADR 0007 decision 8); the other worktrees are no
-  // longer needed (ADR 0006). Nothing has been dispatched yet, so no agent is using any of them.
+  // Only a claimed task, or one awaiting its pull request (ADR 0008), can still be resumed, and a
+  // held push still needs the commits of its task's worktree, also after the task ended (ADR 0007
+  // decision 8); the other worktrees are no longer needed (ADR 0006). Nothing has been dispatched
+  // yet, so no agent is using any of them.
   const claimed = (await tasks.list(organization.value))
-    .filter((task) => task.state === "claimed")
+    .filter((task) => task.state === "claimed" || task.state === "awaiting-pull-request")
     .map((task) => task.id);
   const holding = await pushHolds.tasksWithPendingPush(organization.value);
   await worktrees.removeExcept(new Set([...claimed, ...holding])).catch(reportError);
 }
+await endHandoffsOfStoppedRuns({
+  organizationId: organization.value,
+  tasks,
+  handoffs,
+  clock: systemClock,
+});
 
 if (publishing?.businessTerms.kind === "off")
   console.log(
     "business-term check is off (codeRepository.publish.businessTermsCheck); secrets are still checked before a push or a pull request",
   );
 const { ownerLanguage } = config.value;
+// The server's own questions to the owner have fixed wording (ADR 0008 decision 8).
+const { wording: ownerWording, recognized } = ownerWordingOf(ownerLanguage);
+if (!recognized)
+  console.log(
+    `ownerLanguage "${ownerLanguage ?? ""}" has no built-in wording; the server's own questions are written in English`,
+  );
 const agents = commandAgentLauncher({
   ...(worktrees === undefined ? {} : { worktrees }),
   publishes: publishing !== undefined,
@@ -145,6 +164,7 @@ const dispatch = dispatchEvents({
   events: sqliteEventLog(db),
   tasks,
   escalations,
+  handoffs,
   agents,
   agentIds: randomAgentIdIssuer,
   clock: systemClock,
@@ -202,7 +222,9 @@ const publication: CodePublication =
 const deps = {
   tasks,
   escalations,
+  handoffs,
   pushHolds,
+  ownerWording,
   contextStore: fileContextStore(config.value.contextDirs),
   additions: sqliteContextAdditionRepository(db),
   additionIds: randomContextAdditionIdIssuer,
@@ -253,14 +275,64 @@ const dispatchTimer = setInterval(() => {
     });
 }, config.value.dispatchIntervalMs);
 
+// The state trigger (ADR 0008): the server reads the pull requests of the tasks awaiting them and
+// writes events when they are blocked. Ticks never overlap; shutdown waits for the one running.
+const watch =
+  github === undefined || publishing === undefined
+    ? undefined
+    : {
+        step: watchPullRequests({
+          organizationId: organization.value,
+          tasks,
+          escalations,
+          handoffs,
+          pullRequests: gitHubPullRequestReading(github),
+          handoffIds: randomPullRequestHandoffIdIssuer,
+          eventIds: randomEventIdIssuer,
+          escalationIds: randomEscalationIdIssuer,
+          clock: systemClock,
+          ownerWording,
+          reportSettled: (task) => {
+            console.log(
+              `task ${task.id} completed: pull request ${task.pullRequest?.outcome ?? ""}`,
+            );
+          },
+          reportHandedOff: (handoff) => {
+            console.log(`task ${handoff.taskId} pull request blocked: handed back to its executor`);
+          },
+          reportEscalated: (handoff) => {
+            console.log(`task ${handoff.taskId} pull request blocked: the owner is asked`);
+          },
+          reportUnread: (task, reason) => {
+            console.error(`task ${task.id} pull request not read: ${reason}`);
+          },
+        }),
+        intervalMs: publishing.pullRequestWatchMs,
+      };
+let watching: Promise<void> | undefined;
+const watchTimer =
+  watch === undefined
+    ? undefined
+    : setInterval(() => {
+        if (watching !== undefined) return;
+        watching = watch
+          .step()
+          .catch(reportError)
+          .finally(() => {
+            watching = undefined;
+          });
+      }, watch.intervalMs);
+
 let shuttingDown = false;
 const shutdown = (): void => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(dispatchTimer);
+  if (watchTimer !== undefined) clearInterval(watchTimer);
   // Closing a Node Unix server also unlinks its socket.
   void Promise.all([
     agents.terminateAll().then(() => Promise.allSettled([...settling])),
+    watching ?? Promise.resolve(),
     server[Symbol.asyncDispose](),
     agentServer[Symbol.asyncDispose](),
   ])

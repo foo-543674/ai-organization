@@ -70,6 +70,33 @@ case "$request" in
     aiorg report --artifact-file "$out"
     exit 0
     ;;
+  *lifecycle-probe*)
+    # Owns its pull request until it is merged (ADR 0008). The first run reports with CI about
+    # to fail; the run resumed on the blocked pull request fixes it, pushes and reports again.
+    out="$HOME/lifecycle.txt"
+    readme="$AIORG_WORKTREE/README.md"
+    case "$request" in
+      *'Your pull request is blocked:'*)
+        printf 'resumed by %s on: %s\n' "$AIORG_AGENT_ID" \
+          "$(printf '%s\n' "$request" | grep -A 2 '^Checks that did not pass' | tail -n 1)" >"$out"
+        printf '# fixture\nfixed\n' >"$readme"
+        printf 'Fix the README\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        aiorg push >>"$out"
+        aiorg report --artifact-file "$out"
+        exit 0
+        ;;
+    esac
+    aiorg claim >/dev/null
+    printf '# fixture\nBROKEN\n' >"$readme"
+    printf 'Break the README\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >"$out"
+    aiorg push >>"$out"
+    printf 'Changes the README.\n' >"$HOME/pull-request.md"
+    aiorg pr --auto-merge --title 'Change the README' --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *workflow-probe*)
     # Adds a workflow through the server (ADR 0007). One that reads a secret is held for the
     # owner's approval: the push prints the escalation and the agent goes on. With "moves-on" it
