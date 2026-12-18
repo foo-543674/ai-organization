@@ -28,7 +28,7 @@ const describeAssignee = (task: WorkBoardTask): string => {
 };
 
 const describeBlocker = (blocker: NonNullable<AwaitingTask["blocker"]>): string =>
-  `最後の止まり: ${blocker.askedOwner ? "同じ原因で直せなかったので、判断を求めました" : "遂行役に直しを頼みました"} (そのとき通っていなかった検査: ${blocker.checks.join(", ")})`;
+  `最後の止まり: ${blocker.askedOwner ? "同じ原因で直せなかったので、判断を求めました" : "遂行役に直しを頼みました"} (${blocker.cause === "merge-conflict" ? "base のブランチと衝突していました" : `そのとき通っていなかった検査: ${blocker.checks.join(", ")}`})`;
 
 const PullRequestLink = ({ number, url }: { readonly number: number; readonly url: string }) => (
   <a href={url} target="_blank" rel="noreferrer">

@@ -13,6 +13,7 @@ import {
   settlePullRequest,
   type AbandonedTask,
   type AbandonmentRefused,
+  type AdoptionRefused,
   type AwaitingPullRequestTask,
   type ClaimedTask,
   type CompletedTask,
@@ -215,6 +216,29 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
   );
   const findTask = (organizationId: string, taskId: string): Task | undefined =>
     readTaskRow(findById.get(organizationId, taskId));
+  // A completed task with no pull request recorded (so no outcome either) and never looked up.
+  const CANDIDATE = `tasks.completed_at IS NOT NULL AND tasks.pull_request_outcome IS NULL
+    AND NOT EXISTS (SELECT 1 FROM task_pull_requests
+                    WHERE task_pull_requests.task_id = tasks.id)
+    AND NOT EXISTS (SELECT 1 FROM pull_request_adoption_checks
+                    WHERE pull_request_adoption_checks.task_id = tasks.id)`;
+  const listCandidates = db.prepare(
+    `${SELECT_TASKS} WHERE tasks.organization_id = ? AND ${CANDIDATE}
+     ORDER BY tasks.created_at, tasks.id`,
+  );
+  const insertAdoptionCheck = db.prepare(
+    `INSERT INTO pull_request_adoption_checks (task_id, organization_id, checked_at)
+     SELECT id, organization_id, ? FROM tasks
+     WHERE id = ? AND organization_id = ? AND claimed_by = ? AND ${CANDIDATE}`,
+  );
+  const reopenOnPullRequest = db.prepare(
+    `UPDATE tasks SET reported_at = completed_at, reported_artifact = artifact,
+                      completed_at = NULL, artifact = NULL
+     WHERE id = ? AND organization_id = ? AND claimed_by = ? AND completed_at IS NOT NULL
+       AND pull_request_outcome IS NULL AND abandoned_at IS NULL`,
+  );
+  /** Rolls an adoption back (by throwing) when the task is no longer a candidate. */
+  class NotCandidate extends Error {}
 
   return {
     open: (task: UnclaimedTask, announcement: NewEventOf<"unclaimed-task-exists">): Promise<void> =>
@@ -370,6 +394,58 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
       if (typeof number !== "number" || typeof url !== "string")
         throw new Error("task_pull_requests row has an unexpected shape");
       return Promise.resolve({ number, url });
+    },
+
+    listAdoptionCandidates: (organizationId: OrganizationId): Promise<readonly CompletedTask[]> =>
+      Promise.resolve(
+        listCandidates
+          .all(organizationId)
+          .map((row) => readTaskRow(row))
+          .filter((task): task is CompletedTask => task?.state === "completed"),
+      ),
+
+    recordAdoptionCheck: (
+      task: CompletedTask,
+      checkedAt: Date,
+      adopted: AwaitingPullRequestTask | undefined,
+    ): Promise<Result<void, AdoptionRefused>> => {
+      if (
+        adopted !== undefined &&
+        (adopted.id !== task.id ||
+          adopted.organizationId !== task.organizationId ||
+          adopted.claimedBy !== task.claimedBy)
+      )
+        throw new Error("the adopted task is not the one looked up");
+      try {
+        inTransaction(db, () => {
+          const checked = insertAdoptionCheck.run(
+            checkedAt.getTime(),
+            task.id,
+            task.organizationId,
+            task.claimedBy,
+          );
+          if (Number(checked.changes) !== 1) throw new NotCandidate();
+          if (adopted === undefined) return;
+          recordPullRequest.run(
+            adopted.id,
+            adopted.organizationId,
+            adopted.pullRequest.number,
+            adopted.pullRequest.url,
+            checkedAt.getTime(),
+          );
+          const reopened = reopenOnPullRequest.run(
+            adopted.id,
+            adopted.organizationId,
+            adopted.claimedBy,
+          );
+          if (Number(reopened.changes) !== 1) throw new NotCandidate();
+        });
+        return Promise.resolve(ok(undefined));
+      } catch (error) {
+        if (error instanceof NotCandidate)
+          return Promise.resolve(err({ kind: "not-completed-without-pull-request" }));
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
     },
   };
 };

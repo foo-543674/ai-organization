@@ -7,7 +7,7 @@ import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import type { AgentAssignment, AgentRunOutcome } from "../../application/agent-launcher.js";
 import { dispatchEvents, type EventSkipped } from "../../application/dispatch-events.js";
 import type { TaskRepository } from "../../application/task-repository.js";
-import type { AgentId, OrganizationId, TaskId } from "../../domain/ids.js";
+import type { AgentId, OrganizationId, PullRequestHandoffId, TaskId } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { openTask } from "../../domain/task.js";
@@ -211,7 +211,8 @@ describe("migrations", () => {
   it("keeps events and their recorders across the migration that added pull request hand-offs", async () => {
     const path = tempDbPath();
     const old = new DatabaseSync(path);
-    const before = migrations.length - 1;
+    // The hand-offs came in the migration before the one that added merge conflicts.
+    const before = migrations.length - 2;
     old.exec("CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT");
     old.exec(migrations.slice(0, before).join("\n"));
     old.exec(`INSERT INTO schema_version VALUES (${String(before)})`);
@@ -233,6 +234,54 @@ describe("migrations", () => {
       ["t-1", "unclaimed"],
       ["t-2", "unclaimed"],
     ]);
+    db.close();
+  });
+
+  it("keeps hand-offs, their events and the dispatch order across the migration that added merge conflicts", async () => {
+    const path = tempDbPath();
+    const old = new DatabaseSync(path);
+    old.exec("PRAGMA foreign_keys = ON");
+    const before = migrations.length - 1;
+    old.exec("CREATE TABLE schema_version (version INTEGER NOT NULL) STRICT");
+    old.exec(migrations.slice(0, before).join("\n"));
+    old.exec(`INSERT INTO schema_version VALUES (${String(before)})`);
+    old.exec(`INSERT INTO tasks (id,organization_id,request,created_at,claimed_by,claimed_at,
+                                 reported_at,reported_artifact)
+      VALUES ('t-1','org','first',1,'executor-1',2,3,'done'),('t-2','org','second',2,NULL,NULL,NULL,NULL);
+    INSERT INTO task_pull_requests VALUES ('t-1','org',7,'https://github.example/pull/7',3);
+    INSERT INTO pull_request_handoffs (id,organization_id,task_id,cause,cause_key,checks,head,handed_at)
+      VALUES ('h-1','org','t-1','checks-failed','checks-failed:["gates"]','["gates"]','${"a".repeat(40)}',4);
+    INSERT INTO events (id,organization_id,kind,task_id,occurred_at,dispatched_at,handoff_id,recorded_by_kind)
+      VALUES ('e-2','org','unclaimed-task-exists','t-2',2,NULL,NULL,'owner'),
+             ('e-1','org','pull-request-blocked','t-1',4,NULL,'h-1','server')`);
+    old.close();
+    const db = openDatabase(path);
+    const events = sqliteEventLog(db);
+    // Rowids are kept: the event stored first is taken first.
+    expect(await events.takeNextUndispatched(at)).toMatchObject({ id: "e-2" });
+    expect(await events.takeNextUndispatched(at)).toMatchObject({
+      id: "e-1",
+      kind: "pull-request-blocked",
+      handoffId: "h-1",
+      recordedBy: { kind: "server" },
+    });
+    const handoffs = sqlitePullRequestHandoffRepository(db);
+    expect(await handoffs.find(org, "h-1" as PullRequestHandoffId)).toMatchObject({
+      taskId: "t-1",
+      blocker: { kind: "checks-failed", checks: ["gates"] },
+    });
+    // The new cause is accepted, and the events still refer to the hand-offs.
+    db.exec(`INSERT INTO pull_request_handoffs (id,organization_id,task_id,cause,cause_key,checks,head,handed_at)
+      VALUES ('h-2','org','t-1','merge-conflict','merge-conflict','[]','${"b".repeat(40)}',5)`);
+    expect(await handoffs.latestOf(org, "t-1" as TaskId)).toMatchObject({
+      id: "h-2",
+      blocker: { kind: "merge-conflict" },
+    });
+    expect(() => {
+      db.exec(`INSERT INTO events (id,organization_id,kind,task_id,occurred_at,handoff_id,recorded_by_kind)
+        VALUES ('e-3','org','pull-request-blocked','t-1',6,'h-missing','server')`);
+    }).toThrow(/FOREIGN KEY/);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     db.close();
   });
 

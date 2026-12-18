@@ -27,6 +27,21 @@ export const pushResponse = z.discriminatedUnion("state", [
 ]);
 export type PushResponse = z.infer<typeof pushResponse>;
 
+/**
+ * Merging the base branch into the task's branch (ADR 0008): already merged, or merged as a new
+ * commit, with the paths left with conflict markers for the executor to resolve.
+ */
+export const branchUpdateResponse = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("up-to-date"), base: z.string() }),
+  z.object({
+    state: z.literal("merged"),
+    commit: z.string(),
+    base: z.string(),
+    conflicts: z.array(z.string()),
+  }),
+]);
+export type BranchUpdateResponse = z.infer<typeof branchUpdateResponse>;
+
 export const pullRequestBody = z.object({
   title: z.string(),
   body: z.string(),

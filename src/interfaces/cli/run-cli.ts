@@ -1,6 +1,7 @@
 import { contextAddition } from "../../contract/context-additions.js";
 import { raiseEscalationResponse } from "../../contract/escalations.js";
 import {
+  branchUpdateResponse,
   checksResponse,
   commitResponse,
   pullRequestResponse,
@@ -34,6 +35,7 @@ export const USAGE = [
   "       aiorg context add --layer <id> (--text <t> | --text-file <path>) [--escalation <id>]",
   "       aiorg commit [--task <id>] (--message <text> | --message-file <path>) [--replace-unpushed]",
   "       aiorg push   [--task <id>]",
+  "       aiorg update-branch [--task <id>]",
   "       aiorg pr     [--task <id>] --title <text> (--body <text> | --body-file <path>) [--draft] [--auto-merge]",
   "       aiorg pr     [--task <id>] --show",
   "       aiorg pr     [--task <id>] --update --title <text> (--body <text> | --body-file <path>)",
@@ -69,6 +71,7 @@ type Command =
       readonly replaceUnpushed: boolean;
     }
   | { readonly kind: "push"; readonly taskId: string }
+  | { readonly kind: "update-branch"; readonly taskId: string }
   | {
       readonly kind: "pr";
       readonly taskId: string;
@@ -114,6 +117,7 @@ type FlagName = (typeof FLAG_NAMES)[number];
 const PUBLISHING: Readonly<Record<string, readonly (OptionName | FlagName)[]>> = {
   commit: ["message", "message-file", "replace-unpushed"],
   push: [],
+  "update-branch": [],
   pr: ["title", "body", "body-file", "draft", "auto-merge", "update", "show"],
   checks: [],
 };
@@ -176,6 +180,7 @@ const parsePublishing = (name: string, taskId: string, args: SplitArgs): Parsed 
       command: { kind: "pr", taskId, title: values.title, source, draft, autoMerge },
     };
   }
+  if (name === "update-branch") return { ok: true, command: { kind: "update-branch", taskId } };
   return { ok: true, command: { kind: name === "push" ? "push" : "checks", taskId } };
 };
 
@@ -389,6 +394,23 @@ const renderers: Record<Command["kind"], (json: unknown) => readonly string[] | 
       ? [`no changes left: the commits not yet pushed were dropped (HEAD is ${commit})`]
       : [`committed ${commit} (parent ${parent})`];
   },
+  "update-branch": (json) => {
+    const updated = branchUpdateResponse.safeParse(json);
+    if (!updated.success) return undefined;
+    const done = updated.data;
+    if (done.state === "up-to-date")
+      return [`already up to date with ${done.base}; nothing to merge`];
+    return [
+      `merged ${done.base} into the task's branch as ${done.commit}`,
+      ...(done.conflicts.length === 0
+        ? ["no conflicts: push it with aiorg push"]
+        : [
+            "conflicts, committed with conflict markers (<<<<<<<, =======, >>>>>>>) in:",
+            ...done.conflicts.map((path) => `  ${inline(path)}`),
+            "resolve every marked part in those files, then commit and push",
+          ]),
+    ];
+  },
   push: (json) => {
     const pushed = pushResponse.safeParse(json);
     if (!pushed.success) return undefined;
@@ -500,6 +522,10 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
   }
   if (command.kind === "pr-show") {
     const path = `${taskPath(command.taskId)}/pull-request/show`;
+    return post(deps, socketPath, path, {}, command.kind);
+  }
+  if (command.kind === "update-branch") {
+    const path = `${taskPath(command.taskId)}/branch-update`;
     return post(deps, socketPath, path, {}, command.kind);
   }
   if (command.kind === "push" || command.kind === "checks") {

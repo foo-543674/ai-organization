@@ -642,8 +642,8 @@ describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
     expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
   });
 
-  it("does not look at workflows a push leaves unchanged, nor at deleted ones", async () => {
-    const s = setup();
+  it("does not look at workflows a push leaves unchanged, nor at deleted ones, but asks the permission to delete one", async () => {
+    const s = setup("zorblax\n", true);
     await s.edit(".github/workflows/deploy.yml", deploy);
     await s.publication.commit(s.work, message("[ci] Deploy"), false);
     await s.publication.push(s.work, (await held(s)).commits);
@@ -653,6 +653,8 @@ describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
     await s.remove(".github/workflows/deploy.yml");
     await s.publication.commit(s.work, message("[ci] Drop deploy"), false);
     expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    // GitHub sees removing a workflow as changing workflows too.
+    expect(s.github.state.workflowTokens).toEqual([true, false, true]);
   });
 
   it("reads the whole job a changed line is in, not only the changed line", async () => {
@@ -778,6 +780,34 @@ describe("gitHubCodePublication with workflow changes (ADR 0007)", () => {
     await s.publication.commit(s.work, message("[ci] Deploy"), false);
     expect(await s.publication.push(s.work, (await held(s)).commits)).toMatchObject({ ok: true });
     expect(s.github.state.workflowTokens).toEqual([false, true, false, true]);
+  });
+
+  it("asks for a token that may change workflows for a merge bringing main's workflow, without holding it", async () => {
+    const s = setup("zorblax\n", true);
+    await s.edit("README.md", "hello\nmine\n");
+    await s.publication.commit(s.work, message("[docs] Mine"), false);
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    // main gets a workflow that reads a secret: public there, so not the owner's to approve.
+    mkdirSync(join(s.upstream, ".github", "workflows"), { recursive: true });
+    writeFileSync(join(s.upstream, ".github", "workflows", "deploy.yml"), deploy);
+    git(["-C", s.upstream, "add", "-A"]);
+    git([
+      "-C",
+      s.upstream,
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@e.invalid",
+      "commit",
+      "-qm",
+      "d",
+    ]);
+    expect(await s.publication.updateBranch(s.work)).toMatchObject({
+      ok: true,
+      value: { kind: "merged", conflicts: [] },
+    });
+    expect(await s.publication.push(s.work)).toMatchObject({ ok: true });
+    expect(s.github.state.workflowTokens).toEqual([false, true]);
   });
 
   it("checks the content again when pushing approved commits", async () => {

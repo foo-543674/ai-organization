@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { decisionResponse, escalationsResponse } from "../../src/contract/escalations.js";
 import { submitRequestResponse } from "../../src/contract/work-board.js";
@@ -8,7 +10,9 @@ import {
   fetchBoard,
   github,
   ownerFetch,
+  restartServer,
   run,
+  serverLog,
   upstreamDir,
   waitFor,
 } from "./agent-loop.js";
@@ -143,6 +147,69 @@ agentSuite("publishing a task's code", () => {
     expect(requests.some((r) => r.method === "GET" && r.path === pullPath)).toBe(true);
     expect(requests.some((r) => r.path === "/graphql")).toBe(true);
   }, 180_000);
+});
+
+// Tasks that completed before ADR 0008 left their pull requests open with nobody to fix them. At
+// start-up the server puts such a task back on its open pull request, held by the agent that
+// claimed it; the watch then resumes that agent, here on a conflict with main, in a worktree
+// created again from the task's branch (the old one went at the restart).
+agentSuite("adopting a pull request left open before ADR 0008", () => {
+  it("adopts the pull request at start-up, resumes the same agent on the conflict and completes once merged", async () => {
+    const response = await ownerFetch(`${baseUrl}/api/requests`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "adopt-probe: README を変えて" }),
+    });
+    expect(response.status).toBe(201);
+    const { taskId } = submitRequestResponse.parse(await response.json());
+    const reported = await waitFor(async () => {
+      const found = (await fetchBoard()).find((item) => item.id === taskId);
+      return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
+    }, 90_000);
+    // Completed without a recorded pull request, as before ADR 0008.
+    expect(reported.state).toBe("completed");
+    if (reported.state !== "completed") return;
+    expect(reported.pullRequest).toBeUndefined();
+    const branch = `aiorg/${taskId}`;
+    const number = github?.openPullRequest({ head: branch, autoMerge: true }) ?? 0;
+    // main moves on with a change to the same line: the pull request now conflicts.
+    const config = ["-c", "user.name=main", "-c", "user.email=main@example.invalid"];
+    // The upstream's work tree has main checked out (the fixture's commit).
+    writeFileSync(join(upstreamDir, "README.md"), "# fixture\nfrom main\n");
+    expect((await git("--work-tree", upstreamDir, "add", "README.md")).code).toBe(0);
+    expect(
+      (await git("--work-tree", upstreamDir, ...config, "commit", "-q", "-m", "main moved on"))
+        .code,
+    ).toBe(0);
+    const main = (await git("rev-parse", "main")).output.trim();
+
+    await restartServer();
+
+    const task = await waitFor(async () => {
+      const found = (await fetchBoard()).find((item) => item.id === taskId);
+      return found?.state === "completed" && found.pullRequest !== undefined ? found : undefined;
+    }, 120_000);
+    expect(task.pullRequest).toEqual({
+      number,
+      url: `${github?.url ?? ""}/pull/${String(number)}`,
+      outcome: "merged",
+    });
+    // The same agent, resumed on the conflict, merged main, resolved it and pushed.
+    expect(task.claimedBy).toBe(reported.claimedBy);
+    expect(task.artifact).toContain(`resumed by ${reported.claimedBy} on a conflict`);
+    expect(task.artifact).toContain(`merged ${main} into the task's branch as `);
+    expect(task.artifact).toContain("  README.md");
+    expect(task.artifact).toContain("conflict markers: 1");
+    expect(task.artifact).toMatch(new RegExp(`pushed [0-9a-f]{40} to ${branch}`));
+    expect((await git("show", `${branch}:README.md`)).output).toBe("# fixture\nresolved\n");
+    expect((await git("merge-base", "--is-ancestor", main, branch)).code).toBe(0);
+    expect(serverLog()).toContain(
+      `task ${taskId} awaits its open pull request #${String(number)} again`,
+    );
+    // That a task is looked up only once, whatever the number of starts, is shown by
+    // src/infrastructure/sqlite/pull-request-watch.test.ts (the adoption runs after the server
+    // answers, so a second start here would have no point at which nothing more can come).
+  }, 300_000);
 });
 
 // A workflow on a branch of the repository can read the Organization's secrets, so a push whose

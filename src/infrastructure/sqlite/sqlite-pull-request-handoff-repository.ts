@@ -10,7 +10,7 @@ import type {
   PullRequestHandoffId,
   TaskId,
 } from "../../domain/ids.js";
-import { causeKeyOf, checksFailed } from "../../domain/pull-request-watch.js";
+import { causeKeyOf, checksFailed, mergeConflict } from "../../domain/pull-request-watch.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import { inTransaction } from "./in-transaction.js";
 import { recorderColumns } from "./sqlite-event-log.js";
@@ -27,9 +27,19 @@ const readChecks = (stored: string): readonly string[] => {
 };
 
 const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
-  const { id, organization_id, task_id, checks, head, handed_at, run_ended_at, escalation_id } =
-    row;
+  const {
+    id,
+    organization_id,
+    task_id,
+    cause,
+    checks,
+    head,
+    handed_at,
+    run_ended_at,
+    escalation_id,
+  } = row;
   if (
+    (cause !== "checks-failed" && cause !== "merge-conflict") ||
     typeof id !== "string" ||
     typeof organization_id !== "string" ||
     typeof task_id !== "string" ||
@@ -44,7 +54,7 @@ const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
     id: id as PullRequestHandoffId,
     organizationId: organization_id as OrganizationId,
     taskId: task_id as TaskId,
-    blocker: checksFailed(readChecks(checks)),
+    blocker: cause === "merge-conflict" ? mergeConflict : checksFailed(readChecks(checks)),
     head,
     handedAt: new Date(handed_at),
     ...(run_ended_at === null ? {} : { runEndedAt: new Date(run_ended_at) }),
@@ -71,7 +81,7 @@ export const sqlitePullRequestHandoffRepository = (
   const insert = db.prepare(
     `INSERT INTO pull_request_handoffs
        (id, organization_id, task_id, cause, cause_key, checks, head, handed_at, escalation_id)
-     SELECT ?, organization_id, id, 'checks-failed', ?, ?, ?, ?, ? FROM tasks
+     SELECT ?, organization_id, id, ?, ?, ?, ?, ?, ? FROM tasks
      WHERE organization_id = ? AND id = ? AND reported_at IS NOT NULL AND completed_at IS NULL
        AND abandoned_at IS NULL`,
   );
@@ -97,8 +107,9 @@ export const sqlitePullRequestHandoffRepository = (
   const insertHandoff = (handoff: PullRequestHandoff, escalationId: EscalationId | null): void => {
     const { changes } = insert.run(
       handoff.id,
+      handoff.blocker.kind,
       causeKeyOf(handoff.blocker),
-      JSON.stringify(handoff.blocker.checks),
+      JSON.stringify(handoff.blocker.kind === "checks-failed" ? handoff.blocker.checks : []),
       handoff.head,
       handoff.handedAt.getTime(),
       escalationId,

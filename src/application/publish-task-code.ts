@@ -22,6 +22,7 @@ import { err, ok, type Result } from "../domain/result.js";
 import { heldBy, type CompletionRefused } from "../domain/task.js";
 import type {
   BranchPushed,
+  BranchUpdated,
   ChecksReport,
   CodePublication,
   CommitMade,
@@ -135,6 +136,7 @@ export const describeFailure = (refused: PublicationRefused): string => {
     case "pull-request-not-found":
     case "workflow-needs-approval":
     case "changed-since-approval":
+    case "uncommitted-changes":
       return refused.kind;
   }
 };
@@ -319,6 +321,15 @@ export const updateTaskPullRequest =
     asWorker(deps)(input, (work) =>
       deps.publication.updatePullRequest(work, { title: input.title, body: input.body }),
     );
+
+/**
+ * Merges the latest base branch into the task's worktree, so the executor can fix a pull request
+ * that conflicts with it (ADR 0008). The executor pushes the merge after resolving any conflict.
+ */
+export const updateTaskBranch =
+  (deps: PublishTaskCodeDeps) =>
+  (input: Caller): Promise<Result<BranchUpdated, PublishRefused>> =>
+    asWorker(deps)(input, (work) => deps.publication.updateBranch(work));
 
 /** Reports the checks of the task's last pushed commit, waiting a while for them to finish. */
 export const readTaskChecks =

@@ -27,7 +27,8 @@ import {
 } from "../../domain/pull-request-watch.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { err, ok } from "../../domain/result.js";
-import { openTask } from "../../domain/task.js";
+import { openTask, type PullRequestRef } from "../../domain/task.js";
+import { adoptOpenPullRequests } from "../../application/adopt-open-pull-requests.js";
 import { openDatabase } from "./open-database.js";
 import { sqliteEscalationRepository } from "./sqlite-escalation-repository.js";
 import { sqliteEventLog } from "./sqlite-event-log.js";
@@ -62,11 +63,21 @@ const identityOf = (assignment: AgentAssignment): AgentIdentity => {
   };
 };
 
-const failing = (head: string, ...checks: string[]): PullRequestObservation => ({
+type OpenObservation = Extract<PullRequestObservation, { state: "open" }>;
+
+const failing = (head: string, ...checks: string[]): OpenObservation => ({
   state: "open",
   head,
   checks: "failure",
   failedChecks: checks,
+  conflicts: "no",
+});
+const conflicting = (head: string): OpenObservation => ({
+  state: "open",
+  head,
+  checks: "success",
+  failedChecks: [],
+  conflicts: "yes",
 });
 
 const setup = async (ownerWording: OwnerWording = "ja") => {
@@ -88,6 +99,7 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
     publication: {
       commit: notConfigured,
       push: notConfigured,
+      updateBranch: notConfigured,
       openPullRequest: notConfigured,
       updatePullRequest: notConfigured,
       readPullRequest: notConfigured,
@@ -126,6 +138,7 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
     pullRequests: {
       observe: () =>
         Promise.resolve(observation === undefined ? err("GitHub answered 502") : ok(observation)),
+      findOpen: () => Promise.reject(new Error("the watch never looks pull requests up")),
     },
     handoffIds: { issue: () => next("h") as PullRequestHandoffId },
     reportSettled: () => undefined,
@@ -214,8 +227,176 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
     },
     task: () => deps.tasks.find(org, taskId),
     escalations: () => deps.escalations.list(org),
+    /**
+     * The start-up adoption (ADR 0008 "移行") with what GitHub lists for the task's branch:
+     * a pull request, none, or a failure to list.
+     */
+    adopt: (open: PullRequestRef | undefined | string) => {
+      const adopted: string[] = [];
+      const unreadTasks: string[] = [];
+      const looked: string[] = [];
+      return adoptOpenPullRequests({
+        organizationId: org,
+        tasks: deps.tasks,
+        clock,
+        pullRequests: {
+          observe: () => Promise.reject(new Error("the adoption never observes")),
+          findOpen: (id) => {
+            looked.push(id);
+            return Promise.resolve(typeof open === "string" ? err(open) : ok(open));
+          },
+        },
+        reportAdopted: (task) => adopted.push(task.id),
+        reportUnread: (task, reason) => unreadTasks.push(`${task.id} ${reason}`),
+      })().then(() => ({ adopted, unread: unreadTasks, looked }));
+    },
   };
 };
+
+describe("adopting the open pull request of a task completed before ADR 0008 (migration)", () => {
+  /** A task from before ADR 0008: its executor reported without a recorded pull request. */
+  const completedLegacy = async () => {
+    const s = await setup();
+    s.acts["unclaimed-task-exists"] = async (_, as) => {
+      await s.agent.claim(as);
+      await s.agent.report(as, "PR を開いて報告した (記録なし)");
+      return { kind: "finished", output: "" };
+    };
+    await s.run();
+    expect(await s.task()).toMatchObject({ state: "completed" });
+    return s;
+  };
+
+  it("puts the task back on its open pull request, held by the agent that claimed it", async () => {
+    const s = await completedLegacy();
+    expect(await s.adopt(pullRequest)).toEqual({
+      adopted: [taskId],
+      unread: [],
+      looked: [taskId],
+    });
+    expect(await s.task()).toMatchObject({
+      state: "awaiting-pull-request",
+      claimedBy: "executor-1",
+      artifact: "PR を開いて報告した (記録なし)",
+      pullRequest,
+    });
+  });
+
+  it("gives the same result however often it runs, and looks each task up only once", async () => {
+    const s = await completedLegacy();
+    await s.adopt(pullRequest);
+    const after = await s.task();
+    expect(await s.adopt(pullRequest)).toEqual({ adopted: [], unread: [], looked: [] });
+    expect(await s.task()).toEqual(after);
+  });
+
+  it("leaves a task without an open pull request completed, and does not look it up again", async () => {
+    const s = await completedLegacy();
+    expect(await s.adopt(undefined)).toEqual({ adopted: [], unread: [], looked: [taskId] });
+    expect(await s.task()).toMatchObject({ state: "completed" });
+    expect(await s.adopt(pullRequest)).toEqual({ adopted: [], unread: [], looked: [] });
+    expect(await s.task()).toMatchObject({ state: "completed" });
+  });
+
+  it("asks again at the next start when GitHub could not be asked", async () => {
+    const s = await completedLegacy();
+    expect(await s.adopt("GitHub answered 502")).toEqual({
+      adopted: [],
+      unread: [`${taskId} GitHub answered 502`],
+      looked: [taskId],
+    });
+    expect(await s.task()).toMatchObject({ state: "completed" });
+    expect((await s.adopt(pullRequest)).adopted).toEqual([taskId]);
+  });
+
+  it("never touches a task whose pull request was recorded, nor one completed by its outcome", async () => {
+    const s = await setup();
+    await s.run();
+    expect(await s.adopt(pullRequest)).toEqual({ adopted: [], unread: [], looked: [] });
+    s.observe({ state: "merged" });
+    await s.watch();
+    expect(await s.adopt(pullRequest)).toEqual({ adopted: [], unread: [], looked: [] });
+    expect(await s.task()).toMatchObject({
+      state: "completed",
+      pullRequest: { outcome: "merged" },
+    });
+  });
+
+  it("hands the adopted pull request's failure back to the same agent, which fixes it", async () => {
+    const s = await completedLegacy();
+    s.acts["pull-request-blocked"] = async (_, as) => {
+      await s.agent.report(as, "直した");
+      return { kind: "finished", output: "" };
+    };
+    await s.adopt(pullRequest);
+    s.observe(failing(head1, "acceptance"));
+    await s.watch();
+    await s.run();
+    expect(s.blockedRuns()).toEqual([
+      expect.objectContaining({
+        agentId: "executor-1",
+        blocker: { kind: "checks-failed", checks: ["acceptance"] },
+        pullRequest,
+      }),
+    ]);
+    s.observe({ state: "merged" });
+    await s.watch();
+    expect(await s.task()).toMatchObject({
+      state: "completed",
+      artifact: "直した",
+      pullRequest: { ...pullRequest, outcome: "merged" },
+    });
+  });
+});
+
+describe("a pull request that conflicts with its base branch (ADR 0008)", () => {
+  it("is handed back to the same agent as its own cause, before any failing check", async () => {
+    const s = await setup();
+    await s.run();
+    s.observe({ ...failing(head1, "gates"), conflicts: "yes" });
+    await s.watch();
+    await s.run();
+    expect(s.blockedRuns()).toEqual([
+      expect.objectContaining({
+        agentId: "executor-1",
+        blocker: { kind: "merge-conflict" },
+        pullRequest,
+      }),
+    ]);
+    expect(s.handedOff.map((handoff) => handoff.blocker)).toEqual([{ kind: "merge-conflict" }]);
+  });
+
+  it("asks the owner, in the owner's wording, once the same conflict came back too often", async () => {
+    const s = await setup("en");
+    await s.run();
+    for (let round = 0; round < PULL_REQUEST_FIX_ATTEMPTS_MAX; round += 1) {
+      s.observe(conflicting(round % 2 === 0 ? head1 : head2));
+      await s.watch();
+      await s.run();
+    }
+    expect(s.handedOff).toHaveLength(PULL_REQUEST_FIX_ATTEMPTS_MAX);
+    s.observe(conflicting(head1));
+    await s.watch();
+    expect(s.escalated).toHaveLength(1);
+    const [question] = await s.escalations();
+    expect(question?.question).toContain("Cause: the pull request conflicts with its base branch.");
+    expect(question?.question).not.toContain("Checks that do not pass");
+  });
+
+  it("is a new cause once the conflict is resolved and a check fails", async () => {
+    const s = await setup();
+    await s.run();
+    s.observe(conflicting(head1));
+    await s.watch();
+    await s.run();
+    s.observe(failing(head2, "gates"));
+    await s.watch();
+    expect(s.handedOff.map((handoff) => handoff.blocker.kind)).toEqual([
+      "merge-conflict",
+      "checks-failed",
+    ]);
+  });
+});
 
 describe("a task whose executor opened a pull request (ADR 0008)", () => {
   it("waits on the pull request after the report instead of completing", async () => {
@@ -258,7 +439,7 @@ describe("a task whose executor opened a pull request (ADR 0008)", () => {
   it("keeps waiting while the checks pass but nothing merged it, and when GitHub cannot be read", async () => {
     const s = await setup();
     await s.run();
-    s.observe({ state: "open", head: head1, checks: "success", failedChecks: [] });
+    s.observe({ state: "open", head: head1, checks: "success", failedChecks: [], conflicts: "no" });
     await s.watch();
     s.observe(undefined);
     await s.watch();
@@ -283,7 +464,11 @@ describe("the watch handing a failed pull request back to its executor (ADR 0008
     const s = await setup();
     s.acts["pull-request-blocked"] = async (assignment, as) => {
       if (assignment.kind !== "pull-request-blocked") throw new Error("expected a blocked run");
-      await s.agent.report(as, `直した: ${assignment.blocker.checks.join(",")}`);
+      const { blocker } = assignment;
+      await s.agent.report(
+        as,
+        `直した: ${blocker.kind === "checks-failed" ? blocker.checks.join(",") : blocker.kind}`,
+      );
       return { kind: "finished", output: "" };
     };
     await s.run();

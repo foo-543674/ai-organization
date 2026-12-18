@@ -248,23 +248,48 @@ const start = async (identity: boolean) => {
 
   const port = await freePort();
   baseUrl = `http://127.0.0.1:${String(port)}`;
+  serverEnv = {
+    PATH: process.env["PATH"],
+    HOST: "127.0.0.1",
+    PORT: String(port),
+    AIORG_DB_PATH: dbPath,
+    AIORG_AGENT_SOCKET: socketPath,
+    AIORG_CONFIG: configPath,
+  };
+  await startServer();
+};
+
+let serverEnv: NodeJS.ProcessEnv = {};
+
+/** Starts the built server with the suite's environment and waits until it answers. */
+const startServer = async () => {
   server = spawn(process.execPath, [join(buildDir, "main.js")], {
     cwd: workDir,
     shell: false,
-    env: {
-      PATH: process.env["PATH"],
-      HOST: "127.0.0.1",
-      PORT: String(port),
-      AIORG_DB_PATH: dbPath,
-      AIORG_AGENT_SOCKET: socketPath,
-      AIORG_CONFIG: configPath,
-    },
+    env: serverEnv,
   });
   server.stdout?.on("data", (chunk: Buffer) => (serverOutput += chunk.toString()));
   server.stderr?.on("data", (chunk: Buffer) => (serverOutput += chunk.toString()));
   const board = `${baseUrl}/api/work-board`;
   await waitFor(async () => (await ownerFetch(board)).ok || undefined, 30_000);
 };
+
+/**
+ * Stops the server and starts it again on the same database, configuration and repositories,
+ * as a new version of the box would (its start-up steps run again).
+ */
+export const restartServer = async () => {
+  const running = server;
+  if (running?.exitCode === null) {
+    const exited = new Promise((done) => running.once("close", done));
+    running.kill("SIGTERM");
+    await exited;
+  }
+  await startServer();
+};
+
+/** The server's output so far (both streams). */
+export const serverLog = (): string => serverOutput;
 
 export const waitForFinish = (agentId: string) => {
   const message = ` ${agentId} on task `;

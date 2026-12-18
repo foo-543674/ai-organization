@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { TaskId } from "../../domain/ids.js";
 import { err, ok } from "../../domain/result.js";
-import type { CheckRun, GitHubRepositoryApi, PullRequestState } from "./github-api.js";
+import type {
+  CheckRun,
+  GitHubRepositoryApi,
+  OpenPullRequest,
+  PullRequestState,
+} from "./github-api.js";
 import { gitHubPullRequestReading } from "./github-pull-request-reading.js";
 
 // The watch's reading of a task's pull request (ADR 0008), over a scripted GitHub API.
@@ -19,7 +24,18 @@ const run = (name: string, status: string, conclusion: string | null): CheckRun 
   app: "github-actions",
 });
 
-const fakeApi = (state: PullRequestState | string, runs: readonly CheckRun[] | string) => {
+const openState = (mergeable: boolean | null = true): PullRequestState => ({
+  state: "open",
+  merged: false,
+  head,
+  mergeable,
+});
+
+const fakeApi = (
+  state: PullRequestState | string,
+  runs: readonly CheckRun[] | string,
+  open?: OpenPullRequest | string,
+) => {
   const calls: string[] = [];
   const refuse = (what: string) => () => Promise.reject(new Error(`the watch must not ${what}`));
   const api: GitHubRepositoryApi = {
@@ -35,9 +51,12 @@ const fakeApi = (state: PullRequestState | string, runs: readonly CheckRun[] | s
       calls.push(`checks ${token} ${commit}`);
       return Promise.resolve(typeof runs === "string" ? err(runs) : ok(runs));
     },
+    findOpenPullRequest: (token, branch) => {
+      calls.push(`find ${token} ${branch}`);
+      return Promise.resolve(typeof open === "string" ? err(open) : ok(open));
+    },
     issueToken: refuse("ask for a write token"),
     issueReadToken: refuse("ask for a read token"),
-    findOpenPullRequest: refuse("list pull requests"),
     createPullRequest: refuse("open a pull request"),
     updatePullRequest: refuse("update a pull request"),
     checkRunAnnotations: refuse("read annotations"),
@@ -49,7 +68,10 @@ const fakeApi = (state: PullRequestState | string, runs: readonly CheckRun[] | s
 
 describe("gitHubPullRequestReading", () => {
   it("reads a merged pull request as merged without reading its checks", async () => {
-    const { api, calls } = fakeApi({ state: "closed", merged: true, head }, "unused");
+    const { api, calls } = fakeApi(
+      { state: "closed", merged: true, head, mergeable: null },
+      "unused",
+    );
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
       ok({ state: "merged" }),
     );
@@ -57,39 +79,55 @@ describe("gitHubPullRequestReading", () => {
   });
 
   it("reads a pull request closed without merging as closed", async () => {
-    const { api } = fakeApi({ state: "closed", merged: false, head }, "unused");
+    const { api } = fakeApi({ state: "closed", merged: false, head, mergeable: null }, "unused");
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
       ok({ state: "closed" }),
     );
   });
 
   it("reads an open pull request's head checks with the names of those that did not pass", async () => {
-    const { api, calls } = fakeApi({ state: "open", merged: false, head }, [
+    const { api, calls } = fakeApi(openState(), [
       run("gates", "completed", "failure"),
       run("lint", "completed", "success"),
       run("docs", "completed", "skipped"),
       run("acceptance", "completed", "action_required"),
     ]);
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
-      ok({ state: "open", head, checks: "failure", failedChecks: ["gates", "acceptance"] }),
+      ok({
+        state: "open",
+        head,
+        checks: "failure",
+        failedChecks: ["gates", "acceptance"],
+        conflicts: "no",
+      }),
     );
     expect(calls).toContain(`checks ${WATCH_TOKEN} ${head}`);
   });
 
   it("reads checks still running as pending, naming only the completed failures", async () => {
-    const { api } = fakeApi({ state: "open", merged: false, head }, [
+    const { api } = fakeApi(openState(), [
       run("gates", "in_progress", null),
       run("lint", "completed", "failure"),
     ]);
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
-      ok({ state: "open", head, checks: "pending", failedChecks: ["lint"] }),
+      ok({ state: "open", head, checks: "pending", failedChecks: ["lint"], conflicts: "no" }),
     );
   });
 
   it("reads a head without checks yet as pending", async () => {
-    const { api } = fakeApi({ state: "open", merged: false, head }, []);
+    const { api } = fakeApi(openState(), []);
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
-      ok({ state: "open", head, checks: "pending", failedChecks: [] }),
+      ok({ state: "open", head, checks: "pending", failedChecks: [], conflicts: "no" }),
+    );
+  });
+
+  it.each([
+    [false, "yes"],
+    [null, "unknown"],
+  ] as const)("reads GitHub's mergeable %s as conflicts %s", async (mergeable, conflicts) => {
+    const { api } = fakeApi(openState(mergeable), [run("gates", "completed", "success")]);
+    expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
+      ok({ state: "open", head, checks: "success", failedChecks: [], conflicts }),
     );
   });
 
@@ -101,9 +139,33 @@ describe("gitHubPullRequestReading", () => {
       ),
     ).toEqual(err("502 Bad Gateway"));
     expect(
-      await gitHubPullRequestReading(
-        fakeApi({ state: "open", merged: false, head }, "403 Forbidden").api,
-      ).observe(taskId, pullRequest),
+      await gitHubPullRequestReading(fakeApi(openState(), "403 Forbidden").api).observe(
+        taskId,
+        pullRequest,
+      ),
     ).toEqual(err("403 Forbidden"));
+  });
+});
+
+describe("gitHubPullRequestReading findOpen", () => {
+  it("finds the open pull request of the task's branch with a read-only token", async () => {
+    const { api, calls } = fakeApi("unused", "unused", {
+      number: 7,
+      url: pullRequest.url,
+      nodeId: "PR_7",
+      title: "a title the watch does not keep",
+    });
+    expect(await gitHubPullRequestReading(api).findOpen(taskId)).toEqual(ok(pullRequest));
+    expect(calls).toEqual(["token", `find ${WATCH_TOKEN} aiorg/t-1`]);
+  });
+
+  it("finds nothing when the task's branch has no open pull request", async () => {
+    const { api } = fakeApi("unused", "unused", undefined);
+    expect(await gitHubPullRequestReading(api).findOpen(taskId)).toEqual(ok(undefined));
+  });
+
+  it("passes on GitHub's failures to list", async () => {
+    const { api } = fakeApi("unused", "unused", "502 Bad Gateway");
+    expect(await gitHubPullRequestReading(api).findOpen(taskId)).toEqual(err("502 Bad Gateway"));
   });
 });

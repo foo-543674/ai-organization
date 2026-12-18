@@ -320,6 +320,45 @@ describe("aiorg publishing commands (ADR 0007)", () => {
     );
     expect(held.out[2]).toContain("Do not wait");
   });
+  it("merges the base branch and lists the files left with conflict markers (ADR 0008)", async () => {
+    const merged = harness(
+      () =>
+        json(200, {
+          state: "merged",
+          commit: "m1",
+          base: "b1",
+          conflicts: ["README.md", "docs/a\nb.md"],
+        }),
+      ["update-branch"],
+    );
+    expect(await runCli(merged.deps)).toBe(EXIT_OK);
+    expect(merged.sent).toEqual([{ url: "/api/tasks/t-1/branch-update", body: {} }]);
+    expect(merged.out[0]).toBe("merged b1 into the task's branch as m1");
+    expect(merged.out).toContain("  README.md");
+    // A path is one line whatever it holds.
+    expect(merged.out.some((line) => line.includes("\n"))).toBe(false);
+    expect(merged.out.at(-1)).toBe(
+      "resolve every marked part in those files, then commit and push",
+    );
+    const clean = harness(
+      () => json(200, { state: "merged", commit: "m1", base: "b1", conflicts: [] }),
+      ["update-branch"],
+    );
+    expect(await runCli(clean.deps)).toBe(EXIT_OK);
+    expect(clean.out).toEqual([
+      "merged b1 into the task's branch as m1",
+      "no conflicts: push it with aiorg push",
+    ]);
+    const current = harness(
+      () => json(200, { state: "up-to-date", base: "b1" }),
+      ["update-branch"],
+    );
+    expect(await runCli(current.deps)).toBe(EXIT_OK);
+    expect(current.out).toEqual(["already up to date with b1; nothing to merge"]);
+    const extra = harness(() => json(200, {}), ["update-branch", "--message", "x"]);
+    expect(await runCli(extra.deps)).toBe(EXIT_USAGE);
+    expect(extra.sent).toEqual([]);
+  });
   it("pushes and opens a draft pull request with auto-merge", async () => {
     const pushed = harness(
       () => json(201, { state: "pushed", branch: "aiorg/t-1", commit: "c2" }),

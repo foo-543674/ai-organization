@@ -36,6 +36,7 @@ import {
   updateTaskPullRequest,
   pushTaskCode,
   readTaskChecks,
+  updateTaskBranch,
   type PublishRefused,
   type PublishTaskCodeDeps,
 } from "../../application/publish-task-code.js";
@@ -43,6 +44,7 @@ import {
   commitBody,
   pullRequestBody,
   pullRequestUpdateBody,
+  type BranchUpdateResponse,
   type PushResponse,
 } from "../../contract/code-publication.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
@@ -81,7 +83,7 @@ const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
 const PUBLISH_PATH =
-  /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request(?:\/(?:update|show))?|checks)$/;
+  /^\/api\/tasks\/([^/]+)\/(commits|push|branch-update|pull-request(?:\/(?:update|show))?|checks)$/;
 
 const forbidden = (res: ServerResponse): void => {
   sendError(res, 403, "forbidden", "Operation not permitted");
@@ -161,6 +163,14 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
       return;
     case "changed-since-approval":
       sendError(res, 409, refused.kind, "The task's commits changed while pushing; push again");
+      return;
+    case "uncommitted-changes":
+      sendError(
+        res,
+        409,
+        refused.kind,
+        "The worktree has changes not committed yet; commit them first, then update the branch",
+      );
       return;
     case "push-rejected":
       sendError(
@@ -479,6 +489,7 @@ export const createAgentListener = (
   const showPullRequest = showTaskPullRequest(deps);
   const updatePullRequest = updateTaskPullRequest(deps);
   const readChecks = readTaskChecks(deps);
+  const updateBranch = updateTaskBranch(deps);
 
   /** Commit, push, pull request and checks of the caller's task (ADR 0007). */
   const respondToPublish = async (
@@ -543,6 +554,24 @@ export const createAgentListener = (
             };
       // 202: an awaiting push is accepted, and the server pushes it once the owner approves.
       sendJson(res, response.state === "pushed" ? 201 : 202, response);
+      return;
+    } else if (action === "branch-update") {
+      const updated = await updateBranch(caller);
+      if (!updated.ok) {
+        sendPublishRefusal(res, updated.error);
+        return;
+      }
+      const done = updated.value;
+      const response: BranchUpdateResponse =
+        done.kind === "up-to-date"
+          ? { state: "up-to-date", base: done.base }
+          : {
+              state: "merged",
+              commit: done.commit,
+              base: done.base,
+              conflicts: [...done.conflicts],
+            };
+      sendJson(res, 200, response);
       return;
     } else if (action === "pull-request/show") {
       result = await showPullRequest(caller);

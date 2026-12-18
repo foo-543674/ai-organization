@@ -167,6 +167,13 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
       return made.ok ? made : err(made.error);
     },
 
+    updateBranch: async (work) => {
+      const reader = options.readerOf(work);
+      if (reader === undefined) return err({ kind: "run-not-found" });
+      const updated = await options.worktrees.updateBranch(work.taskId, reader, options.author);
+      return updated.ok ? updated : err(updated.error);
+    },
+
     push: async (work, approved) => {
       const content = await forbidden();
       if (!content.ok) return content;
@@ -200,8 +207,10 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
       }
       let authorization: string | undefined;
       if (options.pushesOverHttps) {
-        // GitHub asks for the permission only for changes under .github/workflows (F-0006).
-        const workflows = changes.value.files.some((file) => needsWorkflowsPermission(file.path));
+        // GitHub asks for the permission only for changes under .github/workflows (F-0006), and
+        // judges by the whole update of the branch: workflow changes a merge of the branch
+        // brought count too, though they need no approval.
+        const workflows = changes.value.updatedPaths.some(needsWorkflowsPermission);
         const token = await options.github.issueToken({ workflows });
         if (!token.ok) return githubFailed(token.error);
         authorization = gitAuthorization(token.value);

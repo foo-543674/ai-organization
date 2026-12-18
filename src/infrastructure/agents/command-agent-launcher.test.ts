@@ -6,7 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentAssignment } from "../../application/agent-launcher.js";
-import type { AgentId, EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
+import type {
+  AgentId,
+  EscalationId,
+  OrganizationId,
+  PullRequestHandoffId,
+  TaskId,
+} from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
 import type { RequestText } from "../../domain/request-text.js";
 import type { TaskWorktrees } from "../code/task-worktrees.js";
@@ -333,8 +339,8 @@ describe("commandAgentLauncher with task worktrees", () => {
     const steps: string[] = [];
     const worktree = { path: join(dir, "wt"), gitDir: join(dir, "clone.git", "worktrees", "t-1") };
     const worktrees: TaskWorktrees = {
-      prepare: (taskId) => {
-        steps.push(`prepare ${taskId}`);
+      prepare: (taskId, start) => {
+        steps.push(`prepare ${taskId}${start === "branch" ? "" : ` from ${start ?? "?"}`}`);
         return Promise.resolve(
           options.prepare === "fails"
             ? { ok: false, error: { kind: "worktree-unavailable", reason: "offline" } }
@@ -353,6 +359,7 @@ describe("commandAgentLauncher with task worktrees", () => {
       },
       removeExcept: () => Promise.resolve(),
       commit: () => Promise.reject(new Error("not used here")),
+      updateBranch: () => Promise.reject(new Error("not used here")),
       changesToPush: () => Promise.reject(new Error("not used here")),
       push: () => Promise.reject(new Error("not used here")),
       pushedCommit: () => Promise.reject(new Error("not used here")),
@@ -433,7 +440,26 @@ describe("commandAgentLauncher with task worktrees", () => {
       decisions: [],
     };
     expect(await launcher.launch(resumed)).toMatchObject({ kind: "finished" });
-    expect(steps).toContain("prepare t-1");
+    // A removed worktree starts again from what was pushed for the task, if anything was.
+    expect(steps).toContain("prepare t-1 from task-branch-if-pushed");
+  });
+
+  it("gives a run fixing the task's pull request a worktree of the pushed branch (ADR 0008)", async () => {
+    const { launcher, steps } = setup();
+    const blocked: AgentAssignment = {
+      ...assignment,
+      kind: "pull-request-blocked",
+      event: {
+        ...assignment.event,
+        kind: "pull-request-blocked",
+        handoffId: "h-1" as PullRequestHandoffId,
+      },
+      blocker: { kind: "merge-conflict" },
+      pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
+    };
+    expect(await launcher.launch(blocked)).toMatchObject({ kind: "finished" });
+    expect(steps).toContain("prepare t-1 from task-branch");
+    expect(readFileSync(join(dir, "stdin.txt"), "utf8")).toContain("aiorg update-branch");
   });
 
   it("gives no worktree to the context curator", async () => {

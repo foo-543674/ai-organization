@@ -202,6 +202,36 @@ export const settlePullRequest = (
   });
 };
 
+export interface AdoptionRefused {
+  readonly kind: "not-completed-without-pull-request";
+}
+
+/**
+ * Puts a task that completed before its pull request was recorded (before ADR 0008) back on that
+ * pull request, still open: the task awaits its outcome again, held by the agent that claimed
+ * it, with its reported artifact as the latest report. Only a completed task without a pull
+ * request outcome can be adopted; any other state is left as it is.
+ */
+export const adoptPullRequest = (
+  task: Task,
+  pullRequest: PullRequestRef,
+): Result<AwaitingPullRequestTask, AdoptionRefused> => {
+  if (task.state !== "completed" || task.pullRequest !== undefined)
+    return err({ kind: "not-completed-without-pull-request" });
+  return ok({
+    id: task.id,
+    organizationId: task.organizationId,
+    request: task.request,
+    createdAt: task.createdAt,
+    claimedBy: task.claimedBy,
+    claimedAt: task.claimedAt,
+    artifact: task.artifact,
+    state: "awaiting-pull-request",
+    reportedAt: task.completedAt,
+    pullRequest,
+  });
+};
+
 /**
  * Records that the run of the agent working on a task ended without a result. Only a task still
  * claimed by that agent can be abandoned; whether the run asked the owner for a decision (and so

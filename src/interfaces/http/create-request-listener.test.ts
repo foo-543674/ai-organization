@@ -22,6 +22,7 @@ import { sqlitePullRequestHandoffRepository } from "../../infrastructure/sqlite/
 import { createOwnerListener, createAgentListener } from "./create-request-listener.js";
 import { BODY_LIMIT_BYTES } from "./read-json-body.js";
 import type {
+  BranchUpdated,
   CodePublication,
   CommitMade,
   PublicationRefused,
@@ -58,6 +59,12 @@ let branch = { head: "c1", base: "p1" };
 let workflowFindings: readonly WorkflowFinding[] = [];
 let failNextPush = false;
 let updateRefusal: PublicationRefused | undefined;
+let branchUpdate: Result<BranchUpdated, PublicationRefused> = ok({
+  kind: "merged",
+  commit: "m1",
+  base: "b1",
+  conflicts: ["README.md"],
+});
 /** Records what reached the publication port; the port itself is tested with real git. */
 const fakePublication = (): CodePublication => ({
   commit: (work, message, replaceUnpushed) => {
@@ -124,6 +131,10 @@ const fakePublication = (): CodePublication => ({
     published.push(`checks ${work.taskId}`);
     return Promise.resolve(ok({ commit: "c1", state: "success", checks: [] }));
   },
+  updateBranch: (work) => {
+    published.push(`update-branch ${work.taskId}`);
+    return Promise.resolve(branchUpdate);
+  },
 });
 
 let server: Server;
@@ -148,6 +159,7 @@ beforeEach(async () => {
   workflowFindings = [];
   failNextPush = false;
   updateRefusal = undefined;
+  branchUpdate = ok({ kind: "merged", commit: "m1", base: "b1", conflicts: ["README.md"] });
   const deps = {
     pushHolds: sqlitePushHoldRepository(db),
     handoffs: sqlitePullRequestHandoffRepository(db),
@@ -394,6 +406,33 @@ describe("publishing a task's code (ADR 0007)", () => {
     expect((await agentPost("/api/tasks/t-1/pull-request", twoLines)).status).toBe(400);
     expect((await agentPost("/api/tasks/t-9/push", {})).status).toBe(403);
     expect(published).toEqual([]);
+  });
+  it("merges the base branch into the claimed task's branch for its executor only (ADR 0008)", async () => {
+    const path = "/api/tasks/t-1/branch-update";
+    await ownerPost("/api/requests", { text: "test" });
+    expect((await agentPost(path, {})).status).toBe(409);
+    await agentPost("/api/tasks/t-1/claim", {});
+    identity = executor("agent-a", "t-2");
+    expect((await agentPost(path, {})).status).toBe(403);
+    identity = curator;
+    expect((await agentPost(path, {})).status).toBe(403);
+    expect(published).toEqual([]);
+    identity = executor();
+    const merged = await agentPost(path, {});
+    expect(merged.status).toBe(200);
+    expect(await merged.json()).toEqual({
+      state: "merged",
+      commit: "m1",
+      base: "b1",
+      conflicts: ["README.md"],
+    });
+    branchUpdate = ok({ kind: "up-to-date", base: "b1" });
+    expect(await (await agentPost(path, {})).json()).toEqual({ state: "up-to-date", base: "b1" });
+    branchUpdate = err({ kind: "uncommitted-changes" });
+    const refused = await agentPost(path, {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: { code: "uncommitted-changes" } });
+    expect(published).toEqual(["update-branch t-1", "update-branch t-1", "update-branch t-1"]);
   });
   it("answers refused content with its locations only", async () => {
     await ownerPost("/api/requests", { text: "test" });

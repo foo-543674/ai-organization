@@ -666,6 +666,167 @@ describe("publishing a task's changes (ADR 0007)", () => {
   });
 });
 
+describe("a task's pull request that conflicts with its base branch (ADR 0008)", () => {
+  const author = { name: "aiorg[bot]", email: "1+aiorg[bot]@users.noreply.github.com" };
+  const reader = (home: string) => ({ uid: 61001, gid: 61001, home });
+  const unwrap = <T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T => {
+    if (!result.ok) throw new Error(JSON.stringify(result.error));
+    return result.value;
+  };
+  /** A task that pushed a change to the README, and a change to the same line on main since. */
+  const diverged = async () => {
+    const s = setup();
+    const worktree = await prepared(s.worktrees, "task-1");
+    writeFileSync(join(worktree.path, "README.md"), "hello from the task\n");
+    const mine = unwrap(await s.worktrees.commit("task-1", reader(s.home), "mine", author));
+    unwrap(await s.worktrees.push("task-1", mine.commit, undefined));
+    writeFileSync(join(s.upstream, "README.md"), "hello from main\n");
+    writeFileSync(join(s.upstream, "main.txt"), "only on main\n");
+    commit(s.upstream, "main moved on");
+    const main = git(["-C", s.upstream, "rev-parse", "main"]).out.trim();
+    return { ...s, worktree, mine, main };
+  };
+  const parentsOf = (upstreamOrClone: string, commitId: string) =>
+    git(["--git-dir", upstreamOrClone, "rev-list", "--parents", "-n", "1", commitId])
+      .out.trim()
+      .split(" ")
+      .slice(1);
+
+  it("merges the latest branch into the worktree, leaving conflict markers committed for the executor", async () => {
+    const { worktrees, worktree, home, mine, main, repository } = await diverged();
+    const updated = unwrap(await worktrees.updateBranch("task-1", reader(home), author));
+    expect(updated).toMatchObject({ kind: "merged", base: main, conflicts: ["README.md"] });
+    if (updated.kind !== "merged") return;
+    expect(parentsOf(repository.cloneDir, updated.commit)).toEqual([mine.commit, main]);
+    const readme = readFileSync(join(worktree.path, "README.md"), "utf8");
+    expect(readme).toContain("<<<<<<< ");
+    expect(readme).toContain("hello from the task\n=======\nhello from main\n>>>>>>> ");
+    expect(readFileSync(join(worktree.path, "main.txt"), "utf8")).toBe("only on main\n");
+    const env = agentGitEnvironment(worktree);
+    expect(git(["rev-parse", "HEAD"], env).out.trim()).toBe(updated.commit);
+    expect(git(["status", "--porcelain"], env).out).toBe("");
+    // Already merged: nothing changes.
+    expect(unwrap(await worktrees.updateBranch("task-1", reader(home), author))).toEqual({
+      kind: "up-to-date",
+      base: main,
+    });
+  });
+
+  it("checks only the resolution and the task's own commits when pushing the merge", async () => {
+    const { worktrees, worktree, home, upstream, main } = await diverged();
+    const merged = unwrap(await worktrees.updateBranch("task-1", reader(home), author));
+    writeFileSync(join(worktree.path, "README.md"), "hello from both\n");
+    const resolved = unwrap(await worktrees.commit("task-1", reader(home), "resolve", author));
+    const changes = unwrap(await worktrees.changesToPush("task-1"));
+    // main's own commit is public already, so it is not listed; the merge and the fix are.
+    expect(changes.log).not.toContain(`commit ${main}`);
+    expect(changes.log).not.toContain("only on main");
+    if (merged.kind !== "merged") throw new Error("expected a merge");
+    expect(changes.log).toContain(`commit ${merged.commit}`);
+    expect(changes.log).toContain("+hello from both");
+    unwrap(await worktrees.push("task-1", changes.head, undefined));
+    const branch = git(["-C", upstream, "rev-parse", "aiorg/task-1"]).out.trim();
+    expect(branch).toBe(resolved.commit);
+    expect(git(["-C", upstream, "merge-base", "--is-ancestor", main, branch]).code).toBe(0);
+  });
+
+  it("keeps the merge when the unpushed commits are replaced, and scans what the replacement resolved", async () => {
+    const { worktrees, worktree, home, repository, mine, main } = await diverged();
+    unwrap(await worktrees.updateBranch("task-1", reader(home), author));
+    writeFileSync(join(worktree.path, "README.md"), "a resolution with Zorblax\n");
+    unwrap(await worktrees.commit("task-1", reader(home), "resolve", author));
+    writeFileSync(join(worktree.path, "README.md"), "a clean resolution\n");
+    const replaced = unwrap(await worktrees.commit("task-1", reader(home), "clean", author, true));
+    expect(parentsOf(repository.cloneDir, replaced.commit)).toEqual([mine.commit, main]);
+    const changes = unwrap(await worktrees.changesToPush("task-1"));
+    expect(changes.log).not.toContain("Zorblax");
+    // A merge commit's own content is shown (git log shows no patch for a merge by default).
+    expect(changes.log).toContain("+a clean resolution");
+    expect(findInPushedLog(changes.log, { terms: ["clean resolution"], secrets: [] })).not.toEqual(
+      [],
+    );
+  });
+
+  it("refuses to merge while the worktree has changes not committed", async () => {
+    const { worktrees, worktree, home } = await diverged();
+    writeFileSync(join(worktree.path, "draft.txt"), "not committed\n");
+    expect(await worktrees.updateBranch("task-1", reader(home), author)).toEqual({
+      ok: false,
+      error: { kind: "uncommitted-changes" },
+    });
+    expect(readFileSync(join(worktree.path, "README.md"), "utf8")).toBe("hello from the task\n");
+  });
+
+  it("leaves the main branch's workflow changes out of the files a push reads, but not out of what it updates", async () => {
+    const s = setup();
+    const worktree = await prepared(s.worktrees, "task-1");
+    writeFileSync(join(worktree.path, "mine.txt"), "mine\n");
+    const mine = unwrap(await s.worktrees.commit("task-1", reader(s.home), "mine", author));
+    unwrap(await s.worktrees.push("task-1", mine.commit, undefined));
+    mkdirSync(join(s.upstream, "ci"));
+    writeFileSync(join(s.upstream, "ci", "main.yml"), "on main\n");
+    commit(s.upstream, "a workflow on main");
+    const merged = unwrap(await s.worktrees.updateBranch("task-1", reader(s.home), author));
+    expect(merged).toMatchObject({ kind: "merged", conflicts: [] });
+    const changes = unwrap(
+      await s.worktrees.changesToPush("task-1", (path) => path.startsWith("ci/")),
+    );
+    expect(changes.files).toEqual([]);
+    // GitHub sees the branch's update bring the workflow: the push needs the permission.
+    expect(changes.updatedPaths).toEqual(["ci/main.yml"]);
+  });
+});
+
+describe("a resumed task whose worktree was removed (ADR 0008 migration)", () => {
+  const author = { name: "aiorg[bot]", email: "1+aiorg[bot]@users.noreply.github.com" };
+  const reader = (home: string) => ({ uid: 61001, gid: 61001, home });
+
+  it("creates it again from the task's branch as pushed, and pushes on top of it", async () => {
+    const { worktrees, home, upstream } = setup();
+    const worktree = await prepared(worktrees, "task-1");
+    writeFileSync(join(worktree.path, "README.md"), "pushed by the task\n");
+    const made = await worktrees.commit("task-1", reader(home), "mine", author);
+    if (!made.ok) throw new Error("commit failed");
+    expect((await worktrees.push("task-1", made.value.commit, undefined)).ok).toBe(true);
+    // Someone else pushed on the pull request's branch meanwhile.
+    expect(git(["-C", upstream, "checkout", "-q", "aiorg/task-1"]).code).toBe(0);
+    writeFileSync(join(upstream, "other.txt"), "from a reviewer\n");
+    commit(upstream, "reviewer");
+    const remote = git(["-C", upstream, "rev-parse", "HEAD"]).out.trim();
+    expect(git(["-C", upstream, "checkout", "-q", "main"]).code).toBe(0);
+    await worktrees.removeExcept(new Set());
+
+    const again = await worktrees.prepare("task-1", "task-branch");
+    if (!again.ok) throw new Error(again.error.reason);
+    expect(readFileSync(join(again.value.path, "README.md"), "utf8")).toBe("pushed by the task\n");
+    expect(readFileSync(join(again.value.path, "other.txt"), "utf8")).toBe("from a reviewer\n");
+    expect(await worktrees.pushedCommit("task-1")).toBe(remote);
+    writeFileSync(join(again.value.path, "README.md"), "fixed again\n");
+    const next = await worktrees.commit("task-1", reader(home), "fix", author);
+    if (!next.ok) throw new Error("commit failed");
+    expect(next.value.parent).toBe(remote);
+    expect((await worktrees.push("task-1", next.value.commit, undefined)).ok).toBe(true);
+  });
+
+  it("refuses to create a worktree for a pull request whose branch is gone", async () => {
+    const { worktrees } = setup();
+    const prepared = await worktrees.prepare("task-9", "task-branch");
+    expect(prepared.ok).toBe(false);
+    if (prepared.ok) return;
+    expect(prepared.error.kind).toBe("worktree-unavailable");
+    expect(prepared.error.reason).toContain("aiorg/task-9");
+  });
+
+  it("starts a resumed task that never pushed from the latest branch", async () => {
+    const { worktrees, upstream } = setup();
+    writeFileSync(join(upstream, "README.md"), "latest\n");
+    commit(upstream, "latest");
+    const fresh = await worktrees.prepare("task-2", "task-branch-if-pushed");
+    if (!fresh.ok) throw new Error(fresh.error.reason);
+    expect(readFileSync(join(fresh.value.path, "README.md"), "utf8")).toBe("latest\n");
+  });
+});
+
 describe("changedLinesInPatch", () => {
   const patch = (...hunks: string[]) =>
     ["diff --git a/f b/f", "index 1..2 100644", "--- a/f", "+++ b/f", ...hunks, ""].join("\n");
