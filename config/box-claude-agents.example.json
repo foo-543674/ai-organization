@@ -43,6 +43,7 @@
         "Bash(aiorg escalate *)",
         "Bash(aiorg commit *)",
         "Bash(aiorg push)",
+        "Bash(aiorg update-branch)",
         "Bash(aiorg pr *)",
         "Bash(aiorg checks)",
         "Bash(git status)",

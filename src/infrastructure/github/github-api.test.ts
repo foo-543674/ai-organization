@@ -102,7 +102,7 @@ describe("the watch's reading (ADR 0008)", () => {
     const api = gitHubRepositoryApi(settings, fetchImpl);
     expect(await api.pullRequestState("tok", 5)).toEqual({
       ok: true,
-      value: { state: "closed", merged: true, head },
+      value: { state: "closed", merged: true, head, mergeable: null },
     });
     expect(seen[0]).toMatchObject({
       method: "GET",
@@ -110,6 +110,24 @@ describe("the watch's reading (ADR 0008)", () => {
     });
     expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
   });
+
+  it.each([
+    [false, false],
+    [true, true],
+    [null, null],
+  ] as const)(
+    "reads GitHub's mergeable %s (a conflict with the base is false)",
+    async (raw, read) => {
+      const head = "d".repeat(40);
+      const { fetchImpl } = fakeFetch(() =>
+        json({ number: 5, state: "open", merged: false, mergeable: raw, head: { sha: head } }),
+      );
+      expect(await gitHubRepositoryApi(settings, fetchImpl).pullRequestState("tok", 5)).toEqual({
+        ok: true,
+        value: { state: "open", merged: false, head, mergeable: read },
+      });
+    },
+  );
 
   it("refuses a pull request answer of an unexpected shape", async () => {
     const { fetchImpl } = fakeFetch(() =>

@@ -17,10 +17,51 @@ export interface WorktreeUnavailable {
   readonly reason: string;
 }
 
+/**
+ * Where a task's worktree starts when it has to be created: the latest branch (a new task), or
+ * the task's branch as it was pushed (a task resumed after its worktree was removed, ADR 0008
+ * "移行"): `task-branch` requires it, `task-branch-if-pushed` falls back to the latest branch
+ * when nothing was pushed for the task yet.
+ */
+export type WorktreeStart = "branch" | "task-branch-if-pushed" | "task-branch";
+
+/** What merging the latest branch into the task's worktree did (`aiorg update-branch`). */
+export type BranchUpdate =
+  | { readonly kind: "up-to-date"; readonly base: string }
+  | {
+      readonly kind: "merged";
+      readonly commit: string;
+      readonly base: string;
+      /** Paths left with conflict markers in the merge commit, for the executor to resolve. */
+      readonly conflicts: readonly string[];
+    };
+
+export type UpdateRefused =
+  | { readonly kind: "uncommitted-changes" }
+  | { readonly kind: "git-failed"; readonly reason: string };
+
 /** Prepares, lends and takes back the per-task worktrees of the Organization's code repository. */
 export interface TaskWorktrees {
-  /** Creates the task's worktree from the latest branch, or reuses it when the task resumes. */
-  prepare(taskId: string): Promise<Result<TaskWorktree, WorktreeUnavailable>>;
+  /**
+   * Creates the task's worktree (from where `start` says, the latest branch by default), or
+   * reuses it when the task resumes.
+   */
+  prepare(
+    taskId: string,
+    start?: WorktreeStart,
+  ): Promise<Result<TaskWorktree, WorktreeUnavailable>>;
+  /**
+   * Merges the latest branch into the task's worktree as a new commit on top of its HEAD, so a
+   * pull request that conflicts with its base branch can be fixed (ADR 0008). The worktree must
+   * have no uncommitted change. Conflicting files are committed with conflict markers, and the
+   * worktree's files are brought to the merge commit as the run's user; the executor resolves
+   * the markers and commits again. Already merged: nothing changes.
+   */
+  updateBranch(
+    taskId: string,
+    reader: WorktreeReader,
+    author: CommitAuthor,
+  ): Promise<Result<BranchUpdate, UpdateRefused>>;
   /** Hands the worktree to the run's user. Call it before the agent starts. */
   lend(worktree: TaskWorktree, uid: number): Promise<void>;
   /** Cuts every agent off the worktree. Call it before the run's user goes back to the pool. */
@@ -92,8 +133,17 @@ export interface ChangesToPush {
    * are indented by four spaces, and the patch (as text, no context lines) follows.
    */
   readonly log: string;
-  /** The changed files `selectFiles` selected, as they are at head, in git's path order. */
+  /**
+   * The changed files `selectFiles` selected, as they are at head, in git's path order: what the
+   * task itself wrote. Files a merge of the branch brought as the branch has them are left out
+   * (they are public already), so this is what the workflow approval reads.
+   */
   readonly files: readonly ChangedFile[];
+  /**
+   * Every selected path base..head changes, including the ones a merge of the branch brought:
+   * what GitHub sees the push update (it asks for the workflows permission from this).
+   */
+  readonly updatedPaths: readonly string[];
 }
 
 /**
@@ -310,6 +360,8 @@ interface GitRun {
   readonly stdoutLimit?: number;
   /** The git program; `git` from the base PATH when absent. */
   readonly program?: string;
+  /** Exit status 1 is a result too, not a failure (git merge-tree's "with conflicts"). */
+  readonly exitOneIsResult?: boolean;
 }
 
 /**
@@ -359,6 +411,7 @@ const settle = (
   child: ReturnType<typeof startGit>,
   command: string,
   stdout: () => Result<string, string>,
+  exitOneIsResult = false,
 ): Promise<Result<string, string>> =>
   new Promise((resolve) => {
     let output = "";
@@ -369,7 +422,7 @@ const settle = (
       resolve(err(`${command} could not start: ${error.message}`));
     });
     child.on("close", (code, signal) => {
-      if (code === 0) resolve(stdout());
+      if (code === 0 || (code === 1 && exitOneIsResult)) resolve(stdout());
       else {
         const how = signal ?? `exit ${String(code)}`;
         resolve(err(`${command} failed (${how}): ${output.trim()}`));
@@ -397,7 +450,12 @@ const git = (run: GitRun): Promise<Result<string, string>> => {
   });
   child.stdin?.on("error", () => undefined);
   child.stdin?.end(run.input);
-  return settle(child, command, () => ok(Buffer.concat(chunks).toString("utf8"))).then((result) =>
+  return settle(
+    child,
+    command,
+    () => ok(Buffer.concat(chunks).toString("utf8")),
+    run.exitOneIsResult,
+  ).then((result) =>
     overflow ? err(`${command} printed more than ${String(limit)} bytes`) : result,
   );
 };
@@ -556,14 +614,62 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     return ok(undefined);
   };
 
-  const createWorktree = async (path: string): Promise<Result<void, string>> => {
+  /**
+   * Whether the remote has the task's branch: something was pushed for the task. Asked only when
+   * a resumed task's worktree has to be created again.
+   */
+  const remoteHasTaskBranch = async (
+    taskId: string,
+    credentials: Readonly<Record<string, string>>,
+  ): Promise<Result<boolean, string>> => {
+    const listed = await git({
+      args: [
+        "--git-dir",
+        cloneDir,
+        "ls-remote",
+        "--heads",
+        "origin",
+        `refs/heads/${taskBranch(taskId)}`,
+      ],
+      cwd: home,
+      timeoutMs: timeouts.network,
+      env: credentials,
+      stdoutLimit: 64 * 1024,
+      ...(options.networkGit === undefined ? {} : { program: options.networkGit }),
+    });
+    if (!listed.ok) return listed;
+    // ls-remote matches the pattern at the end of a ref name; only the exact branch counts.
+    const exact = `\trefs/heads/${taskBranch(taskId)}`;
+    return ok(listed.value.split("\n").some((line) => line.endsWith(exact)));
+  };
+
+  const createWorktree = async (
+    path: string,
+    taskId: string,
+    start: WorktreeStart,
+  ): Promise<Result<void, string>> => {
     const credentials = await readCredentials();
     if (!credentials.ok) return credentials;
     const cloned = await ensureClone(credentials.value);
     if (!cloned.ok) return cloned;
     const branchRef = `refs/heads/${repository.branch}`;
+    const refspecs = [`+${branchRef}:${branchRef}`];
+    let from = branchRef;
+    if (start !== "branch") {
+      const pushed = await remoteHasTaskBranch(taskId, credentials.value);
+      if (!pushed.ok) return pushed;
+      if (pushed.value) {
+        // The task's branch as it is public now (also when someone else pushed to it) becomes
+        // the last pushed commit, so later pushes fast-forward it.
+        const pushedRef = `refs/aiorg/pushed/${taskId}`;
+        refspecs.push(`+refs/heads/${taskBranch(taskId)}:${pushedRef}`);
+        from = pushedRef;
+      } else if (start === "task-branch") {
+        return err(`the task's branch ${taskBranch(taskId)} is not in the repository`);
+      }
+    }
     const fetched = await runNetworkGit(
-      ["--git-dir", cloneDir, "fetch", "--no-tags", "origin", `+${branchRef}:${branchRef}`],
+      ["--git-dir", cloneDir, "fetch", "--no-tags", "origin", ...refspecs],
       credentials.value,
     );
     if (!fetched.ok) return fetched;
@@ -571,13 +677,16 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     await rm(path, { recursive: true, force: true });
     await runGit(["--git-dir", cloneDir, "worktree", "prune"], home, timeouts.local);
     return runGit(
-      ["--git-dir", cloneDir, "worktree", "add", "--detach", "--", path, branchRef],
+      ["--git-dir", cloneDir, "worktree", "add", "--detach", "--", path, from],
       home,
       timeouts.local,
     );
   };
 
-  const prepare = (taskId: string): Promise<Result<TaskWorktree, WorktreeUnavailable>> =>
+  const prepare = (
+    taskId: string,
+    start: WorktreeStart = "branch",
+  ): Promise<Result<TaskWorktree, WorktreeUnavailable>> =>
     inTurn(async () => {
       const unavailable = (reason: string) =>
         err({ kind: "worktree-unavailable", reason } as const);
@@ -599,7 +708,7 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
           },
         );
         if (existing === undefined || !adminExists) {
-          const created = await createWorktree(path);
+          const created = await createWorktree(path, taskId, start);
           if (!created.ok) return unavailable(created.error);
           const admin = await lstat(join(gitDir, "gitdir"));
           if (!admin.isFile()) return unavailable("worktree admin directory is missing");
@@ -736,6 +845,147 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     return OBJECT_ID.test(base) ? ok(base) : err("git merge-base printed no commit id");
   };
 
+  const isAncestor = async (ancestor: string, of: string): Promise<boolean> =>
+    (await asServer(["--git-dir", cloneDir, "merge-base", "--is-ancestor", ancestor, of])).ok;
+
+  /** The ref of the branch commit last merged into the task's worktree (updateBranch). */
+  const mergedRef = (taskId: string): string => `refs/aiorg/merged/${taskId}`;
+
+  /**
+   * The branch commit updateBranch last merged into the task, if HEAD holds that merge and
+   * `since` does not (so the merge is among the commits after `since`).
+   */
+  const mergedSince = async (
+    taskId: string,
+    head: string,
+    since: string,
+  ): Promise<string | undefined> => {
+    const merged = await objectId(cloneDir, `${mergedRef(taskId)}^{commit}`);
+    if (merged === undefined) return undefined;
+    return (await isAncestor(merged, head)) && !(await isAncestor(merged, since))
+      ? merged
+      : undefined;
+  };
+
+  const updateBranch = (
+    taskId: string,
+    reader: WorktreeReader,
+    author: CommitAuthor,
+  ): Promise<Result<BranchUpdate, UpdateRefused>> =>
+    inTurn(async () => {
+      const failed = (reason: string) => err({ kind: "git-failed", reason } as const);
+      if (!validTaskId(taskId)) return failed("task id cannot name a worktree");
+      const adminDir = join(cloneDir, "worktrees", taskId);
+      const head = await objectId(adminDir, "HEAD^{commit}");
+      if (head === undefined) return failed("the task's worktree has no commit checked out");
+      // Git reads and writes the worktree as the run's user, with a scratch index and object
+      // dir in its home, as for a commit (never as the server in a tree the agent can change).
+      const scratch = join(reader.home, `.aiorg-update-${randomUUID()}`);
+      const user = options.switchUser === false ? undefined : { uid: reader.uid, gid: reader.gid };
+      const readerRun = (args: readonly string[], extra?: Partial<GitRun>): GitRun => ({
+        args: [...READER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...args],
+        cwd: reader.home,
+        timeoutMs: timeouts.network,
+        ...(user === undefined ? {} : { user }),
+        env: {
+          GIT_DIR: adminDir,
+          GIT_WORK_TREE: join(worktreesDir, taskId),
+          GIT_INDEX_FILE: join(scratch, "index"),
+          GIT_OBJECT_DIRECTORY: join(scratch, "objects"),
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: join(cloneDir, "objects"),
+        },
+        ...extra,
+      });
+      const initialized = await git({
+        args: ["init", "--quiet", "--bare", "--template=", scratch],
+        cwd: reader.home,
+        timeoutMs: timeouts.local,
+        ...(user === undefined ? {} : { user }),
+      });
+      if (!initialized.ok) return failed(initialized.error);
+      // Only a worktree whose changes are all committed is merged: the merge replaces its files.
+      for (const args of [
+        ["read-tree", head],
+        ["add", "--all"],
+      ]) {
+        const step = await git(readerRun(args));
+        if (!step.ok) return failed(step.error);
+      }
+      const written = await git(readerRun(["write-tree"], { stdoutLimit: 1024 }));
+      if (!written.ok) return failed(written.error);
+      if (written.value.trim() !== (await objectId(cloneDir, `${head}^{tree}`)))
+        return err({ kind: "uncommitted-changes" } as const);
+
+      const credentials = await readCredentials();
+      if (!credentials.ok) return failed(credentials.error);
+      const branchRef = `refs/heads/${repository.branch}`;
+      const fetched = await runNetworkGit(
+        ["--git-dir", cloneDir, "fetch", "--no-tags", "origin", `+${branchRef}:${branchRef}`],
+        credentials.value,
+      );
+      if (!fetched.ok) return failed(fetched.error);
+      const base = await objectId(cloneDir, `${branchRef}^{commit}`);
+      if (base === undefined) return failed(`${repository.branch} has no commit`);
+      if (await isAncestor(base, head)) return ok({ kind: "up-to-date", base } as const);
+
+      // The merge is worked out in the server's clone, never in the worktree. Exit 1 means
+      // conflicts: the tree then holds the conflicting files with conflict markers.
+      const mergeTree = await git({
+        args: [
+          "--git-dir",
+          cloneDir,
+          "merge-tree",
+          "--write-tree",
+          "--name-only",
+          "-z",
+          "--no-messages",
+          head,
+          base,
+        ],
+        cwd: home,
+        timeoutMs: timeouts.local,
+        stdoutLimit: LOG_LIMIT,
+        exitOneIsResult: true,
+      });
+      if (!mergeTree.ok) return failed(mergeTree.error);
+      const [tree = "", ...paths] = mergeTree.value.split("\0");
+      if (!OBJECT_ID.test(tree)) return failed("git merge-tree printed no tree id");
+      const conflicts = [...new Set(paths.filter((path) => path !== ""))];
+      const committed = await git({
+        args: ["--git-dir", cloneDir, "commit-tree", "--no-gpg-sign", tree, "-p", head, "-p", base],
+        cwd: home,
+        timeoutMs: timeouts.local,
+        env: {
+          GIT_AUTHOR_NAME: author.name,
+          GIT_AUTHOR_EMAIL: author.email,
+          GIT_COMMITTER_NAME: author.name,
+          GIT_COMMITTER_EMAIL: author.email,
+        },
+        input: `Merge branch '${repository.branch}' into ${taskBranch(taskId)}\n`,
+        stdoutLimit: 1024,
+      });
+      if (!committed.ok) return failed(committed.error);
+      const merge = committed.value.trim();
+      if (!OBJECT_ID.test(merge)) return failed("git commit-tree printed no commit id");
+      // Remembered before HEAD moves: it counts only once it is an ancestor of HEAD (mergedSince),
+      // so a failure at any later step leaves the next push checked as a whole.
+      const remembered = await runGit(
+        ["--git-dir", cloneDir, "update-ref", mergedRef(taskId), base],
+        home,
+        timeouts.local,
+      );
+      if (!remembered.ok) return failed(remembered.error);
+      // The files go to the merge commit as the run's user. A two-tree merge from HEAD (which
+      // the scratch index matched above, with the files' stat data) writes only the files the
+      // merge changes and removes those it removes, and refuses, rather than overwriting, a file
+      // the run changed or created since the check (the run's tools may still be working).
+      const checkedOut = await git(readerRun(["read-tree", "-m", "-u", head, merge]));
+      if (!checkedOut.ok) return failed(checkedOut.error);
+      const moved = await moveHead(adminDir, merge, head);
+      if (!moved.ok) return failed(moved.error);
+      return ok({ kind: "merged", commit: merge, base, conflicts } as const);
+    });
+
   /** Moves the worktree's HEAD (and its index) from `from` to `to`; no files are touched. */
   const moveHead = async (adminDir: string, to: string, from: string) => {
     for (const args of [
@@ -783,6 +1033,10 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     const start = replaceUnpushed ? await publishedStart(taskId, head) : ok(head);
     if (!start.ok) return failed(start.error);
     const parent = start.value;
+    // Replacing commits that include a merge of the branch keeps that merge: else the pull
+    // request would conflict again (ADR 0008).
+    const merged = replaceUnpushed ? await mergedSince(taskId, head, parent) : undefined;
+    const parents = merged === undefined ? [parent] : [parent, merged];
     const user = options.switchUser === false ? undefined : { uid: reader.uid, gid: reader.gid };
     const readerRun = (args: readonly string[], extra?: Partial<GitRun>): GitRun => ({
       args: [...READER_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...args],
@@ -831,7 +1085,7 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     };
     const base = readerRun([]);
     const committed = await git(
-      readerRun(["commit-tree", "--no-gpg-sign", tree, "-p", parent], {
+      readerRun(["commit-tree", "--no-gpg-sign", tree, ...parents.flatMap((id) => ["-p", id])], {
         env: { ...base.env, ...identity },
         input: `${message}\n`,
         stdoutLimit: 1024,
@@ -843,7 +1097,7 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     // The server takes only a pack of the new objects, through a pipe, and checks it.
     const imported = await pipeGit(
       readerRun(["pack-objects", "--stdout", "--revs", "--quiet"], {
-        input: `${created}\n^${parent}\n`,
+        input: `${created}\n${parents.map((id) => `^${id}\n`).join("")}`,
       }),
       {
         args: ["--git-dir", cloneDir, "unpack-objects", "-q", "--strict"],
@@ -856,11 +1110,17 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
     const header = await asServer(["--git-dir", cloneDir, "cat-file", "commit", created]);
     if (!header.ok) return failed(header.error);
     const lines = header.value.split("\n");
-    const parents = lines.filter((line) => line.startsWith("parent ")).map((line) => line.slice(7));
-    if (lines[0] !== `tree ${tree}` || parents.length !== 1 || parents[0] !== parent)
+    const madeParents = lines
+      .filter((line) => line.startsWith("parent "))
+      .map((line) => line.slice(7));
+    if (
+      lines[0] !== `tree ${tree}` ||
+      madeParents.length !== parents.length ||
+      madeParents.some((id, index) => id !== parents[index])
+    )
       return failed("the imported commit is not the one the worktree's changes made");
     const connected = await asServer(
-      ["--git-dir", cloneDir, "rev-list", "--objects", created, "--not", parent],
+      ["--git-dir", cloneDir, "rev-list", "--objects", created, "--not", ...parents],
       LOG_LIMIT,
     );
     if (!connected.ok) return failed(connected.error);
@@ -960,6 +1220,9 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
       if (!start.ok) return failed(start.error);
       const base = start.value;
       if (base === head) return err({ kind: "nothing-to-push" });
+      // A merge of the branch (updateBranch) brings the branch's own commits, which are public
+      // already: they are left out of what is checked.
+      const merged = await mergedSince(taskId, head, base);
       const log = await asServer(
         [
           // Paths as they are (UTF-8), not octal escapes, so terms in file names are found.
@@ -970,6 +1233,9 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
           "log",
           "--reverse",
           "--patch",
+          // A merge commit shows what it changed beyond merging its parents by itself (the
+          // resolution of conflicts); without this, git log shows no patch for a merge at all.
+          "--diff-merges=remerge",
           "--text",
           "--no-ext-diff",
           "--no-textconv",
@@ -978,14 +1244,36 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
           "--unified=0",
           "--format=commit %H%n%w(0,4,4)%B",
           `${base}..${head}`,
+          ...(merged === undefined ? [] : ["--not", merged]),
         ],
         LOG_LIMIT,
       );
       if (!log.ok) return failed(log.error);
-      if (selectFiles === undefined) return ok({ head, base, log: log.value, files: [] });
+      if (selectFiles === undefined)
+        return ok({ head, base, log: log.value, files: [], updatedPaths: [] });
       const files = await readChangedFiles(base, head, selectFiles);
       if (!files.ok) return failed(files.error);
-      return ok({ head, base, log: log.value, files: files.value });
+      // Deleted paths too (readChangedFiles reads only files present at head): removing a
+      // workflow is a workflow change for GitHub as well.
+      const allPaths = await asServer(
+        ["--git-dir", cloneDir, "diff", "--name-only", "-z", "--no-renames", base, head],
+        LOG_LIMIT,
+      );
+      if (!allPaths.ok) return failed(allPaths.error);
+      const updatedPaths = allPaths.value
+        .split("\0")
+        .filter((path) => path !== "" && selectFiles(path));
+      if (merged === undefined)
+        return ok({ head, base, log: log.value, files: files.value, updatedPaths });
+      // A file as the merged branch has it is public already; only the task's own versions count.
+      const ownPaths = await asServer(
+        ["--git-dir", cloneDir, "diff", "--name-only", "-z", "--no-renames", merged, head],
+        LOG_LIMIT,
+      );
+      if (!ownPaths.ok) return failed(ownPaths.error);
+      const own = new Set(ownPaths.value.split("\0"));
+      const kept = files.value.filter((file) => own.has(file.path));
+      return ok({ head, base, log: log.value, files: kept, updatedPaths });
     });
 
   const push = (
@@ -1021,5 +1309,15 @@ export const taskWorktrees = (repository: CodeRepository, options: Options): Tas
       ? objectId(cloneDir, `refs/aiorg/pushed/${taskId}^{commit}`)
       : Promise.resolve(undefined);
 
-  return { prepare, lend, takeBack, removeExcept, commit, changesToPush, push, pushedCommit };
+  return {
+    prepare,
+    lend,
+    takeBack,
+    removeExcept,
+    commit,
+    updateBranch,
+    changesToPush,
+    push,
+    pushedCommit,
+  };
 };

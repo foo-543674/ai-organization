@@ -5,6 +5,7 @@ import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
 import {
   abandonTask,
+  adoptPullRequest,
   claimTask,
   heldBy,
   openTask,
@@ -289,6 +290,52 @@ describe("settlePullRequest", () => {
     expect(settlePullRequest(task(), "merged", merged)).toEqual({
       ok: false,
       error: { kind: "not-awaiting-pull-request", state },
+    });
+  });
+});
+
+describe("adoptPullRequest (ADR 0008 migration)", () => {
+  it("puts a task completed without a pull request back on its open one, held by the same agent", () => {
+    expect(adoptPullRequest(completedByAlice(), pullRequest)).toEqual({
+      ok: true,
+      value: {
+        ...facts,
+        state: "awaiting-pull-request",
+        claimedBy: alice,
+        claimedAt: at,
+        reportedAt: done,
+        artifact,
+        pullRequest,
+      },
+    });
+  });
+
+  it("lets the adopted task be settled like one that reported with its pull request", () => {
+    const adopted = adoptPullRequest(completedByAlice(), pullRequest);
+    if (!adopted.ok) throw new Error("adoption should succeed");
+    expect(settlePullRequest(adopted.value, "merged", merged)).toEqual(
+      settlePullRequest(awaitingByAlice(), "merged", merged),
+    );
+  });
+
+  it("refuses a task completed with its pull request's outcome", () => {
+    const settled = settlePullRequest(awaitingByAlice(), "merged", merged);
+    if (!settled.ok) throw new Error("settlement should succeed");
+    expect(adoptPullRequest(settled.value, pullRequest)).toEqual({
+      ok: false,
+      error: { kind: "not-completed-without-pull-request" },
+    });
+  });
+
+  it.each([
+    ["unclaimed", () => openTask(facts)],
+    ["claimed", claimedByAlice],
+    ["awaiting", awaitingByAlice],
+    ["abandoned", abandonedByAlice],
+  ] as const)("refuses a %s task", (_state, task) => {
+    expect(adoptPullRequest(task(), pullRequest)).toEqual({
+      ok: false,
+      error: { kind: "not-completed-without-pull-request" },
     });
   });
 });

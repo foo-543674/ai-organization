@@ -97,6 +97,34 @@ case "$request" in
     aiorg report --artifact-file "$out"
     exit 0
     ;;
+  *adopt-probe*)
+    # A task of before ADR 0008 (its pull request opened outside the server's record, the test
+    # opens it): the first run pushes and reports without aiorg pr, so the task completes. After
+    # the server adopts the pull request and main moves on, the run resumed on the conflict
+    # merges main with aiorg update-branch, resolves the README and pushes.
+    out="$HOME/adopt.txt"
+    readme="$AIORG_WORKTREE/README.md"
+    case "$request" in
+      *'Your pull request is blocked: it conflicts'*)
+        printf 'resumed by %s on a conflict\n' "$AIORG_AGENT_ID" >"$out"
+        aiorg update-branch >>"$out"
+        grep -c '^<<<<<<< ' "$readme" | sed 's/^/conflict markers: /' >>"$out"
+        printf '# fixture\nresolved\n' >"$readme"
+        printf 'Resolve the README\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        aiorg push >>"$out"
+        aiorg report --artifact-file "$out"
+        exit 0
+        ;;
+    esac
+    aiorg claim >/dev/null
+    printf '# fixture\nfrom the task\n' >"$readme"
+    printf 'Change the README\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >"$out"
+    aiorg push >>"$out"
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *workflow-probe*)
     # Adds a workflow through the server (ADR 0007). One that reads a secret is held for the
     # owner's approval: the push prints the escalation and the agent goes on. With "moves-on" it

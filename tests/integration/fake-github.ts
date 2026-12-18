@@ -7,7 +7,8 @@ import type { AddressInfo } from "node:net";
 // A stand-in for the GitHub API the server publishes through (ADR 0007), served from the test
 // process. It checks the App's JWT and the installation token like GitHub would, and plays CI:
 // a pushed commit whose README.md contains "BROKEN" fails the "gates" check, with a job log.
-// A pull request with auto-merge on is merged once its head passes (ADR 0008).
+// A pull request whose head does not merge into main without conflicts is not mergeable, and
+// one with auto-merge on is merged once its head passes and is mergeable (ADR 0008).
 
 export const FAKE_REPOSITORY = "octo/fixture";
 export const FAKE_APP_ID = "4242";
@@ -28,6 +29,11 @@ export interface FakeGitHub {
   readonly privateKeyPem: string;
   /** Every request, in order. */
   readonly requests: readonly FakeRequest[];
+  /**
+   * Opens a pull request as someone would on GitHub, outside the server (as the executors of
+   * before ADR 0008 did, with nothing recorded): returns its number.
+   */
+  openPullRequest(pull: { readonly head: string; readonly autoMerge: boolean }): number;
   close(): Promise<void>;
 }
 
@@ -68,6 +74,25 @@ const gitOutput = (upstream: string, args: readonly string[]): Promise<string> =
 
 const readmeAt = (upstream: string, commit: string): Promise<string> =>
   gitOutput(upstream, ["show", `${commit}:README.md`]);
+
+/** Whether the commit merges into main without conflicts (GitHub's `mergeable`). */
+const mergesCleanly = (upstream: string, commit: string): Promise<boolean> =>
+  new Promise((done) => {
+    execFile(
+      "git",
+      ["--git-dir", `${upstream}/.git`, "merge-tree", "--write-tree", "main", commit],
+      {
+        env: {
+          PATH: process.env["PATH"],
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        },
+      },
+      (error) => {
+        done(error === null);
+      },
+    );
+  });
 
 /** The commit the upstream's branch points at, or "" if there is no such branch. */
 const branchHead = async (upstream: string, branch: string): Promise<string> =>
@@ -158,7 +183,7 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     if (method === "GET" && target.pathname === `${repo}/pulls`) {
       const head = target.searchParams.get("head") ?? "";
       const open = pulls.filter(
-        (pull) => `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
+        (pull) => !pull.merged && `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
       );
       const listed = open.map((pull) => ({
         ...pullResponse(pull),
@@ -202,7 +227,8 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       const pull = pulls.find((item) => target.pathname === `${repo}/pulls/${String(item.number)}`);
       if (pull === undefined) return send(res, 404, { message: "Not Found" });
       const sha = await branchHead(upstream, pull.head);
-      if (pull.autoMerge && !pull.merged && sha !== "") {
+      const mergeable = sha !== "" && (await mergesCleanly(upstream, sha));
+      if (pull.autoMerge && !pull.merged && mergeable) {
         const verdict = await verdictOf(sha);
         pull.merged = !verdict.broken && !verdict.incomplete;
       }
@@ -210,6 +236,7 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
         ...pullResponse(pull),
         state: pull.merged ? "closed" : "open",
         merged: pull.merged,
+        mergeable: pull.merged ? null : mergeable,
         head: { ref: pull.head, sha },
       });
     }
@@ -287,6 +314,18 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     url,
     privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
     requests,
+    openPullRequest: ({ head, autoMerge }) => {
+      const number = pulls.length + 1;
+      pulls.push({
+        number,
+        head,
+        title: "Opened before ADR 0008",
+        body: "Done.",
+        autoMerge,
+        merged: false,
+      });
+      return number;
+    },
     close: async () => {
       server.closeAllConnections();
       await new Promise<void>((done) => {

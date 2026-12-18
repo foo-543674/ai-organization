@@ -63,6 +63,7 @@ const setup = async () => {
     publication: {
       commit: notConfigured,
       push: notConfigured,
+      updateBranch: notConfigured,
       openPullRequest: notConfigured,
       updatePullRequest: notConfigured,
       readPullRequest: notConfigured,

@@ -50,6 +50,8 @@ export type PublicationRefused =
     }
   /** The task's commits are no longer the approved ones; nothing was pushed. */
   | { readonly kind: "changed-since-approval" }
+  /** The worktree has changes not committed yet, so the base branch is not merged into it. */
+  | { readonly kind: "uncommitted-changes" }
   | { readonly kind: "git-failed"; readonly reason: string }
   | { readonly kind: "github-failed"; readonly reason: string };
 
@@ -62,6 +64,17 @@ export interface BranchPushed {
   readonly branch: string;
   readonly commit: string;
 }
+
+/** What merging the base branch into the task's branch did (ADR 0008). */
+export type BranchUpdated =
+  | { readonly kind: "up-to-date"; readonly base: string }
+  | {
+      readonly kind: "merged";
+      readonly commit: string;
+      readonly base: string;
+      /** Paths committed with conflict markers, for the executor to resolve and commit. */
+      readonly conflicts: readonly string[];
+    };
 
 export interface PullRequestUpdate {
   readonly title: PullRequestTitle;
@@ -154,6 +167,12 @@ export interface CodePublication {
    * are refused (`changed-since-approval`), and commits already pushed are reported as pushed.
    */
   push(work: TaskWork, approved?: PushedCommits): Promise<Result<BranchPushed, PublicationRefused>>;
+  /**
+   * Merges the latest base branch into the task's worktree as a commit, so a pull request that
+   * conflicts with its base can be fixed: conflicting files are committed with conflict markers
+   * for the executor to resolve. Nothing is pushed; the executor pushes after resolving.
+   */
+  updateBranch(work: TaskWork): Promise<Result<BranchUpdated, PublicationRefused>>;
   openPullRequest(
     work: TaskWork,
     request: PullRequestRequest,

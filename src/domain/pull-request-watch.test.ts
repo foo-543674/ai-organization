@@ -4,6 +4,7 @@ import {
   causeKeyOf,
   checksFailed,
   decideWatchStep,
+  mergeConflict,
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
   type LastHandoff,
   type PullRequestObservation,
@@ -15,6 +16,17 @@ const failing = (checks: readonly string[], at = head): PullRequestObservation =
   head: at,
   checks: "failure",
   failedChecks: checks,
+  conflicts: "no",
+});
+const conflicting = (
+  checks: "pending" | "success" | "failure" = "success",
+  at = head,
+): PullRequestObservation => ({
+  state: "open",
+  head: at,
+  checks,
+  failedChecks: checks === "failure" ? ["gates"] : [],
+  conflicts: "yes",
 });
 const handedBack = (overrides: Partial<LastHandoff> = {}): LastHandoff => ({
   causeKey: causeKeyOf(checksFailed(["gates"])),
@@ -87,7 +99,7 @@ describe("decideWatchStep", () => {
   it.each(["pending", "success"] as const)("does nothing while the checks are %s", (checks) => {
     expect(
       decideWatchStep({
-        observation: { state: "open", head, checks, failedChecks: [] },
+        observation: { state: "open", head, checks, failedChecks: [], conflicts: "no" },
         last: undefined,
         awaitsDecision: false,
       }),
@@ -108,6 +120,63 @@ describe("decideWatchStep", () => {
     expect(
       decideWatchStep({ observation: failing(["gates"]), last: undefined, awaitsDecision: true }),
     ).toEqual({ kind: "none" });
+    expect(
+      decideWatchStep({ observation: conflicting(), last: undefined, awaitsDecision: true }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it.each(["pending", "success", "failure"] as const)(
+    "hands a conflict with the base branch back first, whatever the checks (%s)",
+    (checks) => {
+      expect(
+        decideWatchStep({
+          observation: conflicting(checks),
+          last: undefined,
+          awaitsDecision: false,
+        }),
+      ).toEqual({ kind: "blocked", blocker: mergeConflict, head });
+    },
+  );
+
+  it("does not hand back a conflict GitHub has not worked out yet", () => {
+    expect(
+      decideWatchStep({
+        observation: {
+          state: "open",
+          head,
+          checks: "success",
+          failedChecks: [],
+          conflicts: "unknown",
+        },
+        last: undefined,
+        awaitsDecision: false,
+      }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("hands the same conflict back again only once the run on it has ended", () => {
+    const last = handedBack({ causeKey: causeKeyOf(mergeConflict) });
+    expect(decideWatchStep({ observation: conflicting(), last, awaitsDecision: false })).toEqual({
+      kind: "none",
+    });
+    expect(
+      decideWatchStep({
+        observation: conflicting(),
+        last: { ...last, runEnded: true },
+        awaitsDecision: false,
+      }),
+    ).toEqual({ kind: "blocked", blocker: mergeConflict, head });
+  });
+
+  it("hands failing checks back as a new cause once the conflict is resolved", () => {
+    const last = handedBack({ causeKey: causeKeyOf(mergeConflict) });
+    expect(
+      decideWatchStep({
+        observation: failing(["gates"], "b".repeat(40)),
+        last,
+        awaitsDecision: false,
+      }),
+    ).toEqual({ kind: "blocked", blocker: checksFailed(["gates"]), head: "b".repeat(40) });
   });
 
   it("does not hand the same failure of the same head back while the run on it goes on", () => {

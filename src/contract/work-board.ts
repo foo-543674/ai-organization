@@ -65,6 +65,9 @@ export const workBoardTask = z.discriminatedUnion("state", [
      */
     blocker: z
       .object({
+        /** Its head's checks did not pass, or it conflicts with its base branch (ADR 0008). */
+        cause: z.enum(["checks-failed", "merge-conflict"]),
+        /** The checks that did not pass; empty for a conflict. */
         checks: z.array(z.string()),
         handedAt: z.iso.datetime(),
         /** Whether the owner was asked instead of the executor (the same cause failed again). */
@@ -120,6 +123,7 @@ export const errorCode = z.enum([
   // A push held for the owner's approval (workflow changes that may reach secrets, ADR 0007).
   "workflow-needs-approval",
   "changed-since-approval",
+  "uncommitted-changes",
   "push-rejected",
   "push-awaits-approval",
   "push-decision-required",

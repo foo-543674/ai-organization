@@ -289,6 +289,7 @@ describe("App", () => {
       artifact: "README を直した",
       pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
       blocker: {
+        cause: "checks-failed",
         checks: ["gates", "lint"],
         handedAt: "2026-12-14T00:03:00.000Z",
         askedOwner: false,
@@ -305,6 +306,28 @@ describe("App", () => {
       ),
     ).toBeDefined();
     expect(screen.getByText("README を直した")).toBeDefined();
+  });
+
+  it("shows a task whose pull request conflicted with its base branch", async () => {
+    const awaiting: WorkBoardTask = {
+      ...claimed,
+      state: "awaiting-pull-request",
+      reportedAt: "2026-12-14T00:02:00.000Z",
+      artifact: "README を直した",
+      pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
+      blocker: {
+        cause: "merge-conflict",
+        checks: [],
+        handedAt: "2026-12-14T00:03:00.000Z",
+        askedOwner: false,
+      },
+    };
+    render(<App api={fakeApi([awaiting]).api} />);
+    expect(
+      await screen.findByText(
+        "最後の止まり: 遂行役に直しを頼みました (base のブランチと衝突していました)",
+      ),
+    ).toBeDefined();
   });
 
   it("shows a task completed by its merged pull request", async () => {

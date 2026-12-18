@@ -36,7 +36,11 @@ export const toWorkBoardTask = (task: Task, lastHandoff?: PullRequestHandoff): W
           ? {}
           : {
               blocker: {
-                checks: [...lastHandoff.blocker.checks],
+                cause: lastHandoff.blocker.kind,
+                checks:
+                  lastHandoff.blocker.kind === "checks-failed"
+                    ? [...lastHandoff.blocker.checks]
+                    : [],
                 handedAt: lastHandoff.handedAt.toISOString(),
                 askedOwner: lastHandoff.escalationId !== undefined,
               },

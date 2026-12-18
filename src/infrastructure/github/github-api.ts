@@ -95,6 +95,11 @@ export interface PullRequestState {
   readonly merged: boolean;
   /** The commit at the head of the pull request. */
   readonly head: string;
+  /**
+   * GitHub's `mergeable`: false when the pull request conflicts with its base branch, null while
+   * GitHub has not worked it out yet (it starts on a read of the pull request).
+   */
+  readonly mergeable: boolean | null;
 }
 
 /** Calls GitHub's API for the Organization's code repository. */
@@ -344,12 +349,18 @@ export const gitHubRepositoryApi = (
           state: z.enum(["open", "closed"]),
           merged: z.boolean(),
           head: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }),
+          mergeable: z.boolean().nullable().optional(),
         }),
         `${settings.apiUrl}${repoPath}/pulls/${String(number)}`,
         { method: "GET", authorization: bearer(token) },
       );
       return read.ok
-        ? ok({ state: read.value.state, merged: read.value.merged, head: read.value.head.sha })
+        ? ok({
+            state: read.value.state,
+            merged: read.value.merged,
+            head: read.value.head.sha,
+            mergeable: read.value.mergeable ?? null,
+          })
         : read;
     },
 

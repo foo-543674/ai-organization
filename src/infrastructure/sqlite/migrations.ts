@@ -212,4 +212,63 @@ export const migrations: readonly string[] = [
    DROP TABLE events;
    ALTER TABLE events_next RENAME TO events;
    CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
+  // A pull request that conflicts with its base branch is a cause of its own (ADR 0008), so the
+  // hand-offs are rebuilt with the wider CHECK. Their child, events, is rebuilt with them: it is
+  // copied to a table that references the new hand-offs before either old table is dropped, so
+  // no foreign key is ever left dangling while foreign keys are on (rowids are kept so the
+  // dispatch order stays; renaming the new hand-offs updates the new events' reference).
+  // The tasks that completed before their pull request was recorded and were looked up once for
+  // an open pull request at start-up (ADR 0008 "移行"), so each is looked up only once.
+  `CREATE TABLE pull_request_handoffs_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     cause TEXT NOT NULL CHECK (cause IN ('checks-failed', 'merge-conflict')),
+     cause_key TEXT NOT NULL,
+     checks TEXT NOT NULL, -- a JSON array of the failing checks' names; [] for a conflict
+     head TEXT NOT NULL,
+     handed_at INTEGER NOT NULL,
+     run_ended_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id)
+   ) STRICT;
+   INSERT INTO pull_request_handoffs_next (rowid, id, organization_id, task_id, cause, cause_key,
+                                           checks, head, handed_at, run_ended_at, escalation_id)
+     SELECT rowid, id, organization_id, task_id, cause, cause_key, checks, head, handed_at,
+            run_ended_at, escalation_id FROM pull_request_handoffs;
+   CREATE TABLE events_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('unclaimed-task-exists', 'escalation-raised',
+                                        'decision-recorded', 'pull-request-blocked')),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     occurred_at INTEGER NOT NULL,
+     dispatched_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     handoff_id TEXT REFERENCES pull_request_handoffs_next (id),
+     recorded_by_kind TEXT NOT NULL DEFAULT 'unverified'
+       CHECK (recorded_by_kind IN ('owner', 'server', 'agent', 'unverified')),
+     recorded_by_agent TEXT,
+     recorded_by_role TEXT,
+     CHECK ((kind IN ('escalation-raised', 'decision-recorded')) = (escalation_id IS NOT NULL)),
+     CHECK ((kind = 'pull-request-blocked') = (handoff_id IS NOT NULL)),
+     CHECK ((recorded_by_kind = 'agent') = (recorded_by_agent IS NOT NULL)
+        AND (recorded_by_kind = 'agent') = (recorded_by_role IS NOT NULL))
+   ) STRICT;
+   INSERT INTO events_next (rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at,
+                            escalation_id, handoff_id, recorded_by_kind, recorded_by_agent,
+                            recorded_by_role)
+     SELECT rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at, escalation_id,
+            handoff_id, recorded_by_kind, recorded_by_agent, recorded_by_role FROM events;
+   DROP TABLE events;
+   DROP TABLE pull_request_handoffs;
+   ALTER TABLE pull_request_handoffs_next RENAME TO pull_request_handoffs;
+   ALTER TABLE events_next RENAME TO events;
+   CREATE INDEX pull_request_handoffs_by_task
+     ON pull_request_handoffs (organization_id, task_id, handed_at);
+   CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;
+   CREATE TABLE pull_request_adoption_checks (
+     task_id TEXT PRIMARY KEY REFERENCES tasks (id),
+     organization_id TEXT NOT NULL,
+     checked_at INTEGER NOT NULL
+   ) STRICT;`,
 ];

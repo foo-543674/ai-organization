@@ -30,6 +30,7 @@ import {
 } from "./infrastructure/ids/random-id-issuers.js";
 import { ownerWordingOf } from "./application/owner-wording.js";
 import { endHandoffsOfStoppedRuns, watchPullRequests } from "./application/watch-pull-requests.js";
+import { adoptOpenPullRequests } from "./application/adopt-open-pull-requests.js";
 import { gitHubPullRequestReading } from "./infrastructure/github/github-pull-request-reading.js";
 import { sqlitePullRequestHandoffRepository } from "./infrastructure/sqlite/sqlite-pull-request-handoff-repository.js";
 import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
@@ -192,6 +193,7 @@ const publication: CodePublication =
     ? {
         commit: notConfigured,
         push: notConfigured,
+        updateBranch: notConfigured,
         openPullRequest: notConfigured,
         updatePullRequest: notConfigured,
         readPullRequest: notConfigured,
@@ -309,7 +311,31 @@ const watch =
         }),
         intervalMs: publishing.pullRequestWatchMs,
       };
-let watching: Promise<void> | undefined;
+// Before the first step of the watch, the tasks that completed before their pull request was
+// recorded are put back on the pull request still open from their branch (ADR 0008 "移行"). It
+// asks GitHub, so it runs after start-up in the background, in the watch's slot; a task GitHub
+// could not be asked about is asked again at the next start.
+let watching: Promise<void> | undefined =
+  github === undefined || publishing === undefined
+    ? undefined
+    : adoptOpenPullRequests({
+        organizationId: organization.value,
+        tasks,
+        pullRequests: gitHubPullRequestReading(github),
+        clock: systemClock,
+        reportAdopted: (task) => {
+          console.log(
+            `task ${task.id} awaits its open pull request #${String(task.pullRequest.number)} again (${task.claimedBy})`,
+          );
+        },
+        reportUnread: (task, reason) => {
+          console.error(`task ${task.id} not looked up for an open pull request: ${reason}`);
+        },
+      })()
+        .catch(reportError)
+        .finally(() => {
+          watching = undefined;
+        });
 const watchTimer =
   watch === undefined
     ? undefined

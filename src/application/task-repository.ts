@@ -4,6 +4,7 @@ import type { Result } from "../domain/result.js";
 import type {
   AbandonedTask,
   AbandonmentRefused,
+  AdoptionRefused,
   AwaitingPullRequestTask,
   ClaimedTask,
   CompletedTask,
@@ -67,6 +68,21 @@ export interface TaskRepository {
     organizationId: OrganizationId,
     taskId: TaskId,
   ): Promise<PullRequestRef | undefined>;
+  /**
+   * The completed tasks that may have an open pull request nobody recorded (they completed before
+   * ADR 0008): no pull request is recorded for them, and they were never looked up for one.
+   */
+  listAdoptionCandidates(organizationId: OrganizationId): Promise<readonly CompletedTask[]>;
+  /**
+   * Records that the completed task was looked up for an open pull request, and, with `adopted`,
+   * puts it back on that pull request (adoptPullRequest), atomically. Refused, with nothing
+   * written, unless the task is still a completed adoption candidate.
+   */
+  recordAdoptionCheck(
+    task: CompletedTask,
+    checkedAt: Date,
+    adopted: AwaitingPullRequestTask | undefined,
+  ): Promise<Result<void, AdoptionRefused>>;
 }
 
 /** Issues identifiers for new tasks. */

@@ -322,7 +322,17 @@ export const commandAgentLauncher = (
     try {
       if (stopping) return { kind: "failed-to-start", reason: "Launcher stopped" };
       if (options.worktrees !== undefined && writesCode(assignment)) {
-        const prepared = await options.worktrees.prepare(assignment.event.taskId);
+        // A resumed task whose worktree was removed (a task adopted with its open pull request,
+        // ADR 0008 "移行") starts again from its branch as pushed; the pull request is that
+        // branch, so a run fixing it needs it.
+        const prepared = await options.worktrees.prepare(
+          assignment.event.taskId,
+          assignment.kind === "pull-request-blocked"
+            ? "task-branch"
+            : assignment.kind === "task-resumed"
+              ? "task-branch-if-pushed"
+              : "branch",
+        );
         if (!prepared.ok)
           return { kind: "failed-to-start", reason: `No worktree: ${prepared.error.reason}` };
         // Taken back even if lending fails halfway. Lent before the identity exists, so nothing
