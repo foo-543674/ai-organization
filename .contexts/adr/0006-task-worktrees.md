@@ -59,7 +59,7 @@ AI の判断 (オーナーの依頼から。決定 1 を上の形に改めた)�
 - **保つこと**: トークンは本体だけが持ち、エージェントに渡さない。clone の設定 (`config`)・URL・ディスク・git の argv・エージェントの環境変数に残さない (`url` は今まで通り資格情報を含まない形だけを受け付け、資格情報の helper は外したまま)。権限は読むだけで、push・PR に使うトークン (ADR 0007 決定 1 の権限) とは別に発行する。`publish` の無い Organization と `file:///` の動きは変わらない
 - **代替案**: (a) push と同じ権限のトークンを使う: clone と取り込みに書き込みは要らない。(b) URL にトークンを入れる (`https://x-access-token:<token>@...`): clone の `config` の `remote.origin.url` に残り、argv にも出る。(c) 資格情報の helper を設定する: helper は本体の git の設定に残り、helper が読む場所にトークンを置くことになる。(d) clone のときだけ使い、取り込みは資格情報なしにする: internal のリポジトリでは取り込みも断られる
 - **単体テスト**: `src/infrastructure/code/task-worktrees.test.ts` の「cloning and fetching with the App's read token」(本体の git のうち通信するものを、argv と環境変数を記録する包みに替える。clone と取り込みにヘッダーが付くこと、argv と clone の `config` にトークンが無いこと、`publish` が無いときと `file:///` で付かないこと、発行の失敗で作業ツリーを作らないことを確かめる)
-- NOTE: 未検証。本物の GitHub で、`contents: read` だけのトークンで internal のリポジトリを clone・取り込みできることは観測していない (ADR 0007「引き受けること」の NOTE と同じ)。確かめ方: `docs/run-box.md` の 6 の手順を、作業先を internal のリポジトリにした設定で行い、`box logs box` に `No worktree:` が出ず、作業ツリーができることを見る
+- 本物の GitHub で、App の読むだけのトークンで Organization の中だけで見られるリポジトリを clone・取り込みし、作業ツリーを作れることは観測した (オーナーの端末の OrbStack の箱で、読み取りだけの依頼を出し、遂行役の成果まで通った。2026-12-18 に報告。`docs/run-box.md` の 7 の観測)。作業ツリーは、作るたびに clone の後で同じトークンで取り込み (`fetch`) を走らせ、失敗すれば作られない (`src/infrastructure/code/task-worktrees.ts` の `createWorktree`) ので、作業ツリーができたことに取り込みが通ったことも含まれる
 
 ## 引き受けること
 
@@ -69,6 +69,7 @@ AI の判断 (オーナーの依頼から。決定 1 を上の形に改めた)�
 - `completed`・`abandoned` の Task の作業ツリーは、本体を起こし直すまで箱のボリュームに残る (容量)。起こし直さない限り増える
 - 取り込みに失敗したら (通信できない等)、新しい Task の遂行役は起動しない。Task は `unclaimed` のまま残り、画面には出ない (ログには `agent run ended with failed-to-start` と理由が出る)。ADR 0005 決定 7 と同じ扱い
 - 遂行役が読める範囲に、clone の中の他の Task の作業ツリーの管理ディレクトリ (`index` 等。中身は main の先頭から作った時点のもので、遂行役は書けない) が入る。他の Task の変更は入っていない
+- 本物の Claude Code の遂行役が、箱の中で作業ツリーを作業先にして起動し、読み取りだけの依頼の成果を返したことは観測した (オーナーの端末の OrbStack の箱、2026-12-18 に報告。`docs/run-box.md` の 7 の観測)。その起動のコマンドが設定の例 (`config/box-claude-agents.example.json`。`--setting-sources user` を含む) と同じだったかは報告に無いので、下の項はどれも未検証のまま残す
 - NOTE: 未検証。次は本物の Claude Code 2.1.347 では観測していない: `--setting-sources user` を付けても `-p` が今まで通り動き、`CLAUDE_CODE_OAUTH_TOKEN` で認証されること。`Edit(//box/worktrees/**)` で作業ツリーの下を Edit・Write で書け、それ以外 (ホームの別のファイル、コンテキスト) が断られること。Bash の道具が起動役の渡した `GIT_DIR`・`GIT_WORK_TREE` 等を `git` に渡すこと。`git status`・`git diff` が `--allowedTools` の形で許されること。引数を付けた形 (`git diff --output=<path>`・`git diff --no-index ...`・`git status --porcelain` 等) が断られること (公式ドキュメントは「`git` の読み取りだけの形」を確認なしで走らせる組み込みのコマンドに挙げており、`dontAsk` の下でどの形がそれに当たるかは確かめていない。`--output` が通ると、起動のユーザーが書ける場所 (ユーザーの設定 `~/.claude/settings.json` を含む) に diff の出力を書ける。中身は diff の形なので設定として読める JSON にはならない見込みだが、確かめていない。通ったら、`--disallowedTools` で引数付きの形を断る等の対策をこの ADR に足す)。確かめ方: `docs/run-box.md` の 6 (画面から「README の誤字を直して」と頼み、成果に README の差分が出て、`box exec` で見た作業ツリーに同じ変更があること)
 - NOTE: 未検証。結合テスト (`tests/integration/task-worktree.test.ts`。依頼 → 作業ツリーの変更 → 成果の差分、別の Task のユーザーが書けない、罠の設定が走らない) は root とユーザーの切り替えが要るので、この開発環境 (ai-box) では飛ばされ、まだ一度も走っていない。確かめ方: このブランチの PR の CI の `gates` の「Push gate」と「Box integration tests」
 

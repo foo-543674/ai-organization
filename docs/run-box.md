@@ -122,7 +122,7 @@ Task が「この仕事は止まっています」になったら、遂行役が
 
 設定 (`config/box-claude-agents.example.json`) の `codeRepository` が、Organization のコードのリポジトリ (まず ai-organization 自身、公開) を指している。本体は最初の遂行役の起動の前に、それを箱のボリューム (`/box/code/`) に clone し (設定に `codeRepository.publish` が無ければ GitHub の資格情報は使わない。有って URL が `https://` なら、7 の App の読むだけのトークンを clone と取り込みのたびに発行して使う。ADR 0006 決定 1 の改訂)、Task ごとに作業ツリー (`/box/worktrees/<Task の id>`) を作る。遂行役は作業ツリーのファイルを変え、差分を成果で報告する。コミット・push・テストの実行はしない (ADR 0006)。遂行役の起動のコマンドには、そのための `--setting-sources user`・`--add-dir /box/worktrees`・`Edit`・`Edit(//box/worktrees/**)`・`Bash(git status)`・`Bash(git diff)` が入っている。設定を自分で写しているなら、これらと `codeRepository` を足す (足さなければ、遂行役は今まで通りコードに触れない)。
 
-NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0006「引き受けること」の NOTE)。次の手順で確かめる。
+本物の GitHub と本物の Claude Code で、Organization の中だけで見られるリポジトリを作業先 (設定に `publish` あり) にし、読み取りだけの依頼 (README の最初の見出しを成果に書く) を出したところ、App の読むだけのトークンでの clone、作業ツリーの作成、遂行役の成果まで通った (オーナーの端末の OrbStack、2026-12-18 に報告。7 の観測)。NOTE: 未検証。遂行役が作業ツリーのファイルを変えて差分を成果で報告すること (下の 2・3) と、引数付きの git が断られること (下の 4) は、まだ観測していない (ADR 0006「引き受けること」の NOTE)。次の手順で確かめる。
 
 1. 4 の通りに箱を起こし (設定を変えたら `box up -d --build`)、依頼を出す (画面の入力欄からでも同じ)
 
@@ -165,9 +165,17 @@ NOTE: 未検証。本物の Claude Code でこの段が通ることは、まだ�
 
 箱の compose は、`AIORG_BOX_GITHUB_APP_KEY` のファイルを `/run/secrets/github_app_key` (設定の `privateKeyFile` の既定) に、`AIORG_BOX_BUSINESS_TERMS` のファイルを `/etc/aiorg/business-terms` に読み取りだけで渡す。箱は起動のたびに、この 2 つ (と、設定が別の場所を名指すならその鍵と一覧) が、本体から見て通常のファイルで、グループと他のユーザーが読めず、エージェントのユーザーの持ち物でないことと、エージェントのユーザーが読めないことを点検し、外れたら起動しない。設定に `publish` が無いときも、語の検査を外したときも点検する (`box logs box` の `Agent isolation check failed` に `github app key` か `business-term list` と原因が出る。中身は出ない)。直すときは、ホストのファイルを `chmod 600` にしてから `box up -d --force-recreate` で作り直す。ファイルが無いときは点検を通り、push と PR の時に断られる。
 
+bind 先の親のディレクトリ (`/run/secrets`・`/etc/aiorg`) は、箱のイメージ (`docker/box.Dockerfile`) が root の `0700` で作る。エンジンによっては、ファイル共有で bind したファイルの権限が箱の中のユーザーに効かない (OrbStack では、ホストの `600` のファイルが箱の中で root の `600` に見えても、エージェントのユーザーが読めた。下の NOTE)。だから、エージェントのユーザーを止めるのはファイルの権限ではなく、箱のカーネルが確かめる親のディレクトリの権限である。ホストの `chmod 600` は点検の「グループと他のユーザーが読めない」を満たすためのもので、それだけでは止まらないエンジンがある。古いイメージ (親のディレクトリを作らないもの) で箱を作っていたら、`box up -d --build --force-recreate` で作り直す。
+
 1 つのファイルの bind は、箱を作ったときのファイルを指したままになる。`install` やエディタの保存でファイルが置き換わると (中身の無いファイルを本物の鍵にしたとき等)、作り直すまで箱には古い中身が見える。compose は設定もイメージも変わらなければ作り直さないので、鍵や一覧を変えた後は `--force-recreate` を付けて起こす。NOTE: 未検証。compose が secret のファイルの中身の変化で作り直すかは確かめていない (付けておけば、どちらでも作り直る)。
 
-NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通ることは、まだ観測していない (ADR 0007「引き受けること」の NOTE)。OrbStack・Docker Desktop で、bind のファイル (compose の secret も bind で渡る) が箱の中でどの持ち主・モードに見え、箱の root が `600` のファイルを読めるかも観測していない。確かめ方: 下の 3 で箱を作り直した後に `box logs box` に `agent isolation check: ok` が出ること (出なければ、`Agent isolation check failed` の `github app key`・`business-term list` の行の原因を判断依頼に書く) と、`box exec -T box stat -c '%u %a' /run/secrets/github_app_key /etc/aiorg/business-terms` の持ち主とモードを見る。
+観測したこと (オーナーの端末。macOS の OrbStack、Docker Engine 29.8.2。2026-12-18 に報告):
+
+- ホストの `600` のファイルを bind すると、箱の中では持ち主 `0`・グループ `0`・モード `600` に見える。それでも、親のディレクトリを作らない前のイメージでは、エージェントのユーザー (uid 61000) がそのファイルを読めた (ファイル共有では、ファイルの権限が箱の中のユーザーに効かない)
+- 親のディレクトリを root の `0700` で作るイメージで箱を作り直すと、`/run/secrets`・`/etc/aiorg` は `0 0 700` になり、`box logs box` に `agent isolation check: ok` が出て、箱が起動した
+- 同じ箱で、本物の GitHub と本物の Claude Code を使い、Organization の中だけで見られるリポジトリを作業先にして、読み取りだけの依頼 (README の最初の見出しを成果に書く) を出した。App の読むだけのトークンでの clone、作業ツリーの作成、遂行役の成果まで通った
+
+NOTE: 未検証。コミット・push・PR の段 (下の 4〜8) は、本物の GitHub でまだ観測していない (ADR 0007「引き受けること」の NOTE)。Docker Desktop で、bind のファイル (compose の secret も bind で渡る) が箱の中でどの持ち主・モードに見え、エージェントのユーザーが読めるかも観測していない。確かめ方: 下の 4 以降を回す。Docker Desktop では、下の 3 で箱を作り直した後に `box logs box` に `agent isolation check: ok` が出ること (出なければ、`Agent isolation check failed` の `github app key`・`business-term list` の行の原因を判断依頼に書く) と、`box exec -T box stat -c '%u %g %a' /run/secrets /etc/aiorg /run/secrets/github_app_key /etc/aiorg/business-terms` の持ち主とモードを見る。
 
 1. Organization の GitHub App を用意する (最初の 1 回。オーナーの作業)。権限は Repository permissions の Contents: Read and write、Pull requests: Read and write、Checks: Read-only、Actions: Read-only、Workflows: Read and write (Metadata: Read-only は自動で付く。Workflows は遂行役に CI の変更もさせるとき。無くても他の push は出せる。下の 8)。作業先のリポジトリ (まず ai-organization) にだけインストールする。秘密鍵 (PEM) を作ってダウンロードし、App の id と、App の bot のユーザーの id を控える (`https://api.github.com/users/<App の slug>%5Bbot%5D` の `id`)。個人の Organization と仕事の Organization で App を共有しない (ADR 0002 決定 2)
 
@@ -181,7 +189,7 @@ NOTE: 未検証。本物の GitHub と本物の Claude Code でこの段が通�
 
    語の検査をする Organization では、`business-terms` を自分のエディタで開いて語を書く (この手順書・リポジトリ・判断依頼に語を書かない)。どちらのファイルも 2 の短縮の `AIORG_BOX_GITHUB_APP_KEY`・`AIORG_BOX_BUSINESS_TERMS` が指していて、箱の compose が箱に渡す。ファイルのモードは `600` のままにする (エディタが保存で変えたら `chmod 600` で戻す。他のユーザーが読めると箱は起動しない)
 
-3. 設定を写して、`codeRepository.publish` の `github.appId` に App の id を、`author.name` に `<App の slug>[bot]` を、`author.email` に `<bot のユーザーの id>+<App の slug>[bot]@users.noreply.github.com` を書く。`github.repository` は `codeRepository.url` と同じリポジトリ (`owner/name`) にする (違うと本体が起動しない)
+3. 設定を写して、`codeRepository.publish` の `github.appId` に App の id を、`author.name` に `<App の slug>[bot]` を、`author.email` に `<bot のユーザーの id>+<App の slug>[bot]@users.noreply.github.com` を書く。`github.repository` は `codeRepository.url` と同じリポジトリ (`owner/name`) にする (違うと本体が起動しない)。設定の中のパス (`contexts`・`agentUsers.homes`・`codeRepository` の clone と作業ツリーの置き場所・起動の作業ディレクトリ等) は、設定の例と同じく `/box` で始まる絶対パスで書く。相対パスは設定のファイルのディレクトリ (箱の中では `/etc/aiorg`) から解決され、そこは root の `0700` なので、エージェントのユーザーが届かない
 
    ```sh
    cp config/box-claude-agents.example.json "$HOME/.aiorg/default/agents.json"
