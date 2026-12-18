@@ -168,6 +168,26 @@ describe("pull requests", () => {
     expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
   });
 
+  it("reads the open pull request title and treats a null body as empty", async () => {
+    const pull = { number: 5, html_url: "u", node_id: "n", title: "Fix", body: null };
+    const { fetchImpl } = fakeFetch(() => json([pull]));
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.findOpenPullRequest("tok", "aiorg/t-1")).toEqual({
+      ok: true,
+      value: { number: 5, url: "u", nodeId: "n", title: "Fix", body: "" },
+    });
+  });
+
+  it("still finds an open pull request listed without its title and body", async () => {
+    const pull = { number: 5, html_url: "u", node_id: "n" };
+    const { fetchImpl } = fakeFetch(() => json([pull]));
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.findOpenPullRequest("tok", "aiorg/t-1")).toStrictEqual({
+      ok: true,
+      value: { number: 5, url: "u", nodeId: "n" },
+    });
+  });
+
   it("finds the open pull request of the branch and creates one", async () => {
     const { seen, fetchImpl } = fakeFetch((request) =>
       request.method === "GET"

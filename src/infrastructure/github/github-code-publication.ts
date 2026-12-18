@@ -8,6 +8,10 @@ import type {
   PublicationRefused,
   TaskWork,
 } from "../../application/code-publication.js";
+import {
+  PULL_REQUEST_BODY_MAX_LENGTH,
+  PULL_REQUEST_TITLE_MAX_LENGTH,
+} from "../../domain/code-change-text.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
   findInPushedLog,
@@ -23,7 +27,23 @@ import {
   type TaskWorktrees,
   type WorktreeReader,
 } from "../code/task-worktrees.js";
-import { gitAuthorization, type CheckRun, type GitHubRepositoryApi } from "./github-api.js";
+import {
+  gitAuthorization,
+  type CheckRun,
+  type GitHubRepositoryApi,
+  type PullRequest,
+} from "./github-api.js";
+
+/**
+ * The pull request's title and body are shown up to what `aiorg pr --update` accepts, so a text
+ * shown whole can be written back whole. A longer one is cut, and the executor is told not to
+ * update it (the update replaces the whole text and would drop the rest).
+ */
+export const SHOWN_TITLE_CHARS = PULL_REQUEST_TITLE_MAX_LENGTH;
+export const SHOWN_BODY_CHARS = PULL_REQUEST_BODY_MAX_LENGTH;
+
+/** Line breaks as the update reads them (CRLF and CR become LF), so the lengths compare alike. */
+const asUpdateReads = (text: string): string => text.replace(/\r\n?/g, "\n");
 
 export interface GitHubCodePublicationOptions {
   readonly worktrees: TaskWorktrees;
@@ -198,7 +218,7 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
       const branch = taskBranch(work.taskId);
       const existing = await options.github.findOpenPullRequest(token.value, branch);
       if (!existing.ok) return githubFailed(existing.error);
-      let pullRequest = existing.value;
+      let pullRequest: PullRequest | undefined = existing.value;
       const created = pullRequest === undefined;
       if (pullRequest === undefined) {
         const opened = await options.github.createPullRequest(token.value, {
@@ -234,6 +254,30 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
       });
       if (!updated.ok) return githubFailed(updated.error);
       return ok({ number: updated.value.number, url: updated.value.url });
+    },
+
+    readPullRequest: async (work) => {
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      const branch = taskBranch(work.taskId);
+      const existing = await options.github.findOpenPullRequest(token.value, branch);
+      if (!existing.ok) return githubFailed(existing.error);
+      if (existing.value === undefined) return err({ kind: "pull-request-not-found" });
+      const { number, url } = existing.value;
+      if (existing.value.title === undefined || existing.value.body === undefined)
+        return githubFailed("listing the branch's pull requests: the answer has no title or body");
+      const title = asUpdateReads(existing.value.title);
+      const body = asUpdateReads(existing.value.body);
+      const titleCut = title.length - SHOWN_TITLE_CHARS;
+      const bodyCut = body.length - SHOWN_BODY_CHARS;
+      return ok({
+        number,
+        url,
+        title: title.slice(0, SHOWN_TITLE_CHARS),
+        body: body.slice(0, SHOWN_BODY_CHARS),
+        ...(titleCut > 0 ? { titleCut } : {}),
+        ...(bodyCut > 0 ? { bodyCut } : {}),
+      });
     },
 
     readChecks: async (work, stop) => {

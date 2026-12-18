@@ -130,7 +130,12 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       const open = pulls.filter(
         (pull) => `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
       );
-      return send(res, 200, open.map(pullResponse));
+      const listed = open.map((pull) => ({
+        ...pullResponse(pull),
+        title: pull.title,
+        body: pull.body,
+      }));
+      return send(res, 200, listed);
     }
     if (method === "POST" && target.pathname === `${repo}/pulls`) {
       const {

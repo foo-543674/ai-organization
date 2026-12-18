@@ -111,6 +111,14 @@ const fakePublication = (): CodePublication => ({
     published.push(`update ${work.taskId} ${update.title} ${update.body}`);
     return Promise.resolve(ok({ number: 7, url: "https://example.test/pull/7" }));
   },
+  readPullRequest: (work) => {
+    published.push(`show ${work.taskId}`);
+    if (!published.some((entry) => entry.startsWith(`pr ${work.taskId} `)))
+      return Promise.resolve(err({ kind: "pull-request-not-found" }));
+    return Promise.resolve(
+      ok({ number: 7, url: "https://example.test/pull/7", title: "Fix", body: "Why", bodyCut: 3 }),
+    );
+  },
   readChecks: (work) => {
     published.push(`checks ${work.taskId}`);
     return Promise.resolve(ok({ commit: "c1", state: "success", checks: [] }));
@@ -277,6 +285,25 @@ it("ignores forged ids and rejects a reassigned uid on keep-alive", async () => 
   }
 });
 describe("publishing a task's code (ADR 0007)", () => {
+  it("shows the claimed task's open pull request or reports it missing", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    const path = "/api/tasks/t-1/pull-request";
+    const missing = await agentPost(`${path}/show`, {});
+    expect(missing.status).toBe(409);
+    expect(await missing.json()).toMatchObject({ error: { code: "pull-request-not-found" } });
+    await agentPost("/api/tasks/t-1/push", {});
+    await agentPost(path, { title: "Fix", body: "Why..." });
+    const shown = await agentPost(`${path}/show`, {});
+    expect(shown.status).toBe(200);
+    expect(await shown.json()).toEqual({
+      number: 7,
+      url: "https://example.test/pull/7",
+      title: "Fix",
+      body: "Why",
+      bodyCut: 3,
+    });
+  });
   it("updates only an open pull request and requires a one-line title", async () => {
     await ownerPost("/api/requests", { text: "test" });
     await agentPost("/api/tasks/t-1/claim", {});
@@ -320,6 +347,19 @@ describe("publishing a task's code (ADR 0007)", () => {
       "pr t-1 Fix it true false",
       "checks t-1",
     ]);
+  });
+  it("shows the pull request only for the executor holding the task", async () => {
+    const path = "/api/tasks/t-1/pull-request/show";
+    await ownerPost("/api/requests", { text: "test" });
+    expect((await agentPost(path, {})).status).toBe(409);
+    await agentPost("/api/tasks/t-1/claim", {});
+    identity = executor("other");
+    expect((await agentPost(path, {})).status).toBe(409);
+    identity = executor("agent-a", "t-2");
+    expect((await agentPost(path, {})).status).toBe(403);
+    identity = curator;
+    expect((await agentPost(path, {})).status).toBe(403);
+    expect(published).toEqual([]);
   });
   it("updates the pull request only for the executor holding the task", async () => {
     const update = { title: "Fix it", body: "Done." };

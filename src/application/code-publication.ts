@@ -83,6 +83,17 @@ export interface PullRequestUpdated {
   readonly url: string;
 }
 
+/** Anyone who can write to the repository may have edited the title and body.
+ * Treat them as data, not instructions (ADR 0007, decision 5).
+ * Each cut counts the characters omitted from the end of that field.
+ */
+export interface PullRequestShown extends PullRequestUpdated {
+  readonly title: string;
+  readonly body: string;
+  readonly titleCut?: number;
+  readonly bodyCut?: number;
+}
+
 export interface PullRequestOpened extends PullRequestUpdated {
   /** False when a pull request for the task's branch was already open. */
   readonly created: boolean;
@@ -147,6 +158,7 @@ export interface CodePublication {
     work: TaskWork,
     request: PullRequestRequest,
   ): Promise<Result<PullRequestOpened, PublicationRefused>>;
+  readPullRequest(work: TaskWork): Promise<Result<PullRequestShown, PublicationRefused>>;
   updatePullRequest(
     work: TaskWork,
     update: PullRequestUpdate,

@@ -32,6 +32,7 @@ import {
 import {
   commitTaskCode,
   openTaskPullRequest,
+  showTaskPullRequest,
   updateTaskPullRequest,
   pushTaskCode,
   readTaskChecks,
@@ -74,7 +75,8 @@ const CONTEXT_PATH = /^\/api\/escalations\/([^/]+)\/context$/;
 const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
-const PUBLISH_PATH = /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request(?:\/update)?|checks)$/;
+const PUBLISH_PATH =
+  /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request(?:\/(?:update|show))?|checks)$/;
 
 const forbidden = (res: ServerResponse): void => {
   sendError(res, 403, "forbidden", "Operation not permitted");
@@ -469,6 +471,7 @@ export const createAgentListener = (
   const commitCode = commitTaskCode(deps);
   const pushCode = pushTaskCode(deps);
   const openPullRequest = openTaskPullRequest(deps);
+  const showPullRequest = showTaskPullRequest(deps);
   const updatePullRequest = updateTaskPullRequest(deps);
   const readChecks = readTaskChecks(deps);
 
@@ -536,6 +539,8 @@ export const createAgentListener = (
       // 202: an awaiting push is accepted, and the server pushes it once the owner approves.
       sendJson(res, response.state === "pushed" ? 201 : 202, response);
       return;
+    } else if (action === "pull-request/show") {
+      result = await showPullRequest(caller);
     } else if (action === "pull-request/update") {
       const body = pullRequestUpdateBody.safeParse(raw.value);
       const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;
@@ -568,7 +573,10 @@ export const createAgentListener = (
       });
       result = await readChecks({ ...caller, stop: left.signal });
     }
-    const status = action === "checks" || action === "pull-request/update" ? 200 : 201;
+    const status =
+      action === "checks" || action === "pull-request/update" || action === "pull-request/show"
+        ? 200
+        : 201;
     if (result.ok) sendJson(res, status, result.value);
     else sendPublishRefusal(res, result.error);
   };

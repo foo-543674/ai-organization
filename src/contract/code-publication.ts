@@ -49,6 +49,15 @@ export const pullRequestUpdateBody = z.object({ title: z.string(), body: z.strin
 export const pullRequestUpdateResponse = z.object({ number: z.int(), url: z.string() });
 export type PullRequestUpdateResponse = z.infer<typeof pullRequestUpdateResponse>;
 
+export const pullRequestShowResponse = z.object({
+  number: z.int(),
+  url: z.string(),
+  title: z.string(),
+  body: z.string(),
+  titleCut: z.int().optional(),
+  bodyCut: z.int().optional(),
+});
+
 export const checksResponse = z.object({
   commit: z.string(),
   state: z.enum(["pending", "success", "failure"]),
