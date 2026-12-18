@@ -60,6 +60,7 @@ const setup = async () => {
       push: notConfigured,
       openPullRequest: notConfigured,
       updatePullRequest: notConfigured,
+      readPullRequest: notConfigured,
       readChecks: notConfigured,
     },
   };

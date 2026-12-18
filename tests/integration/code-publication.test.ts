@@ -59,6 +59,10 @@ agentSuite("publishing a task's code", () => {
       "  | annotation failure .github/pull_request_template.md:3: Summary is empty",
     );
     expect(artifact).toMatch(/aiorg: refused \(content-refused\).*pull request body/);
+    expect(artifact).toContain(`pull request #1 ${github?.url ?? ""}/pull/1`);
+    const todo = artifact.indexOf("  | TODO");
+    expect(todo).toBeGreaterThanOrEqual(0);
+    expect(artifact.indexOf("  | Adds a line.")).toBeGreaterThan(todo);
     expect(artifact).not.toContain("update-was-not-refused");
     expect(artifact).toContain(`updated ${github?.url ?? ""}/pull/1`);
     expect(artifact).toMatch(/checks of [0-9a-f]{40}: success/);

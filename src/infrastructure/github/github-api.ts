@@ -50,6 +50,15 @@ export interface PullRequest {
   readonly nodeId: string;
 }
 
+/**
+ * An open pull request as the list answers it. The title and body are only needed to show them
+ * (`aiorg pr --show`), so a list item without them still serves opening and updating.
+ */
+export type OpenPullRequest = PullRequest & {
+  readonly title?: string;
+  readonly body?: string;
+};
+
 export interface CheckAnnotation {
   readonly path: string;
   readonly line?: number;
@@ -87,7 +96,7 @@ export interface GitHubRepositoryApi {
   findOpenPullRequest(
     token: string,
     branch: string,
-  ): Promise<Result<PullRequest | undefined, string>>;
+  ): Promise<Result<OpenPullRequest | undefined, string>>;
   createPullRequest(
     token: string,
     request: {
@@ -133,6 +142,10 @@ const pullRequestShape = z.object({
   number: z.int().positive(),
   html_url: z.string(),
   node_id: z.string(),
+});
+const openPullRequestShape = pullRequestShape.extend({
+  title: z.string().optional(),
+  body: z.string().nullable().optional(),
 });
 const toPullRequest = (raw: z.infer<typeof pullRequestShape>): PullRequest => ({
   number: raw.number,
@@ -309,13 +322,19 @@ export const gitHubRepositoryApi = (
       const head = encodeURIComponent(`${settings.owner}:${branch}`);
       const found = await json(
         "listing the branch's pull requests",
-        z.array(pullRequestShape),
+        z.array(openPullRequestShape),
         `${settings.apiUrl}${repoPath}/pulls?head=${head}&state=open&per_page=1`,
         { method: "GET", authorization: bearer(token) },
       );
       if (!found.ok) return found;
       const [first] = found.value;
-      return ok(first === undefined ? undefined : toPullRequest(first));
+      if (first === undefined) return ok(undefined);
+      return ok({
+        ...toPullRequest(first),
+        ...(first.title === undefined ? {} : { title: first.title }),
+        // GitHub answers null for an empty body.
+        ...(first.body === undefined ? {} : { body: first.body ?? "" }),
+      });
     },
 
     createPullRequest: async (token, request) => {

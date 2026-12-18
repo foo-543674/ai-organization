@@ -27,6 +27,7 @@ import type {
   CommitMade,
   PublicationRefused,
   PullRequestOpened,
+  PullRequestShown,
   PullRequestUpdate,
   PullRequestUpdated,
   TaskWork,
@@ -289,6 +290,11 @@ export const openTaskPullRequest =
         ? err({ kind: "push-awaits-approval", escalationId: latest.escalationId })
         : opened;
     });
+
+export const showTaskPullRequest =
+  (deps: PublishTaskCodeDeps) =>
+  (input: Caller): Promise<Result<PullRequestShown, PublishRefused>> =>
+    asWorker(deps)(input, (work) => deps.publication.readPullRequest(work));
 
 /** Replaces both fields of the open pull request for the claimed task. */
 export const updateTaskPullRequest =

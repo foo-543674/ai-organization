@@ -215,7 +215,10 @@ it.each(["unclaimed-task-exists", "task-resumed"] as const)(
     });
     expect(text).toContain("and the result you report in Japanese: the owner reads them.");
     expect(text).toContain("Commit messages and the pull request follow the repository's rules");
-    expect(text).toContain("aiorg pr --update");
+    expect(text).toContain("first run `aiorg pr --show`");
+    expect(text).toContain("each line starts with `  | `");
+    expect(text).toContain("do not update it; escalate");
+    expect(text).toContain("reading it with `aiorg pr --show` and then `aiorg pr --update`");
     expect(text).toContain("Do not add signature or attribution lines");
     expectExamplesAllowed("executor", text);
     const commitFile = `${home}/${COMMIT_MESSAGE_FILE_NAME}`;

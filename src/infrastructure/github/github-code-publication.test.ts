@@ -20,6 +20,8 @@ import {
   CHECK_OUTPUTS_MAX,
   CHECK_OUTPUT_SUMMARY_CHARS,
   gitHubCodePublication,
+  SHOWN_BODY_CHARS,
+  SHOWN_TITLE_CHARS,
   summarizeChecks,
 } from "./github-code-publication.js";
 
@@ -50,6 +52,8 @@ const fakeGitHub = () => {
     runs: new Map<string, readonly CheckRun[]>(),
     logs: new Map<number, string>(),
     failToken: false,
+    /** The list answers pull requests without their title and body. */
+    listWithoutText: false,
     checkCalls: 0,
     /** Per issued token, whether it was asked to change workflows. */
     workflowTokens: [] as boolean[],
@@ -64,8 +68,12 @@ const fakeGitHub = () => {
     },
     // Publication never clones or fetches; worktrees ask for read tokens (see main.ts).
     issueReadToken: () => Promise.reject(new Error("publication must not ask for a read token")),
-    findOpenPullRequest: (_token, branch) =>
-      Promise.resolve(ok(state.pulls.find((pull) => pull.head === branch))),
+    findOpenPullRequest: (_token, branch) => {
+      const found = state.pulls.find((pull) => pull.head === branch);
+      if (found === undefined || !state.listWithoutText) return Promise.resolve(ok(found));
+      const { number, url, nodeId } = found;
+      return Promise.resolve(ok({ number, url, nodeId }));
+    },
     createPullRequest: (_token, request) => {
       const number = state.pulls.length + 1;
       const pull = {
@@ -210,6 +218,110 @@ const pr = (title: string, body = "") => ({
 });
 
 describe("gitHubCodePublication", () => {
+  it("reads only the task branch's open pull request without checking terms", async () => {
+    const { publication, work, github, termsFile } = setup();
+    rmSync(termsFile);
+    const request = { title: "Fix", body: "Why", draft: false, base: "main" };
+    await github.api.createPullRequest("tok", { ...request, head: "other" });
+    expect(await publication.readPullRequest(work)).toEqual({
+      ok: false,
+      error: { kind: "pull-request-not-found" },
+    });
+    await github.api.createPullRequest("tok", { ...request, head: "aiorg/task-1" });
+    expect(await publication.readPullRequest(work)).toEqual({
+      ok: true,
+      value: { number: 2, url: "https://example.test/pull/2", title: "Fix", body: "Why" },
+    });
+  });
+
+  it("shows both fields in full at the update limits", async () => {
+    const { publication, work, github } = setup();
+    const title = "t".repeat(SHOWN_TITLE_CHARS);
+    const body = "b".repeat(SHOWN_BODY_CHARS);
+    await github.api.createPullRequest("tok", {
+      title,
+      body,
+      draft: false,
+      base: "main",
+      head: "aiorg/task-1",
+    });
+    expect(await publication.readPullRequest(work)).toStrictEqual({
+      ok: true,
+      value: { number: 1, url: "https://example.test/pull/1", title, body },
+    });
+  });
+
+  it("keeps the start of each field and counts the characters dropped", async () => {
+    const { publication, work, github } = setup();
+    const title = "t".repeat(SHOWN_TITLE_CHARS);
+    const body = "b".repeat(SHOWN_BODY_CHARS);
+    await github.api.createPullRequest("tok", {
+      title: title + "!",
+      body: body + "end",
+      draft: false,
+      base: "main",
+      head: "aiorg/task-1",
+    });
+    expect(await publication.readPullRequest(work)).toMatchObject({
+      ok: true,
+      value: { title, body, titleCut: 1, bodyCut: 3 },
+    });
+  });
+
+  it("counts the body's length with line breaks as the update reads them", async () => {
+    const { publication, work, github } = setup();
+    // Edited on github.com, a body comes back with CRLF; the update would read it as LF.
+    const lines = "b\r\n".repeat(SHOWN_BODY_CHARS / 2);
+    await github.api.createPullRequest("tok", {
+      title: "Fix",
+      body: lines,
+      draft: false,
+      base: "main",
+      head: "aiorg/task-1",
+    });
+    expect(await publication.readPullRequest(work)).toStrictEqual({
+      ok: true,
+      value: {
+        number: 1,
+        url: "https://example.test/pull/1",
+        title: "Fix",
+        body: "b\n".repeat(SHOWN_BODY_CHARS / 2),
+      },
+    });
+  });
+
+  it("refuses to show a listed pull request without its text but still updates it", async () => {
+    const { publication, work, github } = setup();
+    await github.api.createPullRequest("tok", {
+      title: "Fix",
+      body: "Why",
+      draft: false,
+      base: "main",
+      head: "aiorg/task-1",
+    });
+    github.state.listWithoutText = true;
+    expect(await publication.readPullRequest(work)).toEqual({
+      ok: false,
+      error: {
+        kind: "github-failed",
+        reason: "listing the branch's pull requests: the answer has no title or body",
+      },
+    });
+    expect(await publication.updatePullRequest(work, pr("Fixed", "Because"))).toEqual({
+      ok: true,
+      value: { number: 1, url: "https://example.test/pull/1" },
+    });
+  });
+
+  it("reports a GitHub failure when reading the pull request", async () => {
+    const { publication, work, github } = setup();
+    github.state.failToken = true;
+    expect(await publication.readPullRequest(work)).toEqual({
+      ok: false,
+      error: { kind: "github-failed", reason: "no installation" },
+    });
+  });
+
   it("checks both update fields before calling GitHub and fails closed without terms", async () => {
     const { publication, work, github, termsFile } = setup();
     for (const change of [pr("Zorblax"), pr("Title", "zorblax")]) {
