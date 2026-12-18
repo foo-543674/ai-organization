@@ -22,6 +22,10 @@ FROM node:24.24.0-bookworm-slim AS box
 RUN apt-get update \
   && apt-get install -y --no-install-recommends tini git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
+# Mount points for the App's key (a compose secret) and the business-term list. Some engines
+# (OrbStack) share bind-mounted files so that their mode does not stop the agents' users, but
+# the box's kernel still checks these root-only parent directories.
+RUN mkdir -p -m 700 /run/secrets /etc/aiorg && chmod 700 /run/secrets /etc/aiorg
 # Claude Code runs the configured roles under their assigned UIDs.
 RUN npm install -g @anthropic-ai/claude-code@2.1.347 && npm cache clean --force
 
