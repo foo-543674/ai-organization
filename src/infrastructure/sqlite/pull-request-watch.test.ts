@@ -13,6 +13,7 @@ import {
 } from "../../application/watch-pull-requests.js";
 import type { AgentIdentity } from "../../domain/agent-identity.js";
 import type { ArtifactText } from "../../domain/artifact-text.js";
+import { ESCALATION_QUESTION_MAX_LENGTH } from "../../domain/escalation-question.js";
 import type {
   AgentId,
   EscalationId,
@@ -25,6 +26,16 @@ import {
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
   type PullRequestObservation,
 } from "../../domain/pull-request-watch.js";
+import type { TaskWork } from "../../application/code-publication.js";
+import { replyToTaskComment } from "../../application/publish-task-code.js";
+import { parseCommentReplyText } from "../../domain/code-change-text.js";
+import {
+  formatTarget,
+  NO_DISCUSSION,
+  parseTarget,
+  type PullRequestDiscussion,
+  type ReadComment,
+} from "../../domain/pull-request-discussion.js";
 import type { RequestText } from "../../domain/request-text.js";
 import { err, ok } from "../../domain/result.js";
 import { openTask, type PullRequestRef } from "../../domain/task.js";
@@ -39,6 +50,9 @@ import { sqliteTaskRepository } from "./sqlite-task-repository.js";
 // The executor owns its pull request until it is merged or closed (ADR 0008): the server's watch,
 // the dispatcher and the real SQLite repositories, with GitHub (the observation the watch reads)
 // and the agent CLI (what the agent does in its run) scripted per test.
+
+/** The authors whose comments go to the executor in these tests. */
+const LISTED = [{ login: "owner" }, { login: "reviewer[bot]" }];
 
 const org = "org" as OrganizationId;
 const taskId = "t-1" as TaskId;
@@ -87,6 +101,12 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
   let ids = 0;
   const next = (prefix: string) => `${prefix}-${String((ids += 1))}`;
   const notConfigured = () => Promise.resolve(err({ kind: "publication-not-configured" as const }));
+  /** What the server wrote on GitHub for the executor's replies, in order. */
+  const written: string[] = [];
+  /** Who else wrote in a thread, by thread id (the reviewer alone when absent). */
+  const threadAuthors = new Map<string, readonly string[]>();
+  const self = { login: "aiorg[bot]" };
+  let replies = 0;
   const deps = {
     tasks: sqliteTaskRepository(db),
     escalations: sqliteEscalationRepository(db),
@@ -104,7 +124,38 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
       updatePullRequest: notConfigured,
       readPullRequest: notConfigured,
       readChecks: notConfigured,
+      replyInThread: (_work: TaskWork, _pull: PullRequestRef, threadId: string, text: string) => {
+        written.push(`reply ${threadId} ${text}`);
+        replies += 1;
+        const others = threadAuthors.get(threadId) ?? ["reviewer[bot]"];
+        return Promise.resolve(
+          ok({
+            url: `${pullRequest.url}#discussion_r${String(900 + replies)}`,
+            key: `thread-comment:${String(900 + replies)}`,
+            authors: [...others.map((login) => ({ login })), self],
+            self,
+          }),
+        );
+      },
+      commentOnPullRequest: (_work: TaskWork, _pull: PullRequestRef, text: string) => {
+        written.push(`comment ${text}`);
+        replies += 1;
+        return Promise.resolve(
+          ok({
+            url: `${pullRequest.url}#issuecomment-${String(800 + replies)}`,
+            key: `comment:${String(800 + replies)}`,
+          }),
+        );
+      },
+      resolveThread: async (_work: TaskWork, threadId: string) => {
+        // Whether the reply was marked handled before the thread was resolved (it must not be:
+        // the watch would see an unresolved thread with nothing left and ask the owner).
+        const marks = await deps.handoffs.commentMarks(org, taskId);
+        written.push(`resolve ${threadId}${marks.handled.size > 0 ? " after marking" : ""}`);
+        return ok(undefined);
+      },
     },
+    commentAuthors: LISTED,
   };
   const launched: AgentAssignment[] = [];
   const skipped: EventSkipped[] = [];
@@ -129,9 +180,16 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
 
   /** What GitHub answers for the pull request; undefined answers a read failure. */
   let observation: PullRequestObservation | undefined;
+  /** The pull request's comments as the reading keeps them; a string answers a read failure. */
+  let discussion: PullRequestDiscussion | string = NO_DISCUSSION;
+  /** Write access per login; a missing login answers a failure (an unknown account). */
+  const access = new Map<string, "write" | "no-write">();
+  const accessAsked: string[] = [];
+  const resolved: string[] = [];
   const handedOff: PullRequestHandoff[] = [];
   const escalated: PullRequestHandoff[] = [];
   const unread: string[] = [];
+  const settled: string[] = [];
   const watch = watchPullRequests({
     ...deps,
     organizationId: org,
@@ -139,12 +197,29 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
       observe: () =>
         Promise.resolve(observation === undefined ? err("GitHub answered 502") : ok(observation)),
       findOpen: () => Promise.reject(new Error("the watch never looks pull requests up")),
+      readDiscussion: () =>
+        Promise.resolve(typeof discussion === "string" ? err(discussion) : ok(discussion)),
+      writeAccessOf: (login) => {
+        accessAsked.push(login);
+        const answer = access.get(login);
+        return Promise.resolve(answer === undefined ? err(`no access of ${login}`) : ok(answer));
+      },
+    },
+    threads: {
+      resolve: (id) => {
+        resolved.push(id);
+        return Promise.resolve(ok(undefined));
+      },
     },
     handoffIds: { issue: () => next("h") as PullRequestHandoffId },
-    reportSettled: () => undefined,
+    reportSettled: (task, dismissed) =>
+      settled.push(
+        `${task.id} ${dismissed.map(({ thread }) => `${thread.url} ${thread.authors.join(",")}`).join(" ")}`,
+      ),
     reportHandedOff: (handoff) => handedOff.push(handoff),
     reportEscalated: (handoff) => escalated.push(handoff),
     reportUnread: (_, reason) => unread.push(reason),
+    reportDismissed: () => undefined,
   });
 
   const opened = openTask({
@@ -164,7 +239,15 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
   const claim = claimTaskForAgent(deps);
   const ask = raiseEscalation(deps);
   const report = reportTaskResult(deps);
+  const replyTo = replyToTaskComment(deps);
   const agent = {
+    /** What `aiorg reply --to <target> --body-file ...` does. */
+    reply: (identity: AgentIdentity, target: string, text: string) => {
+      const parsed = parseTarget(target);
+      const body = parseCommentReplyText(text);
+      if (parsed === undefined || !body.ok) throw new Error(`invalid reply ${target}`);
+      return replyTo({ organizationId: org, taskId, identity, target: parsed, text: body.value });
+    },
     claim: async (identity: AgentIdentity) => {
       const result = await claim({ organizationId: org, taskId, identity });
       if (!result.ok) throw new Error(`claim refused: ${result.error.kind}`);
@@ -225,6 +308,16 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
     observe: (value: PullRequestObservation | undefined) => {
       observation = value;
     },
+    discuss: (value: PullRequestDiscussion | string) => {
+      discussion = value;
+    },
+    access,
+    accessAsked,
+    resolved,
+    settled,
+    written,
+    threadAuthors,
+    deps,
     task: () => deps.tasks.find(org, taskId),
     escalations: () => deps.escalations.list(org),
     /**
@@ -241,6 +334,8 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
         clock,
         pullRequests: {
           observe: () => Promise.reject(new Error("the adoption never observes")),
+          readDiscussion: () => Promise.reject(new Error("the adoption never reads comments")),
+          writeAccessOf: () => Promise.reject(new Error("the adoption never reads access")),
           findOpen: (id) => {
             looked.push(id);
             return Promise.resolve(typeof open === "string" ? err(open) : ok(open));
@@ -709,5 +804,296 @@ describe("hand-offs no run takes on (ADR 0008 decision 4)", () => {
     await s.restart();
     await s.watch();
     expect(s.handedOff).toHaveLength(2);
+  });
+});
+
+describe("comments on the task's pull request, sorted by who wrote them (ADR 0008 decision 7)", () => {
+  const pending: OpenObservation = {
+    state: "open",
+    head: head1,
+    checks: "pending",
+    failedChecks: [],
+    conflicts: "no",
+  };
+  const comment = (id: number, login: string, body?: string): ReadComment => ({
+    id,
+    author: { login },
+    url: `${pullRequest.url}#c${String(id)}`,
+    ...(body === undefined ? {} : { body }),
+  });
+
+  it("hands the listed authors' comments to the same agent, which replies; the server resolves the thread, and the task completes once merged", async () => {
+    const s = await setup();
+    await s.run();
+    s.discuss({
+      threads: [
+        {
+          id: "T1",
+          resolved: false,
+          path: "README.md",
+          line: 2,
+          comments: [comment(11, "reviewer[bot]", "Minor: fix the typo")],
+        },
+        { id: "T2", resolved: false, comments: [comment(21, "passerby")] },
+      ],
+      reviews: [],
+      comments: [comment(12, "owner", "README の見出しも直して")],
+    });
+    s.access.set("passerby", "no-write");
+    s.acts["pull-request-blocked"] = async (assignment, as) => {
+      if (
+        assignment.kind !== "pull-request-blocked" ||
+        assignment.blocker.kind !== "review-comments"
+      )
+        throw new Error("expected the comments");
+      for (const item of assignment.blocker.items) {
+        const replied = await s.agent.reply(as, formatTarget(item.target), "直しました (abc1234)");
+        if (!replied.ok) throw new Error(`reply refused: ${replied.error.kind}`);
+      }
+      await s.agent.report(as, "コメントに対応した");
+      return { kind: "finished", output: "" };
+    };
+    s.observe(pending);
+    await s.watch();
+    // The outsider's thread was resolved unread; nothing of it reached the hand-off.
+    expect(s.resolved).toEqual(["T2"]);
+    expect(s.handedOff).toHaveLength(1);
+    expect(s.handedOff[0]?.blocker).toEqual({
+      kind: "review-comments",
+      items: [
+        {
+          target: { kind: "thread", id: "T1" },
+          path: "README.md",
+          line: 2,
+          comments: [
+            {
+              key: "thread-comment:11",
+              author: "reviewer[bot]",
+              url: `${pullRequest.url}#c11`,
+              body: "Minor: fix the typo",
+            },
+          ],
+        },
+        {
+          target: { kind: "comment", id: 12 },
+          comments: [
+            {
+              key: "comment:12",
+              author: "owner",
+              url: `${pullRequest.url}#c12`,
+              body: "README の見出しも直して",
+            },
+          ],
+        },
+      ],
+    });
+    await s.run();
+    expect(s.blockedRuns().map((run) => run.agentId)).toEqual(["executor-1"]);
+    expect(s.written).toEqual([
+      "reply T1 直しました (abc1234)",
+      // Resolved before anything was marked handled.
+      "resolve T1",
+      `comment > ${pullRequest.url}#c12\n\n直しました (abc1234)`,
+    ]);
+    // GitHub now has T1 resolved, the reply in it, and the server's own conversation comment.
+    s.discuss({
+      threads: [
+        {
+          id: "T1",
+          resolved: true,
+          comments: [
+            comment(11, "reviewer[bot]", "Minor: fix the typo"),
+            comment(901, "aiorg[bot]"),
+          ],
+        },
+        { id: "T2", resolved: true, comments: [comment(21, "passerby")] },
+      ],
+      reviews: [],
+      comments: [comment(12, "owner", "README の見出しも直して"), comment(802, "aiorg[bot]")],
+    });
+    await s.watch();
+    expect(s.handedOff).toHaveLength(1);
+    expect(await s.escalations()).toEqual([]);
+    s.observe({ state: "merged" });
+    await s.watch();
+    expect(await s.task()).toMatchObject({
+      state: "completed",
+      artifact: "コメントに対応した",
+      pullRequest: { outcome: "merged" },
+    });
+    // The owner hears of the unread thread after the merge: link and author only.
+    expect(s.settled).toEqual([`${taskId} ${pullRequest.url}#c21 passerby`]);
+  });
+
+  it("keeps the owner's question within its limit however many threads and authors there are", async () => {
+    const s = await setup("ja");
+    await s.run();
+    const logins = Array.from({ length: 8 }, (_, index) => `${"w".repeat(37)}-${String(index)}`);
+    s.discuss({
+      threads: Array.from({ length: 30 }, (_, thread) => ({
+        id: `T${String(thread)}`,
+        resolved: false,
+        comments: logins.map((login, index) => comment(1000 + thread * 10 + index, login)),
+      })),
+      reviews: [],
+      comments: [],
+    });
+    for (const login of logins) s.access.set(login, "write");
+    s.observe(pending);
+    await s.watch();
+    const [asked] = await s.escalations();
+    expect(asked?.question.length).toBeLessThanOrEqual(ESCALATION_QUESTION_MAX_LENGTH);
+    expect(asked?.question).toMatch(/- ほか \d+ 件/);
+  });
+
+  it("names a thread of an outsider who may write to the owner once, and never to the executor", async () => {
+    const s = await setup("en");
+    await s.run();
+    s.discuss({
+      threads: [{ id: "T1", resolved: false, comments: [comment(31, "colleague")] }],
+      reviews: [],
+      comments: [],
+    });
+    s.access.set("colleague", "write");
+    s.observe(pending);
+    await s.watch();
+    await s.run();
+    expect(s.blockedRuns()).toEqual([]);
+    expect(s.resolved).toEqual([]);
+    const [asked] = await s.escalations();
+    expect(asked).toMatchObject({ state: "open", raisedBy: "executor-1" });
+    expect(asked?.question).toContain(`${pullRequest.url}#c31 (colleague)`);
+    expect(asked?.question).toContain("The threads are left open.");
+    expect(s.escalated[0]?.blocker.kind).toBe("unresolved-threads");
+    // Answered, the same executor goes on with the answer; the same thread is not asked again.
+    await s.answer("自分で見て解決する");
+    await s.run();
+    expect(s.launched.filter((run) => run.kind === "task-resumed")).toHaveLength(1);
+    await s.watch();
+    expect(await s.escalations()).toHaveLength(1);
+    // A new comment in it is asked about again.
+    s.discuss({
+      threads: [
+        {
+          id: "T1",
+          resolved: false,
+          comments: [comment(31, "colleague"), comment(32, "colleague")],
+        },
+      ],
+      reviews: [],
+      comments: [],
+    });
+    await s.watch();
+    expect(await s.escalations()).toHaveLength(2);
+  });
+
+  it("names a thread to the owner when an outsider's access cannot be read, and says why", async () => {
+    const s = await setup();
+    await s.run();
+    s.discuss({
+      threads: [{ id: "T1", resolved: false, comments: [comment(41, "someone[bot]")] }],
+      reviews: [],
+      comments: [],
+    });
+    s.observe(pending);
+    await s.watch();
+    expect(s.accessAsked).toEqual(["someone[bot]"]);
+    expect(s.unread).toEqual(["no access of someone[bot]"]);
+    expect(s.resolved).toEqual([]);
+    expect(s.escalated.map((handoff) => handoff.blocker.kind)).toEqual(["unresolved-threads"]);
+  });
+
+  it("leaves open a thread an outsider also wrote in after the reply, for the watch to sort", async () => {
+    const s = await setup();
+    await s.run();
+    s.discuss({
+      threads: [
+        { id: "T1", resolved: false, comments: [comment(51, "reviewer[bot]", "rename it")] },
+      ],
+      reviews: [],
+      comments: [],
+    });
+    s.threadAuthors.set("T1", ["reviewer[bot]", "passerby"]);
+    s.acts["pull-request-blocked"] = async (_, as) => {
+      const replied = await s.agent.reply(as, "thread:T1", "名前を変えました");
+      expect(replied).toEqual(
+        ok({ url: `${pullRequest.url}#discussion_r901`, thread: "left-open" }),
+      );
+      return { kind: "finished", output: "" };
+    };
+    s.observe(pending);
+    await s.watch();
+    await s.run();
+    expect(s.written).toEqual(["reply T1 名前を変えました"]);
+    // The reviewer's comment and the reply are handled; the passer-by may not write: resolved unread.
+    s.discuss({
+      threads: [
+        {
+          id: "T1",
+          resolved: false,
+          comments: [
+            comment(51, "reviewer[bot]", "rename it"),
+            comment(52, "passerby"),
+            comment(901, "aiorg[bot]"),
+          ],
+        },
+      ],
+      reviews: [],
+      comments: [],
+    });
+    s.access.set("passerby", "no-write");
+    await s.watch();
+    expect(s.resolved).toEqual(["T1"]);
+    expect(s.handedOff).toHaveLength(1);
+  });
+
+  it("refuses a reply to anything not handed to the task, and a second reply to the same comment", async () => {
+    const s = await setup();
+    await s.run();
+    s.discuss({ threads: [], reviews: [], comments: [comment(61, "owner", "typo")] });
+    const outcomes: string[] = [];
+    s.acts["pull-request-blocked"] = async (_, as) => {
+      for (const target of ["comment:999", "thread:T9", "comment:61", "comment:61"]) {
+        const replied = await s.agent.reply(as, target, "ok");
+        outcomes.push(replied.ok ? "replied" : replied.error.kind);
+      }
+      return { kind: "finished", output: "" };
+    };
+    s.observe(pending);
+    await s.watch();
+    await s.run();
+    expect(outcomes).toEqual([
+      "comment-not-found",
+      "comment-not-found",
+      "replied",
+      "already-replied",
+    ]);
+  });
+
+  it("asks the owner once the executor left the same comments unanswered too often", async () => {
+    const s = await setup();
+    await s.run();
+    s.discuss({ threads: [], reviews: [], comments: [comment(71, "owner", "typo")] });
+    for (let round = 0; round < PULL_REQUEST_FIX_ATTEMPTS_MAX; round += 1) {
+      s.observe(pending);
+      await s.watch();
+      await s.run();
+    }
+    expect(s.blockedRuns()).toHaveLength(PULL_REQUEST_FIX_ATTEMPTS_MAX);
+    await s.watch();
+    const [asked] = await s.escalations();
+    expect(asked?.question).toContain("遂行役が返信していない、一覧の書き手のコメント:");
+    expect(asked?.question).toContain(`- ${pullRequest.url}#c71`);
+    expect(asked?.question).not.toContain("typo");
+  });
+
+  it("still hands failed checks back when the comments cannot be read", async () => {
+    const s = await setup();
+    await s.run();
+    s.discuss("reading the pull request's comments: HTTP 403");
+    s.observe(failing(head1, "gates"));
+    await s.watch();
+    expect(s.unread).toEqual(["reading the pull request's comments: HTTP 403"]);
+    expect(s.handedOff.map((handoff) => handoff.blocker.kind)).toEqual(["checks-failed"]);
   });
 });

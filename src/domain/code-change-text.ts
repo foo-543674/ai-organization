@@ -8,16 +8,20 @@ export type CommitMessage = string & { readonly [brand]: "CommitMessage" };
 export type PullRequestTitle = string & { readonly [brand]: "PullRequestTitle" };
 /** The description of the pull request that proposes a task's code changes. */
 export type PullRequestBody = string & { readonly [brand]: "PullRequestBody" };
+/** The executor's reply to a comment on its pull request (ADR 0008 decision 7). */
+export type CommentReplyText = string & { readonly [brand]: "CommentReplyText" };
 
 export interface InvalidCodeChangeText {
   readonly kind: "invalid-code-change-text";
-  readonly field: "commit-message" | "pull-request-title" | "pull-request-body";
+  readonly field: "commit-message" | "pull-request-title" | "pull-request-body" | "comment-reply";
   readonly reason: "empty" | "too-long" | "control-characters" | "multiple-lines";
 }
 
 export const COMMIT_MESSAGE_MAX_LENGTH = 10_000;
 export const PULL_REQUEST_TITLE_MAX_LENGTH = 256;
 export const PULL_REQUEST_BODY_MAX_LENGTH = 60_000;
+/** Below GitHub's limit for a comment (65536), with room for the line that links the original. */
+export const COMMENT_REPLY_MAX_LENGTH = 60_000;
 
 /** Control characters other than tab and line breaks (NUL would cut a git message short). */
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
@@ -61,5 +65,13 @@ export const parsePullRequestTitle = (
 export const parsePullRequestBody = (raw: string): Result<PullRequestBody, InvalidCodeChangeText> =>
   parseText("pull-request-body", raw, PULL_REQUEST_BODY_MAX_LENGTH, true) as Result<
     PullRequestBody,
+    InvalidCodeChangeText
+  >;
+
+export const parseCommentReplyText = (
+  raw: string,
+): Result<CommentReplyText, InvalidCodeChangeText> =>
+  parseText("comment-reply", raw, COMMENT_REPLY_MAX_LENGTH, false) as Result<
+    CommentReplyText,
     InvalidCodeChangeText
   >;

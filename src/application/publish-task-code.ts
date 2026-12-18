@@ -5,10 +5,18 @@ import {
 } from "../domain/agent-identity.js";
 import type { Clock } from "../domain/clock.js";
 import type {
+  CommentReplyText,
   CommitMessage,
   PullRequestBody,
   PullRequestTitle,
 } from "../domain/code-change-text.js";
+import {
+  formatTarget,
+  keysOf,
+  resolvesAfterReply,
+  type CommentTarget,
+  type ListedAuthor,
+} from "../domain/pull-request-discussion.js";
 import { raiseEscalation } from "../domain/escalation.js";
 import { parseEscalationQuestion } from "../domain/escalation-question.js";
 import type { EscalationId, OrganizationId, TaskId } from "../domain/ids.js";
@@ -38,6 +46,7 @@ import type { EscalationIdIssuer, EscalationRepository } from "./escalation-repo
 import type { EventIdIssuer } from "./event-log.js";
 import type { OwnerWording } from "./owner-wording.js";
 import { pushApprovalQuestion } from "./push-approval-question.js";
+import type { PullRequestHandoffRepository } from "./pull-request-handoff-repository.js";
 import type { PushHoldRepository } from "./push-hold-repository.js";
 import type { TaskRepository } from "./task-repository.js";
 
@@ -51,6 +60,10 @@ export interface PublishTaskCodeDeps {
   readonly clock: Clock;
   /** The language of the questions the server writes to the owner itself (ADR 0008). */
   readonly ownerWording: OwnerWording;
+  /** What was handed to the executor of a task's pull request, and the comments it answered. */
+  readonly handoffs: PullRequestHandoffRepository;
+  /** The authors whose comments go to the executor (ADR 0008 decision 7). */
+  readonly commentAuthors: readonly ListedAuthor[];
 }
 
 interface Caller {
@@ -72,7 +85,9 @@ export type PublishRefused =
       readonly reason: string;
     }
   /** Nothing is pushed yet, and the task's push waits for the owner's approval. */
-  | { readonly kind: "push-awaits-approval"; readonly escalationId: EscalationId };
+  | { readonly kind: "push-awaits-approval"; readonly escalationId: EscalationId }
+  /** Every comment of the target was already answered (by an earlier reply). */
+  | { readonly kind: "already-replied" };
 
 /** What a push of the task's branch did. */
 export type PushDone =
@@ -137,6 +152,7 @@ export const describeFailure = (refused: PublicationRefused): string => {
     case "workflow-needs-approval":
     case "changed-since-approval":
     case "uncommitted-changes":
+    case "comment-not-found":
       return refused.kind;
   }
 };
@@ -338,3 +354,82 @@ export const readTaskChecks =
     input: Caller & { readonly stop?: AbortSignal },
   ): Promise<Result<ChecksReport, PublishRefused>> =>
     asWorker(deps)(input, (work) => deps.publication.readChecks(work, input.stop));
+
+/**
+ * What became of a review thread the executor replied in: the server resolved it, left it open
+ * (someone outside the list wrote in it; the watch sorts it), or could not resolve it.
+ */
+export type ThreadAfterReply = "resolved" | "left-open" | "resolve-failed";
+
+export interface CommentReplied {
+  readonly url: string;
+  /** For a review thread only. */
+  readonly thread?: ThreadAfterReply;
+}
+
+/**
+ * Writes the executor's reply to a comment handed to it on its task's pull request (ADR 0008
+ * decision 7): in the review thread, or as a conversation comment that links the review or comment
+ * it answers. Only what was handed to this task can be replied to, so only its own pull request.
+ * The answered comments and the reply are kept as handled, so they are not handed again. A thread
+ * only the listed authors (and the server) wrote in is resolved after the reply: the work
+ * repository's ruleset keeps an unresolved thread from being merged, and the reviewer can reopen it.
+ */
+export const replyToTaskComment =
+  (deps: PublishTaskCodeDeps) =>
+  (
+    input: Caller & { readonly target: CommentTarget; readonly text: CommentReplyText },
+  ): Promise<Result<CommentReplied, PublishRefused>> =>
+    asWorker(deps)(input, async (work): Promise<Result<CommentReplied, PublishRefused>> => {
+      const task = await deps.tasks.find(input.organizationId, input.taskId);
+      if (task?.state !== "awaiting-pull-request") return err({ kind: "comment-not-found" });
+      const item = await deps.handoffs.handedItem(
+        input.organizationId,
+        input.taskId,
+        formatTarget(input.target),
+      );
+      if (item === undefined) return err({ kind: "comment-not-found" });
+      const keys = keysOf(item);
+      const marks = await deps.handoffs.commentMarks(input.organizationId, input.taskId);
+      if (keys.every((key) => marks.handled.has(key))) return err({ kind: "already-replied" });
+      const mark = (written: string) =>
+        deps.handoffs.markHandled(
+          input.organizationId,
+          input.taskId,
+          [...keys, written],
+          deps.clock.now(),
+        );
+      if (item.target.kind !== "thread") {
+        const answered = item.comments[0].url;
+        const replied = await deps.publication.commentOnPullRequest(
+          work,
+          task.pullRequest,
+          `> ${answered}\n\n${input.text}` as CommentReplyText,
+        );
+        if (!replied.ok) return replied;
+        await mark(replied.value.key);
+        return ok({ url: replied.value.url });
+      }
+      const threadId = item.target.id;
+      const replied = await deps.publication.replyInThread(
+        work,
+        task.pullRequest,
+        threadId,
+        input.text,
+      );
+      if (!replied.ok) return replied;
+      // Resolved before it is marked handled: the watch, reading at any moment in between, sees
+      // either the listed comment still unhandled or the thread resolved, never an unresolved
+      // thread with nothing left to answer (which it would name to the owner).
+      const thread: ThreadAfterReply = resolvesAfterReply(
+        replied.value.authors,
+        deps.commentAuthors,
+        replied.value.self,
+      )
+        ? (await deps.publication.resolveThread(work, threadId)).ok
+          ? "resolved"
+          : "resolve-failed"
+        : "left-open";
+      await mark(replied.value.key);
+      return ok({ url: replied.value.url, thread });
+    });

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TaskWork } from "../../application/code-publication.js";
 import type {
+  CommentReplyText,
   CommitMessage,
   PullRequestBody,
   PullRequestTitle,
@@ -57,6 +58,11 @@ const fakeGitHub = () => {
     checkCalls: 0,
     /** Per issued token, whether it was asked to change workflows. */
     workflowTokens: [] as boolean[],
+    /** Review threads by id: the pull request they are on and their comments' authors. */
+    threads: new Map<string, { pull: number; authors: string[] }>(),
+    replies: [] as string[],
+    resolved: [] as string[],
+    conversation: [] as string[],
   };
   const api: GitHubRepositoryApi = {
     issueToken: (options) => {
@@ -111,6 +117,36 @@ const fakeGitHub = () => {
       return Promise.resolve(ok(state.runs.get(commit) ?? []));
     },
     jobLogTail: (_token, id, max) => Promise.resolve(ok((state.logs.get(id) ?? "").slice(-max))),
+    // The watch reads the comments and the authors' access (github-pull-request-reading.ts).
+    pullRequestDiscussion: () => Promise.reject(new Error("publication must not read comments")),
+    writeAccessOf: () => Promise.reject(new Error("publication must not read permissions")),
+    reviewThreadPullRequest: (_token, id) => Promise.resolve(ok(state.threads.get(id)?.pull)),
+    replyInThread: (_token, id, body) => {
+      const thread = state.threads.get(id);
+      if (thread === undefined) return Promise.resolve(err("no thread"));
+      thread.authors.push("aiorg[bot]");
+      state.replies.push(`${id} ${body}`);
+      const replyId = 900 + state.replies.length;
+      return Promise.resolve(
+        ok({
+          id: replyId,
+          url: `https://example.test/pull/${String(thread.pull)}#discussion_r${String(replyId)}`,
+          author: { login: "aiorg[bot]", id: 9 },
+          threadAuthors: thread.authors.map((login) => ({ login })),
+        }),
+      );
+    },
+    resolveThread: (_token, id) => {
+      state.resolved.push(id);
+      return Promise.resolve(ok(undefined));
+    },
+    addConversationComment: (_token, number, body) => {
+      state.conversation.push(`${String(number)} ${body}`);
+      const id = 800 + state.conversation.length;
+      return Promise.resolve(
+        ok({ id, url: `https://example.test/pull/${String(number)}#issuecomment-${String(id)}` }),
+      );
+    },
   };
   return { state, api };
 };
@@ -845,5 +881,60 @@ describe("summarizeChecks", () => {
     [[run("completed", "timed_out")], "failure"],
   ] as const)("summarizes %j as %s", (runs, state) => {
     expect(summarizeChecks(runs)).toBe(state);
+  });
+});
+
+describe("gitHubCodePublication replies (ADR 0008 decision 7)", () => {
+  const pull = { number: 7, url: "https://example.test/pull/7" };
+  const reply = (text: string) => text as CommentReplyText;
+
+  it("replies in a thread of the task's pull request and answers who wrote in it", async () => {
+    const { publication, work, github } = setup();
+    github.state.threads.set("T1", { pull: 7, authors: ["reviewer[bot]"] });
+    expect(await publication.replyInThread(work, pull, "T1", reply("Fixed in abc1234."))).toEqual(
+      ok({
+        url: "https://example.test/pull/7#discussion_r901",
+        key: "thread-comment:901",
+        authors: [{ login: "reviewer[bot]" }, { login: "aiorg[bot]" }],
+        self: { login: "aiorg[bot]", id: 9 },
+      }),
+    );
+    expect(github.state.replies).toEqual(["T1 Fixed in abc1234."]);
+    expect(await publication.resolveThread(work, "T1")).toEqual(ok(undefined));
+    expect(github.state.resolved).toEqual(["T1"]);
+  });
+
+  it("refuses a thread of another pull request, or none, before writing", async () => {
+    const { publication, work, github } = setup();
+    github.state.threads.set("T2", { pull: 8, authors: ["reviewer[bot]"] });
+    for (const id of ["T2", "T3"])
+      expect(await publication.replyInThread(work, pull, id, reply("ok"))).toEqual(
+        err({ kind: "comment-not-found" }),
+      );
+    expect(github.state.replies).toEqual([]);
+  });
+
+  it("checks a reply for business terms and secrets like a pull request description", async () => {
+    const { publication, work, github } = setup();
+    github.state.threads.set("T1", { pull: 7, authors: ["reviewer[bot]"] });
+    expect(await publication.replyInThread(work, pull, "T1", reply("see Zorblax"))).toEqual(
+      err({
+        kind: "content-refused",
+        findings: [{ what: "business-term", where: "reply" }],
+      }),
+    );
+    expect(
+      await publication.commentOnPullRequest(work, pull, reply("token box-secret-value")),
+    ).toEqual(err({ kind: "content-refused", findings: [{ what: "secret", where: "reply" }] }));
+    expect(github.state.replies).toEqual([]);
+    expect(github.state.conversation).toEqual([]);
+  });
+
+  it("writes a conversation comment on the task's pull request", async () => {
+    const { publication, work, github } = setup();
+    expect(await publication.commentOnPullRequest(work, pull, reply("> link\n\nDone."))).toEqual(
+      ok({ url: "https://example.test/pull/7#issuecomment-801", key: "comment:801" }),
+    );
+    expect(github.state.conversation).toEqual(["7 > link\n\nDone."]);
   });
 });

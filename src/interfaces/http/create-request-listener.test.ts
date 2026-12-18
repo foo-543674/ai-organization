@@ -135,6 +135,25 @@ const fakePublication = (): CodePublication => ({
     published.push(`update-branch ${work.taskId}`);
     return Promise.resolve(branchUpdate);
   },
+  replyInThread: (work, pullRequest, threadId, text) => {
+    published.push(`reply ${work.taskId} #${String(pullRequest.number)} ${threadId} ${text}`);
+    return Promise.resolve(
+      ok({
+        url: `${pullRequest.url}#discussion_r901`,
+        key: "thread-comment:901",
+        authors: [{ login: "owner" }, { login: "app[bot]" }],
+        self: { login: "app[bot]" },
+      }),
+    );
+  },
+  commentOnPullRequest: (work, pullRequest, text) => {
+    published.push(`comment ${work.taskId} #${String(pullRequest.number)} ${text}`);
+    return Promise.resolve(ok({ url: `${pullRequest.url}#issuecomment-801`, key: "comment:801" }));
+  },
+  resolveThread: (work, threadId) => {
+    published.push(`resolve ${work.taskId} ${threadId}`);
+    return Promise.resolve(ok(undefined));
+  },
 });
 
 let server: Server;
@@ -164,6 +183,7 @@ beforeEach(async () => {
     pushHolds: sqlitePushHoldRepository(db),
     handoffs: sqlitePullRequestHandoffRepository(db),
     ownerWording: "ja" as const,
+    commentAuthors: [{ login: "owner" }],
     contextStore: fileContextStore({
       organization: join(root, "organization"),
       owner: join(root, "owner"),
@@ -433,6 +453,28 @@ describe("publishing a task's code (ADR 0007)", () => {
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ error: { code: "uncommitted-changes" } });
     expect(published).toEqual(["update-branch t-1", "update-branch t-1", "update-branch t-1"]);
+  });
+  it("replies only for the task's executor, only while the task awaits its pull request (ADR 0008 decision 7)", async () => {
+    const path = "/api/tasks/t-1/comment-replies";
+    const reply = { to: "comment:12", body: "直しました" };
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    identity = curator;
+    expect((await agentPost(path, reply)).status).toBe(403);
+    identity = executor();
+    // Claimed, without a pull request to wait on: nothing was handed, so nothing to reply to.
+    const early = await agentPost(path, reply);
+    expect(early.status).toBe(404);
+    expect(await early.json()).toMatchObject({ error: { code: "comment-not-found" } });
+    for (const body of [
+      { to: "issue:12", body: "x" },
+      { to: "comment:12", body: " " },
+      { to: "thread:a b", body: "x" },
+      { body: "x" },
+    ]) {
+      expect((await agentPost(path, body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(published).toEqual([]);
   });
   it("answers refused content with its locations only", async () => {
     await ownerPost("/api/requests", { text: "test" });

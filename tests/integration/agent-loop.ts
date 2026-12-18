@@ -9,6 +9,7 @@ import { workBoardResponse, type WorkBoardTask } from "../../src/contract/work-b
 import {
   FAKE_APP_ID,
   FAKE_BUSINESS_TERM,
+  FAKE_COMMENT_AUTHORS,
   FAKE_REPOSITORY,
   startFakeGitHub,
   type FakeGitHub,
@@ -237,6 +238,7 @@ const start = async (identity: boolean) => {
           },
           author: { name: "aiorg test", email: "aiorg-test@example.invalid" },
           businessTermsFile: termsPath,
+          commentAuthors: FAKE_COMMENT_AUTHORS,
           checksWaitMs: 20_000,
           checksPollMs: 200,
           pullRequestWatchMs: 300,

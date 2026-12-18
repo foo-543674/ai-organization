@@ -2,6 +2,7 @@ import type { Clock } from "../domain/clock.js";
 import type { AnsweredEscalation } from "../domain/escalation.js";
 import type { AgentId } from "../domain/ids.js";
 import type { EventOf, OrganizationEvent } from "../domain/organization-event.js";
+import type { ExecutorBlocker } from "../domain/pull-request-watch.js";
 import { rolesStartingOn } from "../domain/role.js";
 import type { AbandonedTask, RunEnding, Task } from "../domain/task.js";
 import { abandonTaskWithoutResult } from "./abandon-task-without-result.js";
@@ -167,7 +168,7 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
    */
   const resumeBlocked = async (
     event: EventOf<"pull-request-blocked">,
-    handoff: PullRequestHandoff,
+    handoff: PullRequestHandoff & { readonly blocker: ExecutorBlocker },
     agentId: AgentId,
   ): Promise<void> => {
     // No run takes the hand-off on: the watch may hand the same observation back, and may finish
@@ -214,7 +215,8 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
       if (event.kind === "pull-request-blocked") {
         // Only the executor that claimed the task fixes its pull request (ADR 0008).
         const handoff = await deps.handoffs.find(event.organizationId, event.handoffId);
-        if (handoff?.taskId !== task.id) {
+        // Threads for the owner are never handed to the executor (ADR 0008 decision 7).
+        if (handoff?.taskId !== task.id || handoff.blocker.kind === "unresolved-threads") {
           deps.reportSkip({ kind: "handoff-not-found", event });
           continue;
         }
@@ -225,7 +227,8 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
           continue;
         }
         const agentId = task.claimedBy;
-        runs.push(inTurn(agentId, () => resumeBlocked(event, handoff, agentId)));
+        const { blocker } = handoff;
+        runs.push(inTurn(agentId, () => resumeBlocked(event, { ...handoff, blocker }, agentId)));
         continue;
       }
       let trigger: AssignmentEvent;

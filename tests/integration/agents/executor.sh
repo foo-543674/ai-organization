@@ -97,6 +97,45 @@ case "$request" in
     aiorg report --artifact-file "$out"
     exit 0
     ;;
+  *comments-probe*)
+    # Comments on its pull request (ADR 0008 decision 7). The first run opens the pull request
+    # with auto-merge, titled after the variant so the fake GitHub seeds its discussion. The run
+    # resumed on the comments fixes the README, pushes and answers every item it was given with
+    # the aiorg reply command the description names. It notes whether a passer-by's text reached it.
+    out="$HOME/comments.txt"
+    readme="$AIORG_WORKTREE/README.md"
+    case "$request" in
+      *'Your pull request is blocked: the owner or reviewers'*)
+        printf 'resumed by %s on comments\n' "$AIORG_AGENT_ID" >"$out"
+        printf 'passer-by text seen: %s\n' \
+          "$(printf '%s\n' "$request" | grep -c 'PASSERBY-MARKER' || true)" >>"$out"
+        printf '# fixture\nrenamed\n' >"$readme"
+        printf 'Rename as asked\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        aiorg push >>"$out"
+        printf '%s\n' "$request" | sed -n "s/.*aiorg reply --to '\([^']*\)'.*/\1/p" >"$HOME/targets.txt"
+        while read -r to; do
+          printf 'Renamed it in the latest commit.\n' >"$HOME/reply.md"
+          aiorg reply --to "$to" --body-file "$HOME/reply.md" </dev/null >>"$out"
+        done <"$HOME/targets.txt"
+        aiorg report --artifact-file "$out"
+        exit 0
+        ;;
+    esac
+    aiorg claim >/dev/null
+    variant=listed
+    case "$request" in
+      *'comments-probe writer'*) variant=writer ;;
+    esac
+    printf '# fixture\nfirst try\n' >"$readme"
+    printf 'Change the README\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >"$out"
+    aiorg push >>"$out"
+    printf 'Changes the README.\n' >"$HOME/pull-request.md"
+    aiorg pr --auto-merge --title "Comment probe $variant" --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *adopt-probe*)
     # A task of before ADR 0008 (its pull request opened outside the server's record, the test
     # opens it): the first run pushes and reports without aiorg pr, so the task completes. After

@@ -161,7 +161,7 @@ Task が「この仕事は止まっています」になったら、遂行役が
 
 ## 7. 遂行役にコミット・push・PR を出させる (計画の a2・a3)
 
-設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログと落ちた check run の output を読んで直す (理由が PR の題・本文にあれば、`aiorg pr --show` で今の題と本文を読み、直す箇所だけ変えた全文を `aiorg pr --update` で書く)。設定を自分で写しているなら、遂行役の起動のコマンドの `--settings` (Claude Code が既定で足す署名の行と、組み込みのコミット・PR の書き方の指示 (`includeGitInstructions: false`) を外す) と、最上位の `ownerLanguage` (判断の要求と成果の報告を書く言語。無ければ依頼の言語。本体が自分で書く判断の要求は、日本語か英語の決まった文言で書く) も写す (ADR 0007 決定 6・7、ADR 0008 決定 8・9)。遂行役は PR を開いたら CI を待たずに報告してよく、Task は PR の結果を待つ状態 (画面に「PR の結果を待っています」) になる。本体が `codeRepository.publish.pullRequestWatchMs` (既定 60000) ごとに PR を読み、CI が落ちたら同じ遂行役を再開し、マージか閉じられたら Task を完了にする (ADR 0008)。PR が base のブランチと競合したときも同じ遂行役を再開し、遂行役は `aiorg update-branch` で本体に base をマージさせ、競合の印を直して push する。設定を自分で写しているなら、遂行役の `--allowedTools` に `Bash(aiorg update-branch)` を足す (無いと遂行役は競合を直せず、同じ原因で 3 回渡した後に判断の要求になる)。ADR 0008 の前に完了して PR が開いたままの Task は、新しいバージョンの本体が起動したときに引き取り、同じ遂行役が PR を持つ (ADR 0008 決定 11)。`codeRepository.url` が `https://` なら、本体は 6 の clone と取り込みにも、そのたびに App の読むだけのトークン (`contents: read`) を発行して使う。だから Organization の中だけで見られる (internal・private の) リポジトリも作業先にできる (App をそのリポジトリにインストールしてあること)。トークンは本体だけが持ち、その git の環境変数にだけ渡す (ADR 0006 決定 1 の改訂、ADR 0007 決定 1)。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
+設定の `codeRepository.publish` があると、遂行役は作業ツリーを変えた後、作業先のリポジトリの規則 (AGENTS.md 等) に合わせて `aiorg commit` / `aiorg push` / `aiorg pr` / `aiorg checks` で本体に頼む。本体が Organization の GitHub App のトークンでコミット・push・PR を代わりに行い、遂行役は CI の結論と落ちたジョブのログと落ちた check run の output を読んで直す (理由が PR の題・本文にあれば、`aiorg pr --show` で今の題と本文を読み、直す箇所だけ変えた全文を `aiorg pr --update` で書く)。設定を自分で写しているなら、遂行役の起動のコマンドの `--settings` (Claude Code が既定で足す署名の行と、組み込みのコミット・PR の書き方の指示 (`includeGitInstructions: false`) を外す) と、最上位の `ownerLanguage` (判断の要求と成果の報告を書く言語。無ければ依頼の言語。本体が自分で書く判断の要求は、日本語か英語の決まった文言で書く) も写す (ADR 0007 決定 6・7、ADR 0008 決定 8・9)。遂行役は PR を開いたら CI を待たずに報告してよく、Task は PR の結果を待つ状態 (画面に「PR の結果を待っています」) になる。本体が `codeRepository.publish.pullRequestWatchMs` (既定 60000) ごとに PR を読み、CI が落ちたら同じ遂行役を再開し、マージか閉じられたら Task を完了にする (ADR 0008)。PR が base のブランチと競合したときも同じ遂行役を再開し、遂行役は `aiorg update-branch` で本体に base をマージさせ、競合の印を直して push する。設定を自分で写しているなら、遂行役の `--allowedTools` に `Bash(aiorg update-branch)` を足す (無いと遂行役は競合を直せず、同じ原因で 3 回渡した後に判断の要求になる)。PR に付いたコメントは、書き手で分ける (ADR 0008 決定 16〜24): 設定の `codeRepository.publish.commentAuthors` に載った書き手 (オーナーと、決めたレビュー役。下の 3) のコメントは、本体が引用して同じ遂行役を再開し、遂行役は直して push し、`aiorg reply` で返信する。返信したスレッドは、一覧の書き手と本体しか書いていなければ本体が解決する。一覧に無く書き込み権限を持つ人のスレッドは、閉じずに画面の「判断の要求」にリンクと書き手だけが出る (スレッドは GitHub で自分で扱う)。一覧に無く書き込み権限も無い人のスレッドは、本体が読まずに解決し、Task が完了したら `box logs box` に `pull request thread resolved unread by the server: <リンク> by <書き手>` が出る。設定を自分で写しているなら、遂行役の `--allowedTools` に `Bash(aiorg reply *)` と `Edit(~/reply.md)` を足す (無いと遂行役は返信できず、同じコメントで 3 回渡した後に判断の要求になる)。ADR 0008 の前に完了して PR が開いたままの Task は、新しいバージョンの本体が起動したときに引き取り、同じ遂行役が PR を持つ (ADR 0008 決定 11)。`codeRepository.url` が `https://` なら、本体は 6 の clone と取り込みにも、そのたびに App の読むだけのトークン (`contents: read`) を発行して使う。だから Organization の中だけで見られる (internal・private の) リポジトリも作業先にできる (App をそのリポジトリにインストールしてあること)。トークンは本体だけが持ち、その git の環境変数にだけ渡す (ADR 0006 決定 1 の改訂、ADR 0007 決定 1)。箱の中では検査を走らせない (DR-0010 の裁定 C、ADR 0007)。
 
 箱の compose は、`AIORG_BOX_GITHUB_APP_KEY` のファイルを `/run/secrets/github_app_key` (設定の `privateKeyFile` の既定) に、`AIORG_BOX_BUSINESS_TERMS` のファイルを `/etc/aiorg/business-terms` に読み取りだけで渡す。箱は起動のたびに、この 2 つ (と、設定が別の場所を名指すならその鍵と一覧) が、本体から見て通常のファイルで、グループと他のユーザーが読めず、エージェントのユーザーの持ち物でないことと、エージェントのユーザーが読めないことを点検し、外れたら起動しない。設定に `publish` が無いときも、語の検査を外したときも点検する (`box logs box` の `Agent isolation check failed` に `github app key` か `business-term list` と原因が出る。中身は出ない)。直すときは、ホストのファイルを `chmod 600` にしてから `box up -d --force-recreate` で作り直す。ファイルが無いときは点検を通り、push と PR の時に断られる。
 
@@ -196,6 +196,15 @@ NOTE: 未検証。コミット・push・PR の段 (下の 4〜8) は、本物の
    export AIORG_BOX_CONFIG="$HOME/.aiorg/default/agents.json"
    ```
 
+   `codeRepository.publish.commentAuthors` には、コメントを遂行役に読ませてよい書き手を、GitHub のログイン名 (`login`) と、省けるアカウントの数の id (`id`) で書く。オーナー自身と、決めたレビュー役 (AI の bot なら `<App の slug>[bot]`) を書く。表示名では照らさない。`id` を書くと、ログイン名が同じでも id が違うアカウントを外す (名前を手放したアカウントのログイン名を別の人が取ったとき)。id は `https://api.github.com/users/<ログイン名>` (bot は `[bot]` を `%5Bbot%5D` にする) の `id`。一覧が空か無いと、どのコメントも遂行役に渡らない
+
+   ```json
+   "commentAuthors": [
+     { "login": "<自分のログイン名>", "id": <自分の id> },
+     { "login": "<レビュー役の App の slug>[bot]", "id": <その bot のユーザーの id> }
+   ]
+   ```
+
    語の検査を外す Organization (2 の仕事の Organization) では、写した設定の `codeRepository.publish` から `"businessTermsFile": "/etc/aiorg/business-terms"` の行を消し、代わりに `"businessTermsCheck": "off"` を書く (両方を書くと本体は起動しない。どちらも無いと起動はして、push も PR も断る)。`publish` の他の項目は上と同じ。`github.repository` と `codeRepository.url` は、その Organization の作業先のリポジトリにする
 
    ```json
@@ -228,6 +237,7 @@ NOTE: 未検証。コミット・push・PR の段 (下の 4〜8) は、本物の
    - GitHub の PR が `aiorg/<Task の id>` のブランチから出ていて、コミットの作者が App の bot で、コミットメッセージと PR の形が作業先の規則 (ai-organization なら `.agents/rules/writing.md` のコミット規約) に合っている。ai-organization では、規則に従って自動マージが予約されている
    - ai-organization への PR では、受け入れの判定 (`aiorg/acceptance`) が台帳のスナップショットの無いことで落ちたままになる。箱の外のレビュー主体 (ホストの AI) がレビューしてスナップショットを出すまでマージされない (ADR 0007「引き受けること」。引き取り方は `docs/review-contract.md`「箱の遂行役の変更のレビュー」)
    - `box logs box` にトークンの値が出ていない。遂行役の成果・PR の本文に、業務の語と箱の秘密が出ていない
+   - PR にレビューのスレッドを 1 つ書く (一覧に載せた自分のアカウントで)。見張りの間の内に「最後の止まり: 遂行役に直しを頼みました (一覧の書き手がコメントしていました)」が出て、同じ遂行役が直して push し、スレッドに返信し、本体がスレッドを解決する。一覧に無いアカウントでも書けるなら、書き込み権限の無いアカウントのスレッドが返信なしに解決されること (Task の完了の後に `box logs box` の `resolved unread by the server` の行) と、書き込み権限のあるアカウントのスレッドが「判断の要求」に出ることを見る。NOTE: 未検証 (ADR 0008「引き受けること」)。`box logs box` に `pull request not read` の行 (権限が足りなければ `the GitHub App may need the <権限> permission`) が出たら判断依頼に書く
 
 6. 業務の語で断られることを確かめる。一覧にある語を 1 つ選び、その語を README に 1 行足す依頼を出す (依頼の文は画面から入れ、手順書やシェルの履歴に残さない)。成果に `aiorg: refused (content-refused)` と場所 (`a business term in commit ...`) が出て、遂行役が消して作り直した push だけが GitHub に出ていること (ブランチの履歴にその語が無いこと) を見る
 

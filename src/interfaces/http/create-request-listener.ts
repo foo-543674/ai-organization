@@ -37,23 +37,28 @@ import {
   pushTaskCode,
   readTaskChecks,
   updateTaskBranch,
+  replyToTaskComment,
   type PublishRefused,
   type PublishTaskCodeDeps,
 } from "../../application/publish-task-code.js";
 import {
+  commentReplyBody,
   commitBody,
   pullRequestBody,
   pullRequestUpdateBody,
   type BranchUpdateResponse,
+  type CommentReplyResponse,
   type PushResponse,
 } from "../../contract/code-publication.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
 import {
+  parseCommentReplyText,
   parseCommitMessage,
   parsePullRequestBody,
   parsePullRequestTitle,
 } from "../../domain/code-change-text.js";
 import { parseEscalationId, parseTaskId, type OrganizationId } from "../../domain/ids.js";
+import { parseTarget } from "../../domain/pull-request-discussion.js";
 import { ok, unreachable, type Result } from "../../domain/result.js";
 import { sendError, sendJson } from "./json-response.js";
 import { readJsonBody, type BodyReadFailure } from "./read-json-body.js";
@@ -83,7 +88,7 @@ const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
 const PUBLISH_PATH =
-  /^\/api\/tasks\/([^/]+)\/(commits|push|branch-update|pull-request(?:\/(?:update|show))?|checks)$/;
+  /^\/api\/tasks\/([^/]+)\/(commits|push|branch-update|pull-request(?:\/(?:update|show))?|checks|comment-replies)$/;
 
 const forbidden = (res: ServerResponse): void => {
   sendError(res, 403, "forbidden", "Operation not permitted");
@@ -121,6 +126,17 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
       return;
     case "nothing-to-push":
       sendError(res, 409, refused.kind, "There are no commits to push; commit first");
+      return;
+    case "comment-not-found":
+      sendError(
+        res,
+        404,
+        refused.kind,
+        "No such comment was handed to this task; reply only with a --to the description names",
+      );
+      return;
+    case "already-replied":
+      sendError(res, 409, refused.kind, "That comment was already replied to; go on");
       return;
     case "pull-request-not-found":
       sendError(
@@ -490,6 +506,7 @@ export const createAgentListener = (
   const updatePullRequest = updateTaskPullRequest(deps);
   const readChecks = readTaskChecks(deps);
   const updateBranch = updateTaskBranch(deps);
+  const reply = replyToTaskComment(deps);
 
   /** Commit, push, pull request and checks of the caller's task (ADR 0007). */
   const respondToPublish = async (
@@ -573,6 +590,23 @@ export const createAgentListener = (
             };
       sendJson(res, 200, response);
       return;
+    } else if (action === "comment-replies") {
+      const body = commentReplyBody.safeParse(raw.value);
+      const target = body.success ? parseTarget(body.data.to) : undefined;
+      const text = body.success ? parseCommentReplyText(body.data.body) : undefined;
+      if (target === undefined || !text?.ok) {
+        invalid(
+          "Body must be { to, body } with to as thread:<id>, review:<id> or comment:<id> and a non-empty body",
+        );
+        return;
+      }
+      const replied = await reply({ ...caller, target, text: text.value });
+      result = replied.ok
+        ? ok({
+            url: replied.value.url,
+            ...(replied.value.thread === undefined ? {} : { thread: replied.value.thread }),
+          } satisfies CommentReplyResponse)
+        : replied;
     } else if (action === "pull-request/show") {
       result = await showPullRequest(caller);
     } else if (action === "pull-request/update") {

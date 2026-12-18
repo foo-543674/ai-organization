@@ -53,6 +53,8 @@ roles:
       - 自分が出した Escalation がすべて答えられたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
       # PR は、マージされるか閉じられるまで、出した Agent が持つ (ADR 0008)
       - 自分が出した PR が止まって再開されたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
+      # 返信できるのは、本体が渡したコメントにだけ (ADR 0008 決定 20)
+      - 自分の Task の PR に付いた、本体が渡したコメントにだけ、どう直したかを返信する (aiorg reply)
       - Context を読む (書かない)
       # 作業ツリーは起動の間だけ貸し出される (architecture.md「Task の作業ツリー」、ADR 0006)
       - 起動された Task の作業ツリーのファイルを変え、変更を git status・git diff で見る (コミット・push・テストの実行はしない)
@@ -61,6 +63,7 @@ roles:
       - 自分が引き受けた Task への Decision
       - 組織とオーナーのコンテキスト
       - Organization のコードのリポジトリ (起動された Task の作業ツリー)
+      - 自分の PR に付いた、設定の一覧の書き手のコメント (本体が引用で渡すものだけ)
     # decision-recorded では新しい Agent を起動しない。その Task を引き受けた Agent が再開する
     # (architecture.md「判断を待つ Task の再開」、ADR 0005)。pull-request-blocked も同じく、
     # その PR を出した Agent が再開する (architecture.md「PR の結果を待つ Task」、ADR 0008)
