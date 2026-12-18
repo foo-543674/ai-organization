@@ -32,12 +32,18 @@ import {
 import {
   commitTaskCode,
   openTaskPullRequest,
+  updateTaskPullRequest,
   pushTaskCode,
   readTaskChecks,
   type PublishRefused,
   type PublishTaskCodeDeps,
 } from "../../application/publish-task-code.js";
-import { commitBody, pullRequestBody, type PushResponse } from "../../contract/code-publication.js";
+import {
+  commitBody,
+  pullRequestBody,
+  pullRequestUpdateBody,
+  type PushResponse,
+} from "../../contract/code-publication.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
 import {
   parseCommitMessage,
@@ -68,7 +74,7 @@ const CONTEXT_PATH = /^\/api\/escalations\/([^/]+)\/context$/;
 const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
-const PUBLISH_PATH = /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request|checks)$/;
+const PUBLISH_PATH = /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request(?:\/update)?|checks)$/;
 
 const forbidden = (res: ServerResponse): void => {
   sendError(res, 403, "forbidden", "Operation not permitted");
@@ -107,6 +113,14 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
     case "nothing-to-push":
       sendError(res, 409, refused.kind, "There are no commits to push; commit first");
       return;
+    case "pull-request-not-found":
+      sendError(
+        res,
+        409,
+        refused.kind,
+        "No open pull request for this task's branch; open it with aiorg pr first",
+      );
+      return;
     case "not-pushed":
       sendError(res, 409, refused.kind, "Nothing was pushed for this task yet; push first");
       return;
@@ -117,11 +131,17 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
             `${finding.what === "secret" ? "a secret" : "a business term"} in ${finding.where}`,
         )
         .join("; ");
+      // A pull request's title and body are sent again as a whole, so no commit needs replacing.
+      const inPullRequest = refused.findings.every((finding) =>
+        finding.where.startsWith("pull request "),
+      );
       sendError(
         res,
         422,
         refused.kind,
-        `Refused to publish: ${where}. Remove it there, then replace the commits not yet pushed with one clean commit (aiorg commit --replace-unpushed) and push again.`,
+        inPullRequest
+          ? `Refused to publish: ${where}. Remove it there and run the same aiorg pr command again.`
+          : `Refused to publish: ${where}. Remove it there, then replace the commits not yet pushed with one clean commit (aiorg commit --replace-unpushed) and push again.`,
       );
       return;
     }
@@ -449,6 +469,7 @@ export const createAgentListener = (
   const commitCode = commitTaskCode(deps);
   const pushCode = pushTaskCode(deps);
   const openPullRequest = openTaskPullRequest(deps);
+  const updatePullRequest = updateTaskPullRequest(deps);
   const readChecks = readTaskChecks(deps);
 
   /** Commit, push, pull request and checks of the caller's task (ADR 0007). */
@@ -515,6 +536,15 @@ export const createAgentListener = (
       // 202: an awaiting push is accepted, and the server pushes it once the owner approves.
       sendJson(res, response.state === "pushed" ? 201 : 202, response);
       return;
+    } else if (action === "pull-request/update") {
+      const body = pullRequestUpdateBody.safeParse(raw.value);
+      const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;
+      const text = body.success ? parsePullRequestBody(body.data.body) : undefined;
+      if (!title?.ok || !text?.ok) {
+        invalid("Body must be { title, body } with a one-line title");
+        return;
+      }
+      result = await updatePullRequest({ ...caller, title: title.value, body: text.value });
     } else if (action === "pull-request") {
       const body = pullRequestBody.safeParse(raw.value);
       const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;
@@ -538,7 +568,8 @@ export const createAgentListener = (
       });
       result = await readChecks({ ...caller, stop: left.signal });
     }
-    if (result.ok) sendJson(res, action === "checks" ? 200 : 201, result.value);
+    const status = action === "checks" || action === "pull-request/update" ? 200 : 201;
+    if (result.ok) sendJson(res, status, result.value);
     else sendPublishRefusal(res, result.error);
   };
 

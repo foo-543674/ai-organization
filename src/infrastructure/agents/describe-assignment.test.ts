@@ -175,6 +175,11 @@ it("lets the executor edit only its worktree and see changes with argument-free 
   expect(command.join(" ")).toContain(`--add-dir ${WORKTREES}`);
   // The worktree's own .claude settings, skills and subagents are not loaded.
   expect(command.join(" ")).toContain("--setting-sources user");
+  const settings = command.indexOf("--settings");
+  expect(settings).toBeGreaterThan(-1);
+  expect(JSON.parse(command[settings + 1] ?? "")).toEqual({
+    attribution: { commit: "", pr: "", sessionUrl: false },
+  });
   // The curator gets none of it.
   expect(allowedRules("context-curator", "Bash").some((rule) => rule.startsWith("git"))).toBe(
     false,
@@ -184,7 +189,7 @@ it("lets the executor edit only its worktree and see changes with argument-free 
 it.each(["unclaimed-task-exists", "task-resumed"] as const)(
   "tells a %s executor to change files only in the worktree and to report the diff",
   (kind) => {
-    const text = describeAssignment(executorRun(kind), delimiter, dirs, home, worktree);
+    const text = describeAssignment(executorRun(kind), delimiter, dirs, home, { worktree });
     expectExamplesAllowed("executor", text);
     expect(text).toContain(`checked out for this task at ${worktree}`);
     expect(text).toContain(`Change files only under ${worktree}/`);
@@ -203,7 +208,15 @@ it.each(["unclaimed-task-exists", "task-resumed"] as const)(
 it.each(["unclaimed-task-exists", "task-resumed"] as const)(
   "tells a %s executor that publishes to commit, push, open the pull request and read checks through aiorg",
   (kind) => {
-    const text = describeAssignment(executorRun(kind), delimiter, dirs, home, worktree, true);
+    const text = describeAssignment(executorRun(kind), delimiter, dirs, home, {
+      worktree,
+      publishes: true,
+      ownerLanguage: "Japanese",
+    });
+    expect(text).toContain("and the result you report in Japanese: the owner reads them.");
+    expect(text).toContain("Commit messages and the pull request follow the repository's rules");
+    expect(text).toContain("aiorg pr --update");
+    expect(text).toContain("Do not add signature or attribution lines");
     expectExamplesAllowed("executor", text);
     const commitFile = `${home}/${COMMIT_MESSAGE_FILE_NAME}`;
     const pullRequestFile = `${home}/${PULL_REQUEST_FILE_NAME}`;
@@ -228,6 +241,9 @@ it.each(["unclaimed-task-exists", "task-resumed"] as const)(
 it("says nothing about code when the organization has no code repository", () => {
   for (const kind of ["unclaimed-task-exists", "task-resumed"] as const) {
     const text = describeAssignment(executorRun(kind), delimiter, dirs, home);
+    expect(text).toContain(
+      "and the result you report in the language the owner's request is written in",
+    );
     expect(text).not.toContain("git");
     expect(text).not.toContain("worktree");
   }
@@ -273,7 +289,7 @@ it("leaves the front desk with no commands", () => {
 });
 
 it("quotes each decision field and directs the curator to add context without claiming", () => {
-  const text = describeRun({
+  const run: AgentAssignment = {
     ...assignment,
     role: "context-curator",
     kind: "decision-recorded",
@@ -287,7 +303,10 @@ it("quotes each decision field and directs the curator to add context without cl
         decidedAt: event.occurredAt,
       },
     },
-  });
+  };
+  const text = describeRun(run);
+  const localized = describeAssignment(run, delimiter, dirs, home, { ownerLanguage: "Japanese" });
+  expect(localized).toContain("Write each --text in Japanese, the owner's language.");
   for (const field of ["which?", "A", "fast"]) {
     expect(text).toContain(`<<<${delimiter}\n${field}\n${delimiter}\n`);
   }

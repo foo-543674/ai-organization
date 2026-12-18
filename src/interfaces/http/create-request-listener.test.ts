@@ -56,6 +56,7 @@ let commitOutcome: Result<CommitMade, PublicationRefused> = ok({ commit: "c1", p
 let branch = { head: "c1", base: "p1" };
 let workflowFindings: readonly WorkflowFinding[] = [];
 let failNextPush = false;
+let updateRefusal: PublicationRefused | undefined;
 /** Records what reached the publication port; the port itself is tested with real git. */
 const fakePublication = (): CodePublication => ({
   commit: (work, message, replaceUnpushed) => {
@@ -103,6 +104,13 @@ const fakePublication = (): CodePublication => ({
       }),
     );
   },
+  updatePullRequest: (work, update) => {
+    if (updateRefusal !== undefined) return Promise.resolve(err(updateRefusal));
+    if (!published.some((entry) => entry.startsWith(`pr ${work.taskId} `)))
+      return Promise.resolve(err({ kind: "pull-request-not-found" }));
+    published.push(`update ${work.taskId} ${update.title} ${update.body}`);
+    return Promise.resolve(ok({ number: 7, url: "https://example.test/pull/7" }));
+  },
   readChecks: (work) => {
     published.push(`checks ${work.taskId}`);
     return Promise.resolve(ok({ commit: "c1", state: "success", checks: [] }));
@@ -130,6 +138,7 @@ beforeEach(async () => {
   branch = { head: "c1", base: "p1" };
   workflowFindings = [];
   failNextPush = false;
+  updateRefusal = undefined;
   const deps = {
     pushHolds: sqlitePushHoldRepository(db),
     contextStore: fileContextStore({
@@ -268,6 +277,23 @@ it("ignores forged ids and rejects a reassigned uid on keep-alive", async () => 
   }
 });
 describe("publishing a task's code (ADR 0007)", () => {
+  it("updates only an open pull request and requires a one-line title", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    const path = "/api/tasks/t-1/pull-request";
+    const update = `${path}/update`;
+    const body = { title: "Fix", body: "Why" };
+    const missing = await agentPost(update, body);
+    expect(missing.status).toBe(409);
+    expect(await missing.json()).toMatchObject({ error: { code: "pull-request-not-found" } });
+    await agentPost("/api/tasks/t-1/push", {});
+    await agentPost(path, body);
+    expect((await agentPost(update, { ...body, title: "a\nb" })).status).toBe(400);
+    const changed = await agentPost(update, { title: "New", body: "Details" });
+    expect(changed.status).toBe(200);
+    expect(await changed.json()).toEqual({ number: 7, url: "https://example.test/pull/7" });
+    expect(published.at(-1)).toBe("update t-1 New Details");
+  });
   it("passes the claimed task's commit, push, pull request and checks to the publication", async () => {
     await ownerPost("/api/requests", { text: "test" });
     await agentPost("/api/tasks/t-1/claim", {});
@@ -294,6 +320,20 @@ describe("publishing a task's code (ADR 0007)", () => {
       "pr t-1 Fix it true false",
       "checks t-1",
     ]);
+  });
+  it("updates the pull request only for the executor holding the task", async () => {
+    const update = { title: "Fix it", body: "Done." };
+    const path = "/api/tasks/t-1/pull-request/update";
+    await ownerPost("/api/requests", { text: "test" });
+    expect((await agentPost(path, update)).status).toBe(409);
+    await agentPost("/api/tasks/t-1/claim", {});
+    identity = executor("other");
+    expect((await agentPost(path, update)).status).toBe(409);
+    identity = executor("agent-a", "t-2");
+    expect((await agentPost(path, update)).status).toBe(403);
+    identity = curator;
+    expect((await agentPost(path, update)).status).toBe(403);
+    expect(published).toEqual([]);
   });
   it("refuses an unclaimed task, another agent's task and invalid text before publishing", async () => {
     await ownerPost("/api/requests", { text: "test" });
@@ -324,6 +364,20 @@ describe("publishing a task's code (ADR 0007)", () => {
     const text = await res.text();
     expect(text).toContain("a business term in commit 0123456789ab path");
     expect(text).toContain("--replace-unpushed");
+  });
+  it("asks to send the pull request again, not to replace commits, when only its text is refused", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    updateRefusal = {
+      kind: "content-refused",
+      findings: [{ what: "business-term", where: "pull request body" }],
+    };
+    const res = await agentPost("/api/tasks/t-1/pull-request/update", { title: "t", body: "b" });
+    expect(res.status).toBe(422);
+    const text = await res.text();
+    expect(text).toContain("a business term in pull request body");
+    expect(text).toContain("run the same aiorg pr command again");
+    expect(text).not.toContain("--replace-unpushed");
   });
 });
 

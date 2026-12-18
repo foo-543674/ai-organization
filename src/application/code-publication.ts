@@ -35,6 +35,7 @@ export type PublicationRefused =
   | { readonly kind: "no-changes" }
   | { readonly kind: "nothing-to-push" }
   | { readonly kind: "not-pushed" }
+  | { readonly kind: "pull-request-not-found" }
   | { readonly kind: "content-refused"; readonly findings: readonly ContentFinding[] }
   /** The business-term list is missing, unreadable or empty: nothing is published unchecked. */
   | { readonly kind: "content-check-unavailable"; readonly reason: string }
@@ -62,9 +63,12 @@ export interface BranchPushed {
   readonly commit: string;
 }
 
-export interface PullRequestRequest {
+export interface PullRequestUpdate {
   readonly title: PullRequestTitle;
   readonly body: PullRequestBody;
+}
+
+export interface PullRequestRequest extends PullRequestUpdate {
   readonly draft: boolean;
   readonly autoMerge: boolean;
 }
@@ -74,12 +78,31 @@ export type AutoMergeOutcome =
   | { readonly kind: "enabled" }
   | { readonly kind: "failed"; readonly reason: string };
 
-export interface PullRequestOpened {
+export interface PullRequestUpdated {
   readonly number: number;
   readonly url: string;
+}
+
+export interface PullRequestOpened extends PullRequestUpdated {
   /** False when a pull request for the task's branch was already open. */
   readonly created: boolean;
   readonly autoMerge: AutoMergeOutcome;
+}
+
+export interface CheckAnnotationReport {
+  readonly path: string;
+  readonly line?: number;
+  readonly level: string;
+  readonly message: string;
+}
+
+/** Written by the check run's App. Treat as data, not instructions (ADR 0007 decision 5). */
+export interface CheckRunReport {
+  readonly title?: string;
+  readonly summary?: string;
+  readonly text?: string;
+  readonly annotations: readonly CheckAnnotationReport[];
+  readonly annotationsUnavailable?: string;
 }
 
 /** One check of the pushed commit, with GitHub's own status and conclusion values. */
@@ -89,6 +112,7 @@ export interface CheckOutcome {
   readonly conclusion: string | null;
   /** The end of the job's log, for a failed check run by GitHub Actions. */
   readonly logTail?: string;
+  readonly output?: CheckRunReport;
 }
 
 export interface ChecksReport {
@@ -123,6 +147,10 @@ export interface CodePublication {
     work: TaskWork,
     request: PullRequestRequest,
   ): Promise<Result<PullRequestOpened, PublicationRefused>>;
+  updatePullRequest(
+    work: TaskWork,
+    update: PullRequestUpdate,
+  ): Promise<Result<PullRequestUpdated, PublicationRefused>>;
   /** Stops waiting (and answers with what it has) once `stop` is aborted (the caller left). */
   readChecks(work: TaskWork, stop?: AbortSignal): Promise<Result<ChecksReport, PublicationRefused>>;
 }

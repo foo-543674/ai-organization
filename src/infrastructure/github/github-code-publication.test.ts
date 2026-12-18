@@ -15,7 +15,13 @@ import { readForbiddenContent } from "../code/published-content.js";
 import type { BusinessTermsCheck } from "../config/read-config.js";
 import { taskWorktrees } from "../code/task-worktrees.js";
 import type { CheckRun, GitHubRepositoryApi, PullRequest } from "./github-api.js";
-import { gitHubCodePublication, summarizeChecks } from "./github-code-publication.js";
+import {
+  CHECK_ANNOTATIONS_MAX,
+  CHECK_OUTPUTS_MAX,
+  CHECK_OUTPUT_SUMMARY_CHARS,
+  gitHubCodePublication,
+  summarizeChecks,
+} from "./github-code-publication.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -32,7 +38,14 @@ const git = (args: readonly string[]) =>
 const fakeGitHub = () => {
   const state = {
     tokens: 0,
-    pulls: [] as (PullRequest & { head: string; base: string; title: string; draft: boolean })[],
+    annotationCalls: [] as number[],
+    pulls: [] as (PullRequest & {
+      head: string;
+      base: string;
+      title: string;
+      body: string;
+      draft: boolean;
+    })[],
     autoMerged: [] as string[],
     runs: new Map<string, readonly CheckRun[]>(),
     logs: new Map<number, string>(),
@@ -63,6 +76,20 @@ const fakeGitHub = () => {
       };
       state.pulls.push(pull);
       return Promise.resolve(ok(pull));
+    },
+    updatePullRequest: (_token, number, { title, body }) => {
+      const pull = state.pulls.find((item) => item.number === number);
+      if (pull === undefined) return Promise.resolve(err("missing"));
+      pull.title = title;
+      pull.body = body;
+      return Promise.resolve(ok(pull));
+    },
+    checkRunAnnotations: (_token, id, max) => {
+      state.annotationCalls.push(id);
+      expect(max).toBe(CHECK_ANNOTATIONS_MAX);
+      const annotation = { path: "file", level: "failure", message: "bad" };
+      const items = Array.from({ length: max + 1 }, () => annotation);
+      return Promise.resolve(id === 3 ? err("offline") : ok(items));
     },
     enableAutoMerge: (_token, pull) => {
       state.autoMerged.push(pull.nodeId);
@@ -183,6 +210,75 @@ const pr = (title: string, body = "") => ({
 });
 
 describe("gitHubCodePublication", () => {
+  it("checks both update fields before calling GitHub and fails closed without terms", async () => {
+    const { publication, work, github, termsFile } = setup();
+    for (const change of [pr("Zorblax"), pr("Title", "zorblax")]) {
+      expect(await publication.updatePullRequest(work, change)).toMatchObject({
+        ok: false,
+        error: { kind: "content-refused" },
+      });
+    }
+    rmSync(termsFile);
+    expect(await publication.updatePullRequest(work, pr("Title"))).toMatchObject({
+      ok: false,
+      error: { kind: "content-check-unavailable" },
+    });
+    expect(github.state.tokens).toBe(0);
+  });
+
+  it("updates only the task branch's open pull request without requiring a push", async () => {
+    const { publication, work, github } = setup();
+    const request = { title: "Old", body: "", draft: false, base: "main" };
+    await github.api.createPullRequest("tok", { ...request, head: "other" });
+    const update = pr("New", "Why");
+    expect(await publication.updatePullRequest(work, update)).toEqual({
+      ok: false,
+      error: { kind: "pull-request-not-found" },
+    });
+    await github.api.createPullRequest("tok", { ...request, head: "aiorg/task-1" });
+    expect(await publication.updatePullRequest(work, update)).toEqual({
+      ok: true,
+      value: { number: 2, url: "https://example.test/pull/2" },
+    });
+    expect(github.state.pulls[0]?.title).toBe("Old");
+    expect(github.state.pulls[1]).toMatchObject({ title: "New", body: "Why" });
+  });
+
+  it("limits failed check outputs and keeps reports when annotations fail", async () => {
+    const { publication, work, github, edit } = setup();
+    await edit("README.md", "new");
+    await publication.commit(work, message("Edit"), false);
+    const pushed = await publication.push(work);
+    if (!pushed.ok) throw new Error("push failed");
+    const summary = "s".repeat(CHECK_OUTPUT_SUMMARY_CHARS);
+    const run = { name: "test", status: "completed", conclusion: "failure", app: "other" };
+    const output = { summary, annotationsCount: 1 };
+    github.state.runs.set(pushed.value.commit, [
+      { ...run, id: 0, conclusion: "success", output },
+      { ...run, id: 1, output: { summary, annotationsCount: 0 } },
+      { ...run, id: 2, output: { ...output, summary: summary + "x" } },
+      { ...run, id: 3, app: "github-actions", output },
+      ...Array.from({ length: CHECK_OUTPUTS_MAX - 2 }, (_, i) => ({
+        ...run,
+        id: i + 4,
+        output: { title: "Title", annotationsCount: 0 },
+      })),
+    ]);
+    github.state.logs.set(3, "job log");
+    const report = await publication.readChecks(work);
+    if (!report.ok) throw new Error("checks failed");
+    const outputs = report.value.checks.map((check) => check.output);
+    expect(outputs[0]).toBeUndefined();
+    expect(outputs[1]).toEqual({ summary, annotations: [] });
+    expect(outputs[2]?.summary).toBe(`${summary}\n[cut: 1 more characters]`);
+    expect(outputs[2]?.annotations).toHaveLength(CHECK_ANNOTATIONS_MAX);
+    expect(report.value.checks[3]?.logTail).toBe("job log");
+    expect(outputs[3]).toEqual({ summary, annotations: [], annotationsUnavailable: "offline" });
+    expect(outputs[CHECK_OUTPUTS_MAX]?.title).toBe("Title");
+    expect(outputs.at(-1)).toBeUndefined();
+    expect(github.state.annotationCalls).toEqual([2, 3]);
+  });
+
   it("commits, pushes, opens the pull request once and reports the checks with failed logs", async () => {
     const { upstream, github, publication, work, edit } = setup();
     await edit("README.md", "hello\nfixed\n");

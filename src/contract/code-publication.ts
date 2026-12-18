@@ -45,6 +45,10 @@ export const pullRequestResponse = z.object({
 });
 export type PullRequestResponse = z.infer<typeof pullRequestResponse>;
 
+export const pullRequestUpdateBody = z.object({ title: z.string(), body: z.string() });
+export const pullRequestUpdateResponse = z.object({ number: z.int(), url: z.string() });
+export type PullRequestUpdateResponse = z.infer<typeof pullRequestUpdateResponse>;
+
 export const checksResponse = z.object({
   commit: z.string(),
   state: z.enum(["pending", "success", "failure"]),
@@ -54,6 +58,22 @@ export const checksResponse = z.object({
       status: z.string(),
       conclusion: z.string().nullable(),
       logTail: z.string().optional(),
+      output: z
+        .object({
+          title: z.string().optional(),
+          summary: z.string().optional(),
+          text: z.string().optional(),
+          annotations: z.array(
+            z.object({
+              path: z.string(),
+              line: z.int().optional(),
+              level: z.string(),
+              message: z.string(),
+            }),
+          ),
+          annotationsUnavailable: z.string().optional(),
+        })
+        .optional(),
     }),
   ),
 });

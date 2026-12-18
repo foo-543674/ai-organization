@@ -79,6 +79,7 @@ export const errorCode = z.enum([
   "no-changes",
   "nothing-to-push",
   "not-pushed",
+  "pull-request-not-found",
   "content-refused",
   "content-check-unavailable",
   "git-failed",

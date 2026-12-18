@@ -48,9 +48,15 @@ case "$request" in
     printf '# fixture\nBROKEN\n' >"$readme"
     aiorg commit --message-file "$HOME/commit-message.md" --replace-unpushed >>"$out"
     aiorg push >>"$out"
-    printf 'Adds a line.\n' >"$HOME/pull-request.md"
+    printf 'TODO\n' >"$HOME/pull-request.md"
     aiorg pr --title 'Add a line to the README' --body-file "$HOME/pull-request.md" >>"$out"
     aiorg checks >>"$out"
+    printf 'The %s is here\n' "$(printf 'zorblax unit')" >"$HOME/pull-request.md"
+    if aiorg pr --update --title 'Add a line to the README' --body-file "$HOME/pull-request.md" >>"$out" 2>&1; then
+      echo "update-was-not-refused" >>"$out"
+    fi
+    printf 'Adds a line.\n' >"$HOME/pull-request.md"
+    aiorg pr --update --title 'Add a line to the README' --body-file "$HOME/pull-request.md" >>"$out"
     printf '# fixture\nfixed\n' >"$readme"
     printf 'Fix the README\n' >"$HOME/commit-message.md"
     aiorg commit --message-file "$HOME/commit-message.md" >>"$out"

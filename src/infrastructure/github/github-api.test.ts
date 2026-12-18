@@ -152,6 +152,22 @@ describe("issueToken", () => {
 });
 
 describe("pull requests", () => {
+  it("patches both pull request fields with the installation token", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ number: 5, html_url: "u", node_id: "n" }));
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    const body = { title: "New", body: "Details" };
+    expect(await api.updatePullRequest("tok", 5, body)).toEqual({
+      ok: true,
+      value: { number: 5, url: "u", nodeId: "n" },
+    });
+    expect(seen[0]).toMatchObject({
+      method: "PATCH",
+      url: "https://api.example.test/repos/octo/repo/pulls/5",
+      body,
+    });
+    expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
+  });
+
   it("finds the open pull request of the branch and creates one", async () => {
     const { seen, fetchImpl } = fakeFetch((request) =>
       request.method === "GET"
@@ -201,6 +217,48 @@ describe("pull requests", () => {
 });
 
 describe("checks", () => {
+  it("omits null and empty check output fields", async () => {
+    const run = { name: "check", status: "completed", conclusion: "failure" };
+    const output = { title: "T", summary: "", text: null, annotations_count: 2 };
+    const { fetchImpl } = fakeFetch(() =>
+      json({
+        check_runs: [
+          { ...run, id: 1, output },
+          { ...run, id: 2, output: null },
+        ],
+      }),
+    );
+    expect(await gitHubRepositoryApi(settings, fetchImpl).checkRuns("tok", "abc")).toEqual({
+      ok: true,
+      value: [
+        { ...run, id: 1, app: undefined, output: { title: "T", annotationsCount: 2 } },
+        { ...run, id: 2, app: undefined },
+      ],
+    });
+  });
+
+  it("maps check annotations and falls back to the title and notice level", async () => {
+    const { seen, fetchImpl } = fakeFetch(() =>
+      json([
+        { path: "a", start_line: 2, annotation_level: "failure", message: "bad" },
+        { path: "b", start_line: null, message: null, title: "missing" },
+        { path: "c" },
+      ]),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.checkRunAnnotations("tok", 7, 10)).toEqual({
+      ok: true,
+      value: [
+        { path: "a", line: 2, level: "failure", message: "bad" },
+        { path: "b", level: "notice", message: "missing" },
+        { path: "c", level: "notice", message: "" },
+      ],
+    });
+    expect(seen[0]?.url).toBe(
+      "https://api.example.test/repos/octo/repo/check-runs/7/annotations?per_page=10",
+    );
+  });
+
   it("lists the check runs of a commit with the app that ran them", async () => {
     const { fetchImpl } = fakeFetch(() =>
       json({

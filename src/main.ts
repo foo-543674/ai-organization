@@ -128,9 +128,11 @@ if (publishing?.businessTerms.kind === "off")
   console.log(
     "business-term check is off (codeRepository.publish.businessTermsCheck); secrets are still checked before a push or a pull request",
   );
+const { ownerLanguage } = config.value;
 const agents = commandAgentLauncher({
   ...(worktrees === undefined ? {} : { worktrees }),
   publishes: publishing !== undefined,
+  ...(ownerLanguage === undefined ? {} : { ownerLanguage }),
   reportError,
   agents: config.value.agents,
   contextDirs: config.value.contextDirs,
@@ -171,6 +173,7 @@ const publication: CodePublication =
         commit: notConfigured,
         push: notConfigured,
         openPullRequest: notConfigured,
+        updatePullRequest: notConfigured,
         readChecks: notConfigured,
       }
     : gitHubCodePublication({
