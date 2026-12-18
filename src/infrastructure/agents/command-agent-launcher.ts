@@ -36,6 +36,7 @@ export interface CommandAgentLauncherOptions {
   readonly reportError?: (error: unknown) => void;
   /** Whether the app publishes the code changes (commit, push, pull request; ADR 0007). */
   readonly publishes?: boolean;
+  readonly ownerLanguage?: string;
 }
 
 /** Starts agents and stops the ones still running. */
@@ -290,14 +291,11 @@ export const commandAgentLauncher = (
       // An agent that never reads stdin closes the pipe early; that is not a failure.
       child.stdin.on("error", () => undefined);
       child.stdin.end(
-        describeAssignment(
-          assignment,
-          `REQUEST-${randomUUID()}`,
-          options.contextDirs,
-          home,
-          worktree?.path,
-          worktree !== undefined && options.publishes === true,
-        ),
+        describeAssignment(assignment, `REQUEST-${randomUUID()}`, options.contextDirs, home, {
+          ...(worktree === undefined ? {} : { worktree: worktree.path }),
+          publishes: worktree !== undefined && options.publishes === true,
+          ...(options.ownerLanguage === undefined ? {} : { ownerLanguage: options.ownerLanguage }),
+        }),
       );
     });
   };

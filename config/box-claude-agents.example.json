@@ -1,4 +1,5 @@
 {
+  "ownerLanguage": "Japanese",
   "agentUsers": { "firstUid": 61000, "count": 8, "homes": "/box/agent-homes" },
   "codeRepository": {
     "url": "https://github.com/foo-543674/ai-organization.git",
@@ -28,6 +29,8 @@
         "--no-session-persistence",
         "--setting-sources",
         "user",
+        "--settings",
+        "{\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}",
         "--add-dir",
         "/box/contexts",
         "--add-dir",

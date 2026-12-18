@@ -50,7 +50,22 @@ export interface PullRequest {
   readonly nodeId: string;
 }
 
+export interface CheckAnnotation {
+  readonly path: string;
+  readonly line?: number;
+  readonly level: string;
+  readonly message: string;
+}
+
+export interface CheckRunOutput {
+  readonly title?: string;
+  readonly summary?: string;
+  readonly text?: string;
+  readonly annotationsCount: number;
+}
+
 export interface CheckRun {
+  readonly output?: CheckRunOutput;
   readonly id: number;
   readonly name: string;
   readonly status: string;
@@ -83,6 +98,16 @@ export interface GitHubRepositoryApi {
       readonly draft: boolean;
     },
   ): Promise<Result<PullRequest, string>>;
+  updatePullRequest(
+    token: string,
+    number: number,
+    update: { readonly title: string; readonly body: string },
+  ): Promise<Result<PullRequest, string>>;
+  checkRunAnnotations(
+    token: string,
+    checkRunId: number,
+    max: number,
+  ): Promise<Result<readonly CheckAnnotation[], string>>;
   enableAutoMerge(token: string, pullRequest: PullRequest): Promise<Result<void, string>>;
   checkRuns(token: string, commit: string): Promise<Result<readonly CheckRun[], string>>;
   /** The last `maxChars` characters of an Actions job's log. */
@@ -114,6 +139,28 @@ const toPullRequest = (raw: z.infer<typeof pullRequestShape>): PullRequest => ({
   url: raw.html_url,
   nodeId: raw.node_id,
 });
+const annotationsShape = z.array(
+  z.object({
+    path: z.string(),
+    start_line: z.int().nullable().optional(),
+    annotation_level: z.string().nullable().optional(),
+    message: z.string().nullable().optional(),
+    title: z.string().nullable().optional(),
+  }),
+);
+const outputShape = z.object({
+  title: z.string().nullable().optional(),
+  summary: z.string().nullable().optional(),
+  text: z.string().nullable().optional(),
+  annotations_count: z.int().optional(),
+});
+const toOutput = (raw: z.infer<typeof outputShape>): CheckRunOutput => ({
+  ...(raw.title ? { title: raw.title } : {}),
+  ...(raw.summary ? { summary: raw.summary } : {}),
+  ...(raw.text ? { text: raw.text } : {}),
+  annotationsCount: raw.annotations_count ?? 0,
+});
+
 const checkRunsShape = z.object({
   check_runs: z.array(
     z.object({
@@ -121,6 +168,7 @@ const checkRunsShape = z.object({
       name: z.string(),
       status: z.string(),
       conclusion: z.string().nullable(),
+      output: outputShape.nullable().optional(),
       app: z.object({ slug: z.string() }).nullable().optional(),
     }),
   ),
@@ -280,6 +328,16 @@ export const gitHubRepositoryApi = (
       return created.ok ? ok(toPullRequest(created.value)) : created;
     },
 
+    updatePullRequest: async (token, number, { title, body }) => {
+      const updated = await json(
+        "updating the pull request",
+        pullRequestShape,
+        `${settings.apiUrl}${repoPath}/pulls/${String(number)}`,
+        { method: "PATCH", authorization: bearer(token), body: { title, body } },
+      );
+      return updated.ok ? ok(toPullRequest(updated.value)) : updated;
+    },
+
     enableAutoMerge: async (token, pullRequest) => {
       const answered = await json(
         "enabling auto-merge",
@@ -317,6 +375,25 @@ export const gitHubRepositoryApi = (
           status: run.status,
           conclusion: run.conclusion,
           app: run.app?.slug,
+          ...(run.output ? { output: toOutput(run.output) } : {}),
+        })),
+      );
+    },
+
+    checkRunAnnotations: async (token, checkRunId, max) => {
+      const listed = await json(
+        "reading the check run's annotations",
+        annotationsShape,
+        `${settings.apiUrl}${repoPath}/check-runs/${String(checkRunId)}/annotations?per_page=${String(max)}`,
+        { method: "GET", authorization: bearer(token) },
+      );
+      if (!listed.ok) return listed;
+      return ok(
+        listed.value.map((item) => ({
+          path: item.path,
+          ...(item.start_line == null ? {} : { line: item.start_line }),
+          level: item.annotation_level ?? "notice",
+          message: item.message ?? item.title ?? "",
         })),
       );
     },

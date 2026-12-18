@@ -27,6 +27,8 @@ import type {
   CommitMade,
   PublicationRefused,
   PullRequestOpened,
+  PullRequestUpdate,
+  PullRequestUpdated,
   TaskWork,
   WorkflowFinding,
 } from "./code-publication.js";
@@ -126,6 +128,7 @@ export const describeFailure = (refused: PublicationRefused): string => {
     case "no-changes":
     case "nothing-to-push":
     case "not-pushed":
+    case "pull-request-not-found":
     case "workflow-needs-approval":
     case "changed-since-approval":
       return refused.kind;
@@ -286,6 +289,14 @@ export const openTaskPullRequest =
         ? err({ kind: "push-awaits-approval", escalationId: latest.escalationId })
         : opened;
     });
+
+/** Replaces both fields of the open pull request for the claimed task. */
+export const updateTaskPullRequest =
+  (deps: PublishTaskCodeDeps) =>
+  (input: Caller & PullRequestUpdate): Promise<Result<PullRequestUpdated, PublishRefused>> =>
+    asWorker(deps)(input, (work) =>
+      deps.publication.updatePullRequest(work, { title: input.title, body: input.body }),
+    );
 
 /** Reports the checks of the task's last pushed commit, waiting a while for them to finish. */
 export const readTaskChecks =

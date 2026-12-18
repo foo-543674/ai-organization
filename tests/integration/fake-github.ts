@@ -75,7 +75,7 @@ const readBody = async (req: IncomingMessage): Promise<unknown> => {
 export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const requests: FakeRequest[] = [];
-  const pulls: { number: number; head: string }[] = [];
+  const pulls: { number: number; head: string; title: string; body: string }[] = [];
   const logs = new Map<number, string>();
   let nextJob = 1000;
   let url = "";
@@ -87,6 +87,12 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     res.end(JSON.stringify(body));
     return true;
   };
+
+  const pullResponse = ({ number }: { number: number }) => ({
+    number,
+    html_url: `${url}/pull/${String(number)}`,
+    node_id: `PR_${String(number)}`,
+  });
 
   const answer = async (req: IncomingMessage, res: ServerResponse) => {
     const target = new URL(req.url ?? "/", "http://fake");
@@ -124,25 +130,29 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       const open = pulls.filter(
         (pull) => `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
       );
-      return send(
-        res,
-        200,
-        open.map((pull) => ({
-          number: pull.number,
-          html_url: `${url}/pull/${String(pull.number)}`,
-          node_id: `PR_${String(pull.number)}`,
-        })),
-      );
+      return send(res, 200, open.map(pullResponse));
     }
     if (method === "POST" && target.pathname === `${repo}/pulls`) {
-      const { head } = body as { head: string };
-      const number = pulls.length + 1;
-      pulls.push({ number, head });
-      return send(res, 201, {
-        number,
-        html_url: `${url}/pull/${String(number)}`,
-        node_id: `PR_${String(number)}`,
-      });
+      const {
+        head,
+        title,
+        body: description,
+      } = body as {
+        head: string;
+        title: string;
+        body: string;
+      };
+      const pull = { number: pulls.length + 1, head, title, body: description };
+      pulls.push(pull);
+      return send(res, 201, pullResponse(pull));
+    }
+    if (method === "PATCH" && target.pathname.startsWith(`${repo}/pulls/`)) {
+      const pull = pulls.find((item) => target.pathname === `${repo}/pulls/${String(item.number)}`);
+      if (pull === undefined) return send(res, 404, { message: "Not Found" });
+      const update = body as { title: string; body: string };
+      pull.title = update.title;
+      pull.body = update.body;
+      return send(res, 200, pullResponse(pull));
     }
     if (method === "POST" && target.pathname === "/graphql") {
       return send(res, 200, { data: { enablePullRequestAutoMerge: { clientMutationId: null } } });
@@ -152,10 +162,11 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     );
     if (method === "GET" && checks?.[1] !== undefined) {
       const broken = (await readmeAt(upstream, checks[1])).includes("BROKEN");
+      const incomplete = pulls.some((pull) => pull.body.includes("TODO"));
       const id = (nextJob += 1);
       if (broken) logs.set(id, "step: check the README\nerror: README.md contains BROKEN\n");
       return send(res, 200, {
-        total_count: 1,
+        total_count: 2,
         check_runs: [
           {
             id,
@@ -164,11 +175,38 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
             conclusion: broken ? "failure" : "success",
             app: { slug: "github-actions" },
           },
+          {
+            id: (nextJob += 1),
+            name: "acceptance",
+            status: "completed",
+            conclusion: incomplete ? "failure" : "success",
+            app: { slug: "acceptance-checker" },
+            output: incomplete
+              ? {
+                  title: "Pull request description incomplete",
+                  summary: "The Summary section is empty.\nFill it in from the template.",
+                  text: null,
+                  annotations_count: 1,
+                }
+              : { title: null, summary: null, text: null, annotations_count: 0 },
+          },
         ],
       });
     }
+    const annotations = /^\/repos\/[^/]+\/[^/]+\/check-runs\/\d+\/annotations$/;
+    if (method === "GET" && annotations.test(target.pathname)) {
+      return send(res, 200, [
+        {
+          path: ".github/pull_request_template.md",
+          start_line: 3,
+          annotation_level: "failure",
+          message: "Summary is empty",
+        },
+      ]);
+    }
     const jobLogs = /^\/repos\/[^/]+\/[^/]+\/actions\/jobs\/(\d+)\/logs$/.exec(target.pathname);
     if (method === "GET" && jobLogs?.[1] !== undefined) {
+      if (!logs.has(Number(jobLogs[1]))) return send(res, 404, { message: "Not Found" });
       res.writeHead(302, { location: `${url}/storage/logs/${jobLogs[1]}` });
       res.end();
       return true;

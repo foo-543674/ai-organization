@@ -123,6 +123,14 @@ const samePlace = (repository: {
 };
 
 const configSchema = z.strictObject({
+  /** Language for questions, results and context additions read by the owner. */
+  ownerLanguage: z
+    .string()
+    .trim()
+    .min(1)
+    .max(40)
+    .regex(/^[\p{L}\p{M} ()-]+$/u)
+    .optional(),
   /** The Organization's code repository; each executor's task gets a worktree of it. */
   codeRepository: z
     .strictObject({
@@ -172,6 +180,7 @@ export interface AgentCommand {
 }
 
 export interface AppConfig {
+  readonly ownerLanguage?: string;
   readonly agentUsers: {
     readonly firstUid: number;
     readonly count: number;
@@ -322,8 +331,10 @@ export const parseConfig = (
             ...publishing(repository.publish),
           },
         };
+  const { ownerLanguage } = parsed.data;
   return ok({
     ...codeRepository,
+    ...(ownerLanguage === undefined ? {} : { ownerLanguage }),
     agentUsers: {
       ...users,
       homes: users.homes === undefined ? resolve(defaults.cwd, "agent-homes") : at(users.homes),

@@ -59,6 +59,7 @@ const setup = async () => {
       commit: notConfigured,
       push: notConfigured,
       openPullRequest: notConfigured,
+      updatePullRequest: notConfigured,
       readChecks: notConfigured,
     },
   };

@@ -36,6 +36,21 @@ describe("parseIsolationCheck", () => {
 });
 
 describe("parseConfig", () => {
+  it("trims the optional owner's language", () => {
+    const result = parseConfig({ ownerLanguage: " Japanese " }, "/", defaults);
+    expect(result).toMatchObject({ ok: true, value: { ownerLanguage: "Japanese" } });
+    const absent = parseConfig({}, "/", defaults);
+    if (!absent.ok) throw new Error("empty config refused");
+    expect(absent.value.ownerLanguage).toBeUndefined();
+  });
+
+  it.each([" ", "a".repeat(41), "English2", "a\nb", "a\u0000b"])(
+    "rejects invalid owner language %j",
+    (ownerLanguage) => {
+      expect(parseConfig({ ownerLanguage }, "/", defaults).ok).toBe(false);
+    },
+  );
+
   it.each(["fake", "claude"])("accepts the %s box with only its required environment", (name) => {
     const path = `config/box-${name}-agents.example.json`;
     const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
