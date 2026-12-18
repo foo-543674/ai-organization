@@ -206,8 +206,9 @@ if printf 'refs/heads/feature %s refs/heads/feature %s\nrefs/heads/main %s refs/
 else pass "pre-push checks every ref, not only the first (stdin is not consumed by ./dev)"; fi
 
 # --- business-term check in pre-push (AGENTS.md "push と PR の受け入れ") ------------------------
-# The terms are fictitious. The tests run in the dev image, where /run/ai-box-secrets and
-# /etc/aiorg/config.json do not exist, so GH_APP_ID and AIORG_ROLE alone decide "inside a box" here.
+# The terms are fictitious. The tests run in the dev image, where /run/ai-box-secrets and the
+# /etc/aiorg directory (made only by the box image) do not exist, so GH_APP_ID and AIORG_ROLE alone
+# decide "inside a box" here. The /etc/aiorg fallback is not tested: making it needs root.
 terms="$work/terms.txt"
 printf '# fictitious terms\n\n  zorblax  \r\n\nquuxfrobnicator\n' >"$terms"
 
