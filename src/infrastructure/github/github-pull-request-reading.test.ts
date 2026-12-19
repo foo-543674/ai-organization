@@ -146,4 +146,16 @@ describe("gitHubPullRequestReading", () => {
     expect(observed).toMatchObject(ok({ state: "open", feedback }));
     expect(calls).toContain(`feedback ${WATCH_TOKEN} 7 aiorg[bot]`);
   });
+
+  it("reads nothing written on the pull request when no comment authors are listed", async () => {
+    const { api, calls } = fakeApi(
+      { state: "open", merged: false, head },
+      [],
+      "feedback unreadable",
+    );
+    expect(
+      await gitHubPullRequestReading(api, { readsFeedback: false }).observe(taskId, pullRequest),
+    ).toEqual(ok({ state: "open", head, checks: "pending", failedChecks: [] }));
+    expect(calls.some((call) => call.startsWith("feedback"))).toBe(false);
+  });
 });

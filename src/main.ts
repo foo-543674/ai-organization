@@ -287,7 +287,9 @@ const watch =
           tasks,
           escalations,
           handoffs,
-          pullRequests: gitHubPullRequestReading(github),
+          pullRequests: gitHubPullRequestReading(github, {
+            readsFeedback: publishing.commentAuthors.length > 0,
+          }),
           handoffIds: randomPullRequestHandoffIdIssuer,
           eventIds: randomEventIdIssuer,
           escalationIds: randomEscalationIdIssuer,
