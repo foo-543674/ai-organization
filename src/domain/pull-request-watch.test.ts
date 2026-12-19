@@ -2,12 +2,23 @@ import { describe, expect, it } from "vitest";
 import type { ForwardedItem, ThreadRef } from "./pull-request-discussion.js";
 import {
   asksOwner,
+  blockedUnexplained,
   causeKeyOf,
   checksFailed,
+  decideMergeAction,
+  unchangedConfirmed,
   decideWatchStep,
+  isExecutorBlocker,
   mergeConflict,
+  mergeRequirements,
+  mergeRequirementsOf,
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
+  UNEXPLAINED_BLOCK_GRACE_MS,
   type LastHandoff,
+  type MergeFindings,
+  type MergePolicy,
+  type MergeRequirement,
+  type MergeState,
   type PullRequestObservation,
 } from "./pull-request-watch.js";
 
@@ -240,6 +251,7 @@ describe("decideWatchStep with comments (ADR 0008 decision 7)", () => {
   ) => ({
     forward,
     ownerThreads,
+    openThreads: ownerThreads.length > 0,
   });
 
   it("hands the listed authors' comments back while the checks are still running", () => {
@@ -355,6 +367,236 @@ describe("decideWatchStep with comments (ADR 0008 decision 7)", () => {
     expect(step({ ...last, runEnded: true })).toBe("ask-owner");
     // A question already put to the owner is not a run that is going.
     expect(step({ ...last, toExecutor: false })).toBe("ask-owner");
+  });
+});
+
+describe("merging (ADR 0008 decisions 25-27)", () => {
+  const passed: PullRequestObservation = {
+    state: "open",
+    head,
+    checks: "success",
+    failedChecks: [],
+    conflicts: "no",
+  };
+  const state = (overrides: Partial<MergeState> = {}): MergeState => ({
+    draft: false,
+    changedFiles: 1,
+    status: "blocked",
+    review: "none",
+    codeOwnerRequested: false,
+    autoMergeReserved: false,
+    ...overrides,
+  });
+  const requirements = (
+    merge: MergeState,
+    overrides: Partial<Parameters<typeof mergeRequirementsOf>[0]> = {},
+  ) =>
+    mergeRequirementsOf({
+      policy: "auto-merge",
+      merge,
+      checks: "success",
+      openThreads: false,
+      unexplainedBlockMs: 0,
+      ...overrides,
+    });
+
+  describe("mergeRequirementsOf", () => {
+    it("names a pending code owner's approval apart from another required review", () => {
+      expect(requirements(state({ review: "review-required", codeOwnerRequested: true }))).toEqual([
+        "code-owner-review",
+      ]);
+      expect(requirements(state({ review: "review-required" }))).toEqual(["review-required"]);
+    });
+
+    it("names a draft, a base the rules want merged in and requested changes, together and sorted", () => {
+      expect(
+        requirements(state({ draft: true, status: "behind", review: "changes-requested" })),
+      ).toEqual(["behind-base", "changes-requested", "draft"]);
+    });
+
+    it("names nothing for a pull request GitHub finds mergeable or has not worked out", () => {
+      expect(requirements(state({ status: "clean" }))).toEqual([]);
+      expect(requirements(state({ status: "unknown" }))).toEqual([]);
+      expect(requirements(state({ status: "unstable" }))).toEqual([]);
+    });
+
+    it.each([
+      [UNEXPLAINED_BLOCK_GRACE_MS - 1, []],
+      [UNEXPLAINED_BLOCK_GRACE_MS, ["blocked"]],
+      [UNEXPLAINED_BLOCK_GRACE_MS + 1, ["blocked"]],
+    ])(
+      "names an unexplained block only once it lasted the grace period (%i ms)",
+      (ms, expected) => {
+        expect(requirements(state(), { unexplainedBlockMs: ms })).toEqual(expected);
+      },
+    );
+
+    it("does not name an unexplained block while checks run or fail, or a thread is open", () => {
+      const long = { unexplainedBlockMs: UNEXPLAINED_BLOCK_GRACE_MS };
+      expect(requirements(state(), { ...long, checks: "pending" })).toEqual([]);
+      expect(requirements(state(), { ...long, checks: "failure" })).toEqual([]);
+      expect(requirements(state(), { ...long, openThreads: true })).toEqual([]);
+    });
+
+    it("names nothing when the repository merges by its own process", () => {
+      expect(
+        requirements(state({ review: "review-required", codeOwnerRequested: true }), {
+          policy: "external",
+        }),
+      ).toEqual([]);
+    });
+  });
+
+  describe("blockedUnexplained", () => {
+    it("is a block with no draft and no review to explain it", () => {
+      expect(blockedUnexplained(state())).toBe(true);
+      expect(blockedUnexplained(state({ review: "approved" }))).toBe(true);
+      expect(blockedUnexplained(state({ review: "review-required" }))).toBe(false);
+      expect(blockedUnexplained(state({ draft: true }))).toBe(false);
+      expect(blockedUnexplained(state({ status: "behind" }))).toBe(false);
+    });
+  });
+
+  describe("unchangedConfirmed", () => {
+    it("confirms no change only on the second read of the same head with a known state", () => {
+      const empty = state({ changedFiles: 0 });
+      expect(unchangedConfirmed(undefined, head, empty)).toBe(false);
+      expect(unchangedConfirmed({ head }, head, empty)).toBe(true);
+      expect(unchangedConfirmed({ head: "f".repeat(40) }, head, empty)).toBe(false);
+      expect(
+        unchangedConfirmed({ head }, head, state({ changedFiles: 0, status: "unknown" })),
+      ).toBe(false);
+      expect(unchangedConfirmed({ head }, head, state({ changedFiles: 1 }))).toBe(false);
+    });
+  });
+
+  describe("decideMergeAction", () => {
+    const action = (
+      merge: MergeState,
+      observation: PullRequestObservation = passed,
+      policy: MergePolicy = "auto-merge",
+    ) => decideMergeAction({ policy, observation, merge });
+
+    it.each(["blocked", "behind", "unknown"] as const)(
+      "reserves auto-merge on a pull request GitHub finds %s",
+      (status) => {
+        expect(action(state({ status }))).toEqual({ kind: "reserve-auto-merge" });
+      },
+    );
+
+    it.each(["clean", "has-hooks", "unstable"] as const)(
+      "merges at its head a %s pull request whose checks passed (auto-merge cannot be reserved then)",
+      (status) => {
+        expect(action(state({ status }))).toEqual({ kind: "merge", head });
+        expect(action(state({ status }), { ...passed, checks: "pending" })).toEqual({
+          kind: "none",
+        });
+      },
+    );
+
+    it("does nothing for a draft, a reserved or emptied pull request, or a conflict", () => {
+      expect(action(state({ draft: true }))).toEqual({ kind: "none" });
+      expect(action(state({ autoMergeReserved: true }))).toEqual({ kind: "none" });
+      expect(action(state({ changedFiles: 0 }))).toEqual({ kind: "none" });
+      expect(action(state({ status: "dirty" }))).toEqual({ kind: "none" });
+    });
+
+    it("does nothing when the repository merges by its own process", () => {
+      expect(action(state(), passed, "external")).toEqual({ kind: "none" });
+      expect(action(state({ status: "clean" }), passed, "external")).toEqual({ kind: "none" });
+    });
+  });
+
+  describe("decideWatchStep", () => {
+    const findings = (
+      merge: MergeState,
+      reasons: readonly MergeRequirement[] = [],
+    ): MergeFindings => ({
+      state: merge,
+      requirements: reasons,
+      unchanged: merge.changedFiles === 0,
+    });
+    const none = { forward: [], ownerThreads: [], openThreads: false };
+
+    it("does not close on a read of no change that is not confirmed", () => {
+      const merge = { ...findings(state({ changedFiles: 0 })), unchanged: false };
+      expect(
+        decideWatchStep({ observation: passed, last: undefined, awaitsDecision: false, merge }),
+      ).toEqual({ kind: "none" });
+    });
+
+    it("closes a pull request that changes no file any more, once no run on it is going", () => {
+      const merge = findings(state({ changedFiles: 0 }));
+      expect(
+        decideWatchStep({ observation: passed, last: undefined, awaitsDecision: true, merge }),
+      ).toEqual({ kind: "close-unchanged" });
+      expect(
+        decideWatchStep({
+          observation: conflicting(),
+          last: handedBack({ causeKey: "merge-conflict" }),
+          awaitsDecision: false,
+          merge,
+        }),
+      ).toEqual({ kind: "none" });
+    });
+
+    it("asks the owner for the merge requirements once nothing is left for the executor and the checks passed", () => {
+      const merge = findings(state({ review: "review-required" }), ["code-owner-review"]);
+      expect(
+        decideWatchStep({
+          observation: passed,
+          last: undefined,
+          awaitsDecision: false,
+          discussion: none,
+          merge,
+        }),
+      ).toEqual({
+        kind: "ask-owner",
+        blocker: { kind: "merge-requirements", reasons: ["code-owner-review"] },
+        head,
+      });
+      expect(
+        decideWatchStep({
+          observation: { ...passed, checks: "pending" },
+          last: undefined,
+          awaitsDecision: false,
+          merge,
+        }).kind,
+      ).toBe("none");
+      expect(
+        decideWatchStep({
+          observation: failing(["gates"]),
+          last: undefined,
+          awaitsDecision: false,
+          merge,
+        }).kind,
+      ).toBe("blocked");
+      expect(
+        decideWatchStep({ observation: passed, last: handedBack(), awaitsDecision: false, merge })
+          .kind,
+      ).toBe("none");
+    });
+
+    it("names review threads to the owner before the merge requirements", () => {
+      const thread: ThreadRef = { id: "T1", url: "u", authors: ["colleague"], askedKey: "T1@1" };
+      expect(
+        decideWatchStep({
+          observation: passed,
+          last: undefined,
+          awaitsDecision: false,
+          discussion: { forward: [], ownerThreads: [thread], openThreads: true },
+          merge: findings(state({ review: "review-required" }), ["review-required"]),
+        }),
+      ).toMatchObject({ kind: "ask-owner", blocker: { kind: "unresolved-threads" } });
+    });
+
+    it("names the same requirements by the same cause, apart from the executor's causes", () => {
+      expect(causeKeyOf(mergeRequirements(["draft", "behind-base", "draft"]))).toBe(
+        causeKeyOf(mergeRequirements(["behind-base", "draft"])),
+      );
+      expect(isExecutorBlocker(mergeRequirements(["draft"]))).toBe(false);
+      expect(isExecutorBlocker(mergeConflict)).toBe(true);
+    });
   });
 });
 

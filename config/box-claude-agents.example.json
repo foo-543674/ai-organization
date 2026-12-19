@@ -20,7 +20,8 @@
       "commentAuthors": [
         { "login": "your-github-login", "id": 1234567 },
         { "login": "your-review-app[bot]" }
-      ]
+      ],
+      "merge": "auto-merge"
     }
   },
   "agents": {

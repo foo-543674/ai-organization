@@ -43,7 +43,8 @@ export const workBoardTask = z.discriminatedUnion("state", [
       .object({
         number: z.int().positive(),
         url: z.string(),
-        outcome: z.enum(["merged", "closed"]),
+        /** `already-in-base`: the server closed it, its change being in the base already. */
+        outcome: z.enum(["merged", "closed", "already-in-base"]),
       })
       .optional(),
   }),
@@ -67,9 +68,16 @@ export const workBoardTask = z.discriminatedUnion("state", [
       .object({
         /**
          * Its head's checks did not pass, it conflicts with its base branch, the listed authors
-         * commented on it, or review threads of authors outside the list keep it open (ADR 0008).
+         * commented on it, review threads of authors outside the list keep it open, or the merge
+         * waits for what only the owner can give (ADR 0008).
          */
-        cause: z.enum(["checks-failed", "merge-conflict", "review-comments", "unresolved-threads"]),
+        cause: z.enum([
+          "checks-failed",
+          "merge-conflict",
+          "review-comments",
+          "unresolved-threads",
+          "merge-requirements",
+        ]),
         /** The checks that did not pass; empty for a conflict. */
         checks: z.array(z.string()),
         handedAt: z.iso.datetime(),

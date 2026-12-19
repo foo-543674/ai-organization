@@ -102,13 +102,13 @@ const fakePublication = (): CodePublication => ({
   openPullRequest: (work, pr) => {
     // "p1" is where the task started: nothing was pushed yet.
     if (branch.base === "p1") return Promise.resolve(err({ kind: "not-pushed" }));
-    published.push(`pr ${work.taskId} ${pr.title} ${String(pr.draft)} ${String(pr.autoMerge)}`);
+    published.push(`pr ${work.taskId} ${pr.title} ${String(pr.draft)}`);
     return Promise.resolve(
       ok({
         number: 7,
         url: "https://example.test/pull/7",
         created: true,
-        autoMerge: { kind: "not-requested" },
+        autoMerge: { kind: "enabled" },
       }),
     );
   },
@@ -379,7 +379,7 @@ describe("publishing a task's code (ADR 0007)", () => {
     expect(published).toEqual([
       "commit t-1 agent-a Fix it true",
       "push t-1",
-      "pr t-1 Fix it true false",
+      "pr t-1 Fix it true",
       "checks t-1",
     ]);
   });

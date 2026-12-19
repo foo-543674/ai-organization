@@ -24,6 +24,9 @@ import type {
 import type { EventId } from "../../domain/organization-event.js";
 import {
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
+  UNEXPLAINED_BLOCK_GRACE_MS,
+  type MergePolicy,
+  type MergeState,
   type PullRequestObservation,
 } from "../../domain/pull-request-watch.js";
 import type { TaskWork } from "../../application/code-publication.js";
@@ -94,7 +97,10 @@ const conflicting = (head: string): OpenObservation => ({
   conflicts: "yes",
 });
 
-const setup = async (ownerWording: OwnerWording = "ja") => {
+const setup = async (
+  ownerWording: OwnerWording = "ja",
+  mergePolicy: MergePolicy = "auto-merge",
+) => {
   const db = openDatabase(":memory:");
   let tick = Date.UTC(2026, 11, 18);
   const clock = { now: () => new Date((tick += 1)) };
@@ -180,6 +186,21 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
 
   /** What GitHub answers for the pull request; undefined answers a read failure. */
   let observation: PullRequestObservation | undefined;
+  /**
+   * GitHub's merge state; a string answers a read failure. By default nothing to act on: auto-merge
+   * is reserved and GitHub has not worked the state out.
+   */
+  let mergeState: MergeState | string = {
+    draft: false,
+    changedFiles: 1,
+    status: "unknown",
+    review: "none",
+    codeOwnerRequested: false,
+    autoMergeReserved: true,
+  };
+  /** What the server did itself to the pull request (reserve, merge, close), in order. */
+  const merged: string[] = [];
+  let closeFailure: string | undefined;
   /** The pull request's comments as the reading keeps them; a string answers a read failure. */
   let discussion: PullRequestDiscussion | string = NO_DISCUSSION;
   /** Write access per login; a missing login answers a failure (an unknown account). */
@@ -204,6 +225,8 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
         const answer = access.get(login);
         return Promise.resolve(answer === undefined ? err(`no access of ${login}`) : ok(answer));
       },
+      readMergeState: () =>
+        Promise.resolve(typeof mergeState === "string" ? err(mergeState) : ok(mergeState)),
     },
     threads: {
       resolve: (id) => {
@@ -211,6 +234,23 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
         return Promise.resolve(ok(undefined));
       },
     },
+    merging: {
+      reserveAutoMerge: () => {
+        merged.push("reserve");
+        return Promise.resolve(ok(undefined));
+      },
+      merge: (_pull, head) => {
+        merged.push(`merge ${head}`);
+        return Promise.resolve(ok(undefined));
+      },
+      close: () => {
+        if (closeFailure !== undefined) return Promise.resolve(err(closeFailure));
+        merged.push("close");
+        return Promise.resolve(ok(undefined));
+      },
+    },
+    mergePolicy,
+    reportMerging: () => undefined,
     handoffIds: { issue: () => next("h") as PullRequestHandoffId },
     reportSettled: (task, dismissed) =>
       settled.push(
@@ -311,6 +351,21 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
     discuss: (value: PullRequestDiscussion | string) => {
       discussion = value;
     },
+    /** GitHub's merge state from now on (merged into the current one); a string fails the read. */
+    mergeState: (value: Partial<MergeState> | string) => {
+      mergeState =
+        typeof value === "string"
+          ? value
+          : ({ ...(typeof mergeState === "string" ? {} : mergeState), ...value } as MergeState);
+    },
+    merged,
+    failClose: (reason: string) => {
+      closeFailure = reason;
+    },
+    /** Moves the clock on, as time passing between two steps of the watch. */
+    advance: (ms: number) => {
+      tick += ms;
+    },
     access,
     accessAsked,
     resolved,
@@ -336,6 +391,7 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
           observe: () => Promise.reject(new Error("the adoption never observes")),
           readDiscussion: () => Promise.reject(new Error("the adoption never reads comments")),
           writeAccessOf: () => Promise.reject(new Error("the adoption never reads access")),
+          readMergeState: () => Promise.reject(new Error("the adoption never reads merge state")),
           findOpen: (id) => {
             looked.push(id);
             return Promise.resolve(typeof open === "string" ? err(open) : ok(open));
@@ -1094,6 +1150,273 @@ describe("comments on the task's pull request, sorted by who wrote them (ADR 000
     s.observe(failing(head1, "gates"));
     await s.watch();
     expect(s.unread).toEqual(["reading the pull request's comments: HTTP 403"]);
+    expect(s.handedOff.map((handoff) => handoff.blocker.kind)).toEqual(["checks-failed"]);
+  });
+});
+
+describe("the merge of the task's pull request (ADR 0008 decisions 25-27)", () => {
+  const passed = (head: string): OpenObservation => ({
+    state: "open",
+    head,
+    checks: "success",
+    failedChecks: [],
+    conflicts: "no",
+  });
+
+  it("reserves auto-merge itself, once per head, and completes the task once merged", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "blocked", autoMergeReserved: false });
+    s.observe({ ...passed(head1), checks: "pending" });
+    await s.watch();
+    await s.watch();
+    expect(s.merged).toEqual(["reserve"]);
+    s.observe(passed(head2));
+    await s.watch();
+    expect(s.merged).toEqual(["reserve", "reserve"]);
+    s.observe({ state: "merged" });
+    await s.watch();
+    expect(await s.task()).toMatchObject({
+      state: "completed",
+      artifact: "最初の報告",
+      pullRequest: { ...pullRequest, outcome: "merged" },
+    });
+  });
+
+  it("merges at its head a pull request GitHub already finds mergeable, once its checks passed", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "clean", autoMergeReserved: false });
+    s.observe({ ...passed(head1), checks: "pending" });
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    s.observe(passed(head1));
+    await s.watch();
+    expect(s.merged).toEqual([`merge ${head1}`]);
+  });
+
+  it("does not reserve or merge while the executor's run on the last hand-off goes on", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "blocked", autoMergeReserved: false });
+    s.observe(failing(head1, "gates"));
+    await s.watch();
+    expect(s.handedOff).toHaveLength(1);
+    s.observe(passed(head2));
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    await s.run();
+    await s.watch();
+    expect(s.merged).toEqual(["reserve"]);
+  });
+
+  it("asks the owner once, in the owner's wording, when a code owner's approval is all the merge waits for", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "blocked", review: "review-required", codeOwnerRequested: true });
+    s.observe(passed(head1));
+    await s.watch();
+    const [asked] = await s.escalations();
+    expect(asked).toMatchObject({ raisedBy: "executor-1", state: "open" });
+    expect(asked?.question).toContain("CODEOWNERS の持ち主の承認を待っています。");
+    expect(asked?.question).toContain(`PR: #7 ${pullRequest.url}`);
+    expect(s.escalated.map((handoff) => handoff.blocker)).toEqual([
+      { kind: "merge-requirements", reasons: ["code-owner-review"] },
+    ]);
+    // Read back from SQLite as it was stored: the screen shows it as the last blocker.
+    expect((await s.deps.handoffs.latestOf(org, taskId))?.blocker).toEqual({
+      kind: "merge-requirements",
+      reasons: ["code-owner-review"],
+    });
+    expect(s.blockedRuns()).toEqual([]);
+    // Answered or not, the same requirement of the same head is not asked again.
+    await s.answer("承認しました");
+    await s.run();
+    await s.watch();
+    expect(await s.escalations()).toHaveLength(1);
+  });
+
+  it("asks in English when that is the owner's wording", async () => {
+    const s = await setup("en");
+    await s.run();
+    s.mergeState({ status: "behind" });
+    s.observe(passed(head1));
+    await s.watch();
+    const [asked] = await s.escalations();
+    expect(asked?.question).toContain(
+      "Its base branch moved on, and the rules require the latest base to be merged in",
+    );
+  });
+
+  it("does not ask about the merge before the checks passed", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "blocked", review: "review-required" });
+    s.observe({ ...passed(head1), checks: "pending" });
+    await s.watch();
+    expect(await s.escalations()).toEqual([]);
+  });
+
+  it("asks about a block nothing explains only once it lasted the grace period on the same head", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "blocked" });
+    s.observe(passed(head1));
+    await s.watch();
+    s.advance(UNEXPLAINED_BLOCK_GRACE_MS - 1000);
+    await s.watch();
+    expect(await s.escalations()).toEqual([]);
+    s.advance(1000);
+    await s.watch();
+    const [asked] = await s.escalations();
+    expect(asked?.question).toContain("GitHub がマージを止めたままです");
+  });
+
+  it("does not use up the grace period while the checks are pending (GitHub says blocked then too)", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "blocked" });
+    s.observe({ ...passed(head1), checks: "pending" });
+    await s.watch();
+    s.advance(UNEXPLAINED_BLOCK_GRACE_MS * 2);
+    await s.watch();
+    s.observe(passed(head1));
+    await s.watch();
+    expect(await s.escalations()).toEqual([]);
+    s.advance(UNEXPLAINED_BLOCK_GRACE_MS);
+    await s.watch();
+    expect(await s.escalations()).toHaveLength(1);
+  });
+
+  it("merges an unstable pull request whose check runs all passed (only checks the rules do not require fail)", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ status: "unstable", autoMergeReserved: false });
+    s.observe(passed(head1));
+    await s.watch();
+    expect(s.merged).toEqual([`merge ${head1}`]);
+  });
+
+  it("does not merge itself while a question to the owner is open, but may still reserve auto-merge", async () => {
+    const s = await setup();
+    s.acts["unclaimed-task-exists"] = async (_, as) => {
+      await s.agent.claim(as);
+      await s.agent.openPullRequest();
+      await s.agent.report(as, "最初の報告");
+      await s.agent.ask(as, "続けてよいですか");
+      return { kind: "finished", output: "" };
+    };
+    await s.run();
+    s.mergeState({ status: "clean", autoMergeReserved: false });
+    s.observe(passed(head1));
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    s.mergeState({ status: "blocked", autoMergeReserved: false });
+    await s.watch();
+    expect(s.merged).toEqual(["reserve"]);
+    await s.answer("続けてください");
+    await s.run();
+    s.mergeState({ status: "clean", autoMergeReserved: false });
+    await s.watch();
+    expect(s.merged).toEqual(["reserve", `merge ${head1}`]);
+  });
+
+  it("leaves the merge to the repository's own process: no reservation, no merge, no question", async () => {
+    const s = await setup("ja", "external");
+    await s.run();
+    s.mergeState({ status: "clean", autoMergeReserved: false });
+    s.observe(passed(head1));
+    await s.watch();
+    s.mergeState({ status: "blocked", review: "review-required", codeOwnerRequested: true });
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    expect(await s.escalations()).toEqual([]);
+    s.observe({ state: "merged" });
+    await s.watch();
+    expect((await s.task())?.state).toBe("completed");
+  });
+
+  it("closes a pull request whose change is in the base already, and completes the task with a note", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ changedFiles: 0, status: "blocked" });
+    s.observe(passed(head1));
+    // GitHub computes the diff after a push: one read of no change is not enough.
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    expect((await s.task())?.state).toBe("awaiting-pull-request");
+    await s.watch();
+    expect(s.merged).toEqual(["close"]);
+    const task = await s.task();
+    expect(task).toMatchObject({
+      state: "completed",
+      pullRequest: { ...pullRequest, outcome: "already-in-base" },
+    });
+    expect(task?.state === "completed" ? task.artifact : "").toBe(
+      `最初の報告\n\n---\n本体より: PR #7 (${pullRequest.url}) は base のブランチとの差分が無くなりました。変更は既に base に入っていたので、本体が PR を閉じ、Task を完了にしました。`,
+    );
+    expect(s.settled).toEqual([`${taskId} `]);
+  });
+
+  it("closes the emptied pull request also in a repository that merges by its own process, even with a question open", async () => {
+    const s = await setup("ja", "external");
+    s.acts["unclaimed-task-exists"] = async (_, as) => {
+      await s.agent.claim(as);
+      await s.agent.openPullRequest();
+      await s.agent.report(as, "最初の報告");
+      await s.agent.ask(as, "続けてよいですか");
+      return { kind: "finished", output: "" };
+    };
+    await s.run();
+    s.mergeState({ changedFiles: 0, status: "clean" });
+    s.observe(passed(head1));
+    await s.watch();
+    await s.watch();
+    expect(s.merged).toEqual(["close"]);
+    expect((await s.task())?.state).toBe("completed");
+  });
+
+  it("closes only on two reads in a row of no change, at the same head and with a known state", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ changedFiles: 0, status: "unknown" });
+    s.observe(passed(head1));
+    await s.watch();
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    s.mergeState({ changedFiles: 0, status: "blocked" });
+    await s.watch();
+    s.observe(passed(head2));
+    await s.watch();
+    s.mergeState({ changedFiles: 1, status: "blocked" });
+    await s.watch();
+    s.mergeState({ changedFiles: 0, status: "blocked" });
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    expect((await s.task())?.state).toBe("awaiting-pull-request");
+    await s.watch();
+    expect(s.merged).toEqual(["close"]);
+  });
+
+  it("keeps the pull request open when GitHub refuses to close it", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState({ changedFiles: 0, status: "blocked" });
+    s.observe(passed(head1));
+    s.failClose("closing the pull request: HTTP 403");
+    await s.watch();
+    await s.watch();
+    expect((await s.task())?.state).toBe("awaiting-pull-request");
+    expect(s.unread).toEqual(["closing the pull request: HTTP 403"]);
+  });
+
+  it("goes on without the merge state when GitHub cannot be read for it", async () => {
+    const s = await setup();
+    await s.run();
+    s.mergeState("reading the pull request's merge state: HTTP 502");
+    s.observe(failing(head1, "gates"));
+    await s.watch();
+    expect(s.unread).toEqual(["reading the pull request's merge state: HTTP 502"]);
     expect(s.handedOff.map((handoff) => handoff.blocker.kind)).toEqual(["checks-failed"]);
   });
 });

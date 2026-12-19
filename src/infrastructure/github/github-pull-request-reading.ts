@@ -1,7 +1,9 @@
 import type {
+  PullRequestMerging,
   PullRequestReading,
   ThreadResolution,
 } from "../../application/pull-request-reading.js";
+import type { MergeState } from "../../domain/pull-request-watch.js";
 import {
   isListedAuthor,
   type ListedAuthor,
@@ -10,7 +12,7 @@ import {
 import { ok } from "../../domain/result.js";
 import { taskBranch } from "../code/task-worktrees.js";
 import { PASSING_CONCLUSIONS, summarizeChecks } from "./github-code-publication.js";
-import type { GitHubRepositoryApi, RawComment } from "./github-api.js";
+import type { GitHubRepositoryApi, RawComment, RawMergeState } from "./github-api.js";
 
 /** A comment with its text only when a listed author wrote it (ADR 0008 decision 7). */
 const keptFor =
@@ -19,6 +21,57 @@ const keptFor =
     const { body, ...rest } = comment;
     return isListedAuthor(comment.author, listed) ? { ...rest, body } : rest;
   };
+
+const MERGE_STATUSES: Readonly<Record<string, MergeState["status"]>> = {
+  BEHIND: "behind",
+  BLOCKED: "blocked",
+  CLEAN: "clean",
+  DIRTY: "dirty",
+  HAS_HOOKS: "has-hooks",
+  UNSTABLE: "unstable",
+};
+const REVIEW_DECISIONS: Readonly<Record<string, MergeState["review"]>> = {
+  APPROVED: "approved",
+  CHANGES_REQUESTED: "changes-requested",
+  REVIEW_REQUIRED: "review-required",
+};
+
+/**
+ * GitHub's merge state in the watch's terms. A status GitHub may add later reads as unknown (the
+ * watch then waits), and the deprecated DRAFT status as the draft it is (`isDraft` says so too).
+ */
+export const toMergeState = (raw: RawMergeState): MergeState => ({
+  draft: raw.draft,
+  changedFiles: raw.changedFiles,
+  status: MERGE_STATUSES[raw.mergeStateStatus] ?? "unknown",
+  review: raw.reviewDecision === null ? "none" : (REVIEW_DECISIONS[raw.reviewDecision] ?? "none"),
+  codeOwnerRequested: raw.codeOwnerRequested,
+  autoMergeReserved: raw.autoMergeReserved,
+});
+
+/**
+ * Reserves auto-merge, merges and closes the tasks' pull requests with a token that may write
+ * contents and pull requests, issued for each (ADR 0008 decisions 25 and 27).
+ */
+export const gitHubPullRequestMerging = (github: GitHubRepositoryApi): PullRequestMerging => ({
+  reserveAutoMerge: async (pullRequest) => {
+    const token = await github.issueToken();
+    if (!token.ok) return token;
+    const read = await github.pullRequestState(token.value, pullRequest.number);
+    if (!read.ok) return read;
+    return github.enableAutoMerge(token.value, { nodeId: read.value.nodeId });
+  },
+  merge: async (pullRequest, head) => {
+    const token = await github.issueToken();
+    if (!token.ok) return token;
+    return github.mergePullRequest(token.value, pullRequest.number, head);
+  },
+  close: async (pullRequest) => {
+    const token = await github.issueToken();
+    if (!token.ok) return token;
+    return github.closePullRequest(token.value, pullRequest.number);
+  },
+});
 
 /** Resolves review threads with a token that may write pull requests (ADR 0008 decision 7). */
 export const gitHubThreadResolution = (github: GitHubRepositoryApi): ThreadResolution => ({
@@ -55,6 +108,13 @@ export const gitHubPullRequestReading = (
       reviews: read.value.reviews.map((review) => ({ ...keep(review), state: review.state })),
       comments: read.value.comments.map(keep),
     });
+  },
+
+  readMergeState: async (pullRequest) => {
+    const token = await github.issueWatchToken();
+    if (!token.ok) return token;
+    const read = await github.pullRequestMergeState(token.value, pullRequest.number);
+    return read.ok ? ok(toMergeState(read.value)) : read;
   },
 
   writeAccessOf: async (login) => {

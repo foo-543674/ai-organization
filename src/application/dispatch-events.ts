@@ -2,7 +2,7 @@ import type { Clock } from "../domain/clock.js";
 import type { AnsweredEscalation } from "../domain/escalation.js";
 import type { AgentId } from "../domain/ids.js";
 import type { EventOf, OrganizationEvent } from "../domain/organization-event.js";
-import type { ExecutorBlocker } from "../domain/pull-request-watch.js";
+import { isExecutorBlocker, type ExecutorBlocker } from "../domain/pull-request-watch.js";
 import { rolesStartingOn } from "../domain/role.js";
 import type { AbandonedTask, RunEnding, Task } from "../domain/task.js";
 import { abandonTaskWithoutResult } from "./abandon-task-without-result.js";
@@ -215,8 +215,8 @@ export const dispatchEvents = (deps: DispatchEventsDeps) => {
       if (event.kind === "pull-request-blocked") {
         // Only the executor that claimed the task fixes its pull request (ADR 0008).
         const handoff = await deps.handoffs.find(event.organizationId, event.handoffId);
-        // Threads for the owner are never handed to the executor (ADR 0008 decision 7).
-        if (handoff?.taskId !== task.id || handoff.blocker.kind === "unresolved-threads") {
+        // Causes for the owner are never handed to the executor (ADR 0008 decisions 7 and 25).
+        if (handoff?.taskId !== task.id || !isExecutorBlocker(handoff.blocker)) {
           deps.reportSkip({ kind: "handoff-not-found", event });
           continue;
         }

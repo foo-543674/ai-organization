@@ -398,7 +398,7 @@ describe("aiorg publishing commands (ADR 0007)", () => {
       expect(refused.sent).toEqual([]);
     }
   });
-  it("pushes and opens a draft pull request with auto-merge", async () => {
+  it("pushes and opens a draft pull request, telling what the server did about the merge", async () => {
     const pushed = harness(
       () => json(201, { state: "pushed", branch: "aiorg/t-1", commit: "c2" }),
       ["push"],
@@ -412,21 +412,36 @@ describe("aiorg publishing commands (ADR 0007)", () => {
           number: 3,
           url: "https://example.test/pull/3",
           created: false,
-          autoMerge: { kind: "failed", reason: "not allowed" },
+          autoMerge: { kind: "not-reserved", why: "draft" },
         }),
-      ["pr", "--title", "Fix", "--body", "Why", "--draft", "--auto-merge"],
+      ["pr", "--title", "Fix", "--body", "Why", "--draft"],
     );
     expect(await runCli(opened.deps)).toBe(EXIT_OK);
     expect(opened.sent).toEqual([
       {
         url: "/api/tasks/t-1/pull-request",
-        body: { title: "Fix", body: "Why", draft: true, autoMerge: true },
+        body: { title: "Fix", body: "Why", draft: true },
       },
     ]);
     expect(opened.out).toEqual([
       "already open https://example.test/pull/3",
-      "auto-merge not enabled: not allowed",
+      "auto-merge not reserved: the pull request is a draft",
     ]);
+  });
+  it.each([
+    [{ kind: "enabled" }, "auto-merge reserved by the server"],
+    [{ kind: "not-reserved", why: "external" }, "the repository's own process merges it"],
+    [
+      { kind: "failed", reason: "not allowed" },
+      "auto-merge not reserved yet (the server tries again): not allowed",
+    ],
+  ])("prints the server's merge outcome %j", async (autoMerge, line) => {
+    const opened = harness(
+      () => json(201, { number: 3, url: "https://example.test/pull/3", created: true, autoMerge }),
+      ["pr", "--title", "Fix", "--body", "Why"],
+    );
+    expect(await runCli(opened.deps)).toBe(EXIT_OK);
+    expect(opened.out).toEqual(["opened https://example.test/pull/3", line]);
   });
   it.each([
     ["--body", "Why", "Why"],
@@ -579,6 +594,8 @@ describe("aiorg publishing commands (ADR 0007)", () => {
       ["pr", "--body", "b"],
       ["pr", "--update", "--title", "t", "--body", "b", "--draft"],
       ["pr", "--update", "--title", "t", "--body", "b", "--auto-merge"],
+      // The server reserves auto-merge by the Organization's setting (ADR 0008 decision 25).
+      ["pr", "--title", "t", "--body", "b", "--auto-merge"],
       ["pr", "--title", "t"],
       ["checks", "--draft"],
       ["claim", "--draft"],

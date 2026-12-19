@@ -13,14 +13,26 @@ import {
   causeKeyOf,
   CHECK_NAME_SHOWN_MAX,
   CHECK_NAMES_SHOWN_MAX,
+  blockedUnexplained,
+  unchangedConfirmed,
   commentKeysOf,
+  decideMergeAction,
   decideWatchStep,
+  mergeRequirements,
+  mergeRequirementsAskedKey,
+  mergeRequirementsOf,
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
   type DiscussionFindings,
   type ExecutorBlocker,
+  type MergeFindings,
+  type MergePolicy,
+  type MergeRequirement,
+  type MergeRequirements,
   type PullRequestBlocker,
+  type PullRequestObservation,
   type UnresolvedThreads,
 } from "../domain/pull-request-watch.js";
+import type { TaskId } from "../domain/ids.js";
 import {
   settlePullRequest,
   type AwaitingPullRequestTask,
@@ -30,12 +42,17 @@ import type { EscalationIdIssuer, EscalationRepository } from "./escalation-repo
 import type { EventIdIssuer } from "./event-log.js";
 import type { OwnerWording } from "./owner-wording.js";
 import type {
+  CommentMarks,
   DismissedThread,
   PullRequestHandoff,
   PullRequestHandoffIdIssuer,
   PullRequestHandoffRepository,
 } from "./pull-request-handoff-repository.js";
-import type { PullRequestReading, ThreadResolution } from "./pull-request-reading.js";
+import type {
+  PullRequestMerging,
+  PullRequestReading,
+  ThreadResolution,
+} from "./pull-request-reading.js";
 import type { TaskRepository } from "./task-repository.js";
 
 export interface WatchPullRequestsDeps {
@@ -46,6 +63,10 @@ export interface WatchPullRequestsDeps {
   readonly pullRequests: PullRequestReading;
   /** Resolves the threads of authors outside the list who may not write (ADR 0008 decision 7). */
   readonly threads: ThreadResolution;
+  /** Reserves auto-merge, merges and closes the tasks' pull requests (ADR 0008 decision 25). */
+  readonly merging: PullRequestMerging;
+  /** How the work repository merges pull requests: auto-merge by the server, or its own process. */
+  readonly mergePolicy: MergePolicy;
   /** The authors whose comments go to the executor (the owner and the reviewers the owner chose). */
   readonly commentAuthors: readonly ListedAuthor[];
   readonly handoffIds: PullRequestHandoffIdIssuer;
@@ -61,6 +82,8 @@ export interface WatchPullRequestsDeps {
   readonly reportUnread: (task: AwaitingPullRequestTask, reason: string) => void;
   /** A thread the server resolved unread (its link and authors, never its text). */
   readonly reportDismissed: (task: AwaitingPullRequestTask, thread: ThreadRef) => void;
+  /** What the server did itself to get the pull request merged (reserved auto-merge, merged). */
+  readonly reportMerging: (task: AwaitingPullRequestTask, done: string) => void;
 }
 
 /** One line of the question whatever it holds (names and links come from GitHub). */
@@ -190,6 +213,74 @@ export const unresolvedThreadsQuestion = (
   return lines.join("\n");
 };
 
+const REQUIREMENT_LINES: Readonly<
+  Record<OwnerWording, Readonly<Record<MergeRequirement, string>>>
+> = {
+  ja: {
+    draft: "PR が下書き (draft) です。マージできる状態にするかを決めてください。",
+    "behind-base":
+      "base のブランチが進んでいて、ruleset が最新の base を取り込むことを求めています (GitHub の BEHIND)。",
+    "code-owner-review": "CODEOWNERS の持ち主の承認を待っています。",
+    "review-required": "必須のレビュー (承認) を待っています。",
+    "changes-requested": "レビューで変更を求められたままです。",
+    blocked:
+      "検査は通り、本体が読める原因はありませんが、GitHub がマージを止めたままです (commit status・deployment・署名など ruleset の他の条件の見込み)。",
+  },
+  en: {
+    draft: "The pull request is a draft. Please decide whether to make it ready to merge.",
+    "behind-base":
+      "Its base branch moved on, and the rules require the latest base to be merged in (GitHub's BEHIND).",
+    "code-owner-review": "It waits for the approval of a code owner (CODEOWNERS).",
+    "review-required": "It waits for a required review (approval).",
+    "changes-requested": "A review requested changes, and still does.",
+    blocked:
+      "Its checks passed and nothing the server can read explains it, but GitHub keeps blocking the merge (likely another condition of the rules: a commit status, a deployment, signatures).",
+  },
+};
+
+/**
+ * The owner's question when only the owner can give what the merge waits for (ADR 0008 decisions
+ * 4 and 25): the reasons GitHub shows, never anything someone wrote. The executor was not resumed.
+ */
+export const mergeRequirementsQuestion = (
+  wording: OwnerWording,
+  task: AwaitingPullRequestTask,
+  blocker: MergeRequirements,
+): string => {
+  const number = String(task.pullRequest.number);
+  const reasons = blocker.reasons.map((reason) => `- ${REQUIREMENT_LINES[wording][reason]}`);
+  const lines =
+    wording === "ja"
+      ? [
+          "Task の PR は、遂行役が直せるものは残っていませんが、マージを待っています。どう進めるかを決めてください。",
+          `Task: ${task.id}`,
+          `PR: #${number} ${task.pullRequest.url}`,
+          "マージを止めているもの (GitHub の表示から本体が読んだもの):",
+          ...reasons,
+          "条件がそろえば、本体が予約した自動マージか本体がマージし、Task は完了します。答えると、同じ遂行役が答えに従って続けます (ADR 0008)。PR を閉じれば、Task はそこで終わります。",
+        ]
+      : [
+          "Nothing is left for the executor to fix on the task's pull request, but it waits to be merged. Please decide how to go on.",
+          `Task: ${task.id}`,
+          `Pull request: #${number} ${task.pullRequest.url}`,
+          "What keeps it from being merged (read by the server from what GitHub shows):",
+          ...reasons,
+          "Once the conditions are met, the auto-merge the server reserved or the server merges it, and the task completes. When you answer, the same executor goes on with your answer (ADR 0008). Closing the pull request ends the task.",
+        ];
+  return lines.join("\n");
+};
+
+/**
+ * The server's note under the task's last report when it closed the pull request because the
+ * change was in the base already (ADR 0008 decision 27).
+ */
+export const alreadyInBaseNote = (wording: OwnerWording, task: AwaitingPullRequestTask): string => {
+  const number = String(task.pullRequest.number);
+  return wording === "ja"
+    ? `本体より: PR #${number} (${task.pullRequest.url}) は base のブランチとの差分が無くなりました。変更は既に base に入っていたので、本体が PR を閉じ、Task を完了にしました。`
+    : `From the server: pull request #${number} (${task.pullRequest.url}) no longer changes anything against its base branch. The change was in the base already, so the server closed the pull request and completed the task.`;
+};
+
 /**
  * At start-up no agent run outlives the server, so no hand-off of a pull request is still being
  * worked on (ADR 0008 decision 4): marks them all ended, so the watch may hand the same
@@ -299,10 +390,8 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
    */
   const readComments = async (
     task: AwaitingPullRequestTask,
+    marks: CommentMarks,
   ): Promise<DiscussionFindings | undefined> => {
-    // The marks are read before GitHub: a reply marks its comments only after resolving the
-    // thread, so a thread marked here is already resolved in what GitHub answers next.
-    const marks = await deps.handoffs.commentMarks(task.organizationId, task.id);
     const read = await deps.pullRequests.readDiscussion(task.pullRequest);
     if (!read.ok) {
       deps.reportUnread(task, read.error);
@@ -316,12 +405,14 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
       access.set(login, answered.ok ? answered.value : "unknown");
     }
     const sorted = sortDiscussion(read.value, { ...sorting, access });
+    const resolvedNow = new Set<string>();
     for (const thread of sorted.dismiss) {
       const resolved = await deps.threads.resolve(thread.id);
       if (!resolved.ok) {
         deps.reportUnread(task, resolved.error);
         continue;
       }
+      resolvedNow.add(thread.id);
       await deps.handoffs.recordDismissed(task.organizationId, task.id, {
         thread,
         resolvedAt: deps.clock.now(),
@@ -331,7 +422,118 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
     return {
       forward: sorted.forward,
       ownerThreads: sorted.ownerThreads.filter((thread) => !marks.asked.has(thread.askedKey)),
+      openThreads: read.value.threads.some(
+        (thread) => !thread.resolved && !resolvedNow.has(thread.id),
+      ),
     };
+  };
+
+  /**
+   * Since when each task's head has been blocked for no reason the server can read (in memory: a
+   * restart starts the timing again, which only delays the question).
+   */
+  const unexplainedSince = new Map<TaskId, { readonly head: string; readonly since: Date }>();
+  /** What the server already tried itself on each task's head, so each is tried once per start. */
+  const tried = new Map<TaskId, string>();
+  /** The head each task's pull request was last read with no change at (ADR 0008 decision 27). */
+  const unchangedAt = new Map<TaskId, { readonly head: string }>();
+
+  /**
+   * GitHub's merge state of the open pull request, with what only the owner can give for the
+   * merge that the owner was not asked about for this head yet. Undefined when it could not be read
+   * (the rest of the watch goes on without it).
+   */
+  const readMerge = async (
+    task: AwaitingPullRequestTask,
+    observation: Extract<PullRequestObservation, { state: "open" }>,
+    marks: CommentMarks,
+    discussion: DiscussionFindings | undefined,
+  ): Promise<MergeFindings | undefined> => {
+    const read = await deps.pullRequests.readMergeState(task.pullRequest);
+    if (!read.ok) {
+      deps.reportUnread(task, read.error);
+      return undefined;
+    }
+    const now = deps.clock.now();
+    // Unknown when the comments could not be read: an open thread may explain the block.
+    const openThreads = discussion?.openThreads ?? true;
+    let unexplainedBlockMs = 0;
+    // Timed only while nothing the server reads explains the block: GitHub also says BLOCKED
+    // while required checks are pending or a thread is open, which must not use up the grace.
+    if (blockedUnexplained(read.value) && observation.checks === "success" && !openThreads) {
+      const known = unexplainedSince.get(task.id);
+      const since = known?.head === observation.head ? known.since : now;
+      unexplainedSince.set(task.id, { head: observation.head, since });
+      unexplainedBlockMs = now.getTime() - since.getTime();
+    } else unexplainedSince.delete(task.id);
+    const reasons = mergeRequirementsOf({
+      policy: deps.mergePolicy,
+      merge: read.value,
+      checks: observation.checks,
+      openThreads,
+      unexplainedBlockMs,
+    });
+    const asked =
+      reasons.length > 0 &&
+      marks.asked.has(mergeRequirementsAskedKey(mergeRequirements(reasons), observation.head));
+    const unchanged = unchangedConfirmed(unchangedAt.get(task.id), observation.head, read.value);
+    if (read.value.changedFiles === 0 && read.value.status !== "unknown")
+      unchangedAt.set(task.id, { head: observation.head });
+    else unchangedAt.delete(task.id);
+    return { state: read.value, requirements: asked ? [] : reasons, unchanged };
+  };
+
+  /**
+   * Reserves auto-merge or merges, once per head and action (ADR 0008 decision 25); merges only
+   * when `mayMerge` (no question to the owner open or being asked).
+   */
+  const advanceMerge = async (
+    task: AwaitingPullRequestTask,
+    observation: PullRequestObservation,
+    merge: MergeFindings,
+    mayMerge: boolean,
+  ): Promise<void> => {
+    const action = decideMergeAction({
+      policy: deps.mergePolicy,
+      observation,
+      merge: merge.state,
+    });
+    if (action.kind === "none" || observation.state !== "open") return;
+    if (action.kind === "merge" && !mayMerge) return;
+    const attempt = `${action.kind}@${observation.head}`;
+    if (tried.get(task.id) === attempt) return;
+    tried.set(task.id, attempt);
+    const done =
+      action.kind === "merge"
+        ? await deps.merging.merge(task.pullRequest, action.head)
+        : await deps.merging.reserveAutoMerge(task.pullRequest);
+    if (!done.ok) {
+      deps.reportUnread(task, done.error);
+      return;
+    }
+    deps.reportMerging(
+      task,
+      action.kind === "merge" ? `merged at ${action.head}` : "auto-merge reserved",
+    );
+  };
+
+  const closeUnchanged = async (task: AwaitingPullRequestTask): Promise<void> => {
+    const closed = await deps.merging.close(task.pullRequest);
+    if (!closed.ok) {
+      deps.reportUnread(task, closed.error);
+      return;
+    }
+    const settled = settlePullRequest(task, "already-in-base", deps.clock.now());
+    if (!settled.ok) return;
+    const recorded = await deps.tasks.recordSettlement(
+      settled.value,
+      alreadyInBaseNote(deps.ownerWording, task),
+    );
+    if (recorded.ok)
+      deps.reportSettled(
+        recorded.value,
+        await deps.handoffs.dismissedOf(task.organizationId, task.id),
+      );
   };
 
   const watchTask = async (task: AwaitingPullRequestTask): Promise<void> => {
@@ -340,11 +542,27 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
       deps.reportUnread(task, observed.error);
       return;
     }
-    const discussion = observed.value.state === "open" ? await readComments(task) : undefined;
+    const observation = observed.value;
+    let discussion: DiscussionFindings | undefined;
+    let merge: MergeFindings | undefined;
+    if (observation.state === "open") {
+      // The marks are read before GitHub: a reply marks its comments only after resolving the
+      // thread, so a thread marked here is already resolved in what GitHub answers next.
+      const marks = await deps.handoffs.commentMarks(task.organizationId, task.id);
+      discussion = await readComments(task, marks);
+      merge = await readMerge(task, observation, marks, discussion);
+    } else {
+      unexplainedSince.delete(task.id);
+      tried.delete(task.id);
+      unchangedAt.delete(task.id);
+    }
     const asked = (await deps.escalations.list(task.organizationId)).filter(
       (escalation) => escalation.taskId === task.id,
     );
+    const awaitsDecision = asked.some((escalation) => escalation.state === "open");
     const last = await deps.handoffs.latestOf(task.organizationId, task.id);
+    const running =
+      last !== undefined && last.escalationId === undefined && last.runEndedAt === undefined;
     const step = decideWatchStep({
       observation: observed.value,
       last:
@@ -359,11 +577,21 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
                 ? { commentKeys: commentKeysOf(last.blocker.items) }
                 : {}),
             },
-      awaitsDecision: asked.some((escalation) => escalation.state === "open"),
+      awaitsDecision,
       ...(discussion === undefined ? {} : { discussion }),
+      ...(merge === undefined ? {} : { merge }),
     });
+    // The server's own steps toward the merge, when nothing is left for the executor or running.
+    // Its own merge cannot be taken back, so it never merges while the owner has a question on
+    // the task open or is being asked one now: a reservation still leaves the merge to GitHub's
+    // rules.
+    if ((step.kind === "none" || step.kind === "ask-owner") && !running && merge !== undefined)
+      await advanceMerge(task, observation, merge, step.kind === "none" && !awaitsDecision);
     switch (step.kind) {
       case "none":
+        return;
+      case "close-unchanged":
+        await closeUnchanged(task);
         return;
       case "settle": {
         const settled = settlePullRequest(task, step.outcome, deps.clock.now());
@@ -380,7 +608,9 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
         await escalate(
           task,
           handoffOf(task, step.blocker, step.head),
-          unresolvedThreadsQuestion(deps.ownerWording, task, step.blocker),
+          step.blocker.kind === "unresolved-threads"
+            ? unresolvedThreadsQuestion(deps.ownerWording, task, step.blocker)
+            : mergeRequirementsQuestion(deps.ownerWording, task, step.blocker),
         );
         return;
       case "blocked": {

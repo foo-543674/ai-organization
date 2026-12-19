@@ -623,7 +623,7 @@ export const createAgentListener = (
       const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;
       const text = body.success ? parsePullRequestBody(body.data.body) : undefined;
       if (!body.success || !title?.ok || !text?.ok) {
-        invalid("Body must be { title, body, draft, autoMerge } with a one-line title");
+        invalid("Body must be { title, body, draft } with a one-line title");
         return;
       }
       result = await openPullRequest({
@@ -631,7 +631,6 @@ export const createAgentListener = (
         title: title.value,
         body: text.value,
         draft: body.data.draft,
-        autoMerge: body.data.autoMerge,
       });
     } else {
       // The agent's `aiorg checks` may be killed while waiting; then stop asking GitHub.

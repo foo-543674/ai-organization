@@ -17,6 +17,8 @@ import {
   causeKeyOf,
   checksFailed,
   mergeConflict,
+  mergeRequirements,
+  mergeRequirementsAskedKey,
   type PullRequestBlocker,
 } from "../../domain/pull-request-watch.js";
 import { err, ok, type Result } from "../../domain/result.js";
@@ -75,8 +77,26 @@ const readJson = <T>(stored: string, shape: z.ZodType<T>, what: string): T => {
 const readItems = (stored: string): readonly ForwardedItem[] =>
   readJson(stored, z.array(itemShape), "pull_request_handoffs comments") as ForwardedItem[];
 
-const blockerOf = (cause: string, checks: string, comments: string): PullRequestBlocker => {
+const requirementShape = z.enum([
+  "draft",
+  "behind-base",
+  "code-owner-review",
+  "review-required",
+  "changes-requested",
+  "blocked",
+]);
+
+const blockerOf = (
+  cause: string,
+  checks: string,
+  comments: string,
+  reasons: string,
+): PullRequestBlocker => {
   switch (cause) {
+    case "merge-requirements":
+      return mergeRequirements(
+        readJson(reasons, z.array(requirementShape), "pull_request_handoffs reasons"),
+      );
     case "checks-failed":
       return checksFailed(readChecks(checks));
     case "merge-conflict":
@@ -110,6 +130,7 @@ const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
     cause,
     checks,
     comments,
+    reasons,
     head,
     handed_at,
     run_ended_at,
@@ -122,6 +143,7 @@ const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
     typeof task_id !== "string" ||
     typeof checks !== "string" ||
     typeof comments !== "string" ||
+    typeof reasons !== "string" ||
     typeof head !== "string" ||
     typeof handed_at !== "number" ||
     (run_ended_at !== null && typeof run_ended_at !== "number") ||
@@ -132,7 +154,7 @@ const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
     id: id as PullRequestHandoffId,
     organizationId: organization_id as OrganizationId,
     taskId: task_id as TaskId,
-    blocker: blockerOf(cause, checks, comments),
+    blocker: blockerOf(cause, checks, comments, reasons),
     head,
     handedAt: new Date(handed_at),
     ...(run_ended_at === null ? {} : { runEndedAt: new Date(run_ended_at) }),
@@ -158,9 +180,9 @@ export const sqlitePullRequestHandoffRepository = (
   );
   const insert = db.prepare(
     `INSERT INTO pull_request_handoffs
-       (id, organization_id, task_id, cause, cause_key, checks, comments, head, handed_at,
-        escalation_id)
-     SELECT ?, organization_id, id, ?, ?, ?, ?, ?, ?, ? FROM tasks
+       (id, organization_id, task_id, cause, cause_key, checks, comments, reasons, head,
+        handed_at, escalation_id)
+     SELECT ?, organization_id, id, ?, ?, ?, ?, ?, ?, ?, ? FROM tasks
      WHERE organization_id = ? AND id = ? AND reported_at IS NOT NULL AND completed_at IS NULL
        AND abandoned_at IS NULL`,
   );
@@ -214,6 +236,7 @@ export const sqlitePullRequestHandoffRepository = (
       causeKeyOf(handoff.blocker),
       JSON.stringify(handoff.blocker.kind === "checks-failed" ? handoff.blocker.checks : []),
       commentsOf(handoff.blocker),
+      JSON.stringify(handoff.blocker.kind === "merge-requirements" ? handoff.blocker.reasons : []),
       handoff.head,
       handoff.handedAt.getTime(),
       escalationId,
@@ -307,6 +330,14 @@ export const sqlitePullRequestHandoffRepository = (
               thread.askedKey,
               handoff.handedAt.getTime(),
             );
+        if (handoff.blocker.kind === "merge-requirements")
+          insertMark.run(
+            handoff.organizationId,
+            handoff.taskId,
+            "asked",
+            mergeRequirementsAskedKey(handoff.blocker, handoff.head),
+            handoff.handedAt.getTime(),
+          );
       });
     },
 

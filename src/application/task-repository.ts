@@ -41,9 +41,14 @@ export interface TaskRepository {
   ): Promise<Result<T, CompletionRefused>>;
   /**
    * Persists that a task's pull request was merged or closed, only if the task still awaits it.
-   * Atomic across processes, like recordClaim.
+   * Atomic across processes, like recordClaim. The artifact stored is the latest report as stored,
+   * with `serverNote` under it as `withServerNote` puts it (a report may have come since `task`
+   * was read).
    */
-  recordSettlement(task: CompletedTask): Promise<Result<CompletedTask, SettlementRefused>>;
+  recordSettlement(
+    task: CompletedTask,
+    serverNote?: string,
+  ): Promise<Result<CompletedTask, SettlementRefused>>;
   /**
    * Persists an abandonment only if the task is still claimed by the same agent, not completed,
    * and that agent raised no escalation on it at or after `unlessEscalatedSince` (the start of

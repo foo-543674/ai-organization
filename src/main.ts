@@ -32,6 +32,7 @@ import { ownerWordingOf } from "./application/owner-wording.js";
 import { endHandoffsOfStoppedRuns, watchPullRequests } from "./application/watch-pull-requests.js";
 import { adoptOpenPullRequests } from "./application/adopt-open-pull-requests.js";
 import {
+  gitHubPullRequestMerging,
   gitHubPullRequestReading,
   gitHubThreadResolution,
 } from "./infrastructure/github/github-pull-request-reading.js";
@@ -211,6 +212,7 @@ const publication: CodePublication =
         readerOf: (work) => agents.readerOf(work.agentId, work.taskId),
         author: publishing.author,
         baseBranch: code.branch,
+        mergePolicy: publishing.merge,
         pushesOverHttps: isHttpsUrl(code.url),
         // The values of the variables passed to any agent: none of them may leave the box in a
         // push or a pull request (ADR 0007). PATH and HOME are not secrets.
@@ -299,6 +301,8 @@ const watch =
           handoffs,
           pullRequests: gitHubPullRequestReading(github, commentAuthors),
           threads: gitHubThreadResolution(github),
+          merging: gitHubPullRequestMerging(github),
+          mergePolicy: publishing.merge,
           commentAuthors,
           handoffIds: randomPullRequestHandoffIdIssuer,
           eventIds: randomEventIdIssuer,
@@ -319,6 +323,11 @@ const watch =
           reportDismissed: (task, thread) => {
             console.log(
               `task ${task.id} pull request thread of authors who may not write resolved unread: ${thread.id}`,
+            );
+          },
+          reportMerging: (task, done) => {
+            console.log(
+              `task ${task.id} pull request #${String(task.pullRequest.number)}: ${done}`,
             );
           },
           reportHandedOff: (handoff) => {

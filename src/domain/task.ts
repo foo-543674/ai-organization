@@ -1,5 +1,5 @@
 import type { AgentOutputTail } from "./agent-output-tail.js";
-import type { ArtifactText } from "./artifact-text.js";
+import { ARTIFACT_TEXT_MAX_LENGTH, type ArtifactText } from "./artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
 import { err, ok, type Result } from "./result.js";
@@ -29,8 +29,12 @@ export interface PullRequestRef {
   readonly url: string;
 }
 
-/** How a task's pull request ended: merged, or closed without merging (ADR 0008). */
-export type PullRequestOutcome = "merged" | "closed";
+/**
+ * How a task's pull request ended: merged, closed without merging (ADR 0008), or closed by the
+ * server because it changed nothing against its base any more: its change was in the base already
+ * (ADR 0008 decision 27).
+ */
+export type PullRequestOutcome = "merged" | "closed" | "already-in-base";
 
 /**
  * A task the agent that claimed it has finished, with the artifact it reported. A task whose code
@@ -178,13 +182,24 @@ export const reportTask = (
 };
 
 /**
+ * The artifact with the server's note under it (ADR 0008 decision 27), within the artifact's
+ * length: the end of the agent's text gives way to the note, never the note.
+ */
+export const withServerNote = (artifact: ArtifactText, note: string): ArtifactText => {
+  const suffix = `\n\n---\n${note.slice(0, ARTIFACT_TEXT_MAX_LENGTH / 2)}`;
+  return `${artifact.slice(0, ARTIFACT_TEXT_MAX_LENGTH - suffix.length)}${suffix}` as ArtifactText;
+};
+
+/**
  * Finishes a task awaiting its pull request once the pull request was merged or closed. The last
- * reported artifact stays the task's artifact (ADR 0008).
+ * reported artifact stays the task's artifact (ADR 0008), with the server's note under it when
+ * there is one (why the server closed the pull request).
  */
 export const settlePullRequest = (
   task: Task,
   outcome: PullRequestOutcome,
   at: Date,
+  note?: string,
 ): Result<CompletedTask, SettlementRefused> => {
   if (task.state !== "awaiting-pull-request")
     return err({ kind: "not-awaiting-pull-request", state: task.state });
@@ -195,7 +210,7 @@ export const settlePullRequest = (
     createdAt: task.createdAt,
     claimedBy: task.claimedBy,
     claimedAt: task.claimedAt,
-    artifact: task.artifact,
+    artifact: note === undefined ? task.artifact : withServerNote(task.artifact, note),
     state: "completed",
     completedAt: at,
     pullRequest: { ...task.pullRequest, outcome },

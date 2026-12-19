@@ -109,6 +109,25 @@ export interface PullRequestState {
    * GitHub has not worked it out yet (it starts on a read of the pull request).
    */
   readonly mergeable: boolean | null;
+  /** The node id GraphQL mutations (auto-merge) name the pull request by. */
+  readonly nodeId: string;
+}
+
+/**
+ * GitHub's merge state of a pull request, as GraphQL answers it (ADR 0008 decisions 25-27). Read
+ * with the watch's read-only token (`pull_requests: read`; the fields are those of the
+ * PullRequest object in GitHub's GraphQL reference, read 2026-12-19).
+ */
+export interface RawMergeState {
+  readonly draft: boolean;
+  readonly changedFiles: number;
+  /** GraphQL `mergeStateStatus` (BEHIND, BLOCKED, CLEAN, DIRTY, DRAFT, HAS_HOOKS, UNKNOWN, UNSTABLE). */
+  readonly mergeStateStatus: string;
+  /** GraphQL `reviewDecision` (APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED), null without one. */
+  readonly reviewDecision: string | null;
+  /** Whether a review request created for a code owner is pending. */
+  readonly codeOwnerRequested: boolean;
+  readonly autoMergeReserved: boolean;
 }
 
 /** A comment as GitHub answers it, with its text (the watch keeps it for listed authors only). */
@@ -176,7 +195,16 @@ export interface GitHubRepositoryApi {
     checkRunId: number,
     max: number,
   ): Promise<Result<readonly CheckAnnotation[], string>>;
-  enableAutoMerge(token: string, pullRequest: PullRequest): Promise<Result<void, string>>;
+  enableAutoMerge(
+    token: string,
+    pullRequest: Pick<PullRequest, "nodeId">,
+  ): Promise<Result<void, string>>;
+  /** GitHub's merge state of the pull request (draft, changed files, merge state, review). */
+  pullRequestMergeState(token: string, number: number): Promise<Result<RawMergeState, string>>;
+  /** Merges the pull request with a merge commit, only while its head is `sha` (`contents: write`). */
+  mergePullRequest(token: string, number: number, sha: string): Promise<Result<void, string>>;
+  /** Closes the pull request without merging it (`pull_requests: write`). */
+  closePullRequest(token: string, number: number): Promise<Result<void, string>>;
   checkRuns(token: string, commit: string): Promise<Result<readonly CheckRun[], string>>;
   /** The last `maxChars` characters of an Actions job's log. */
   jobLogTail(token: string, jobId: number, maxChars: number): Promise<Result<string, string>>;
@@ -344,6 +372,27 @@ const discussionShape = z.object({
       }),
       reviews: z.object({ nodes: z.array(commentNodeShape.extend({ state: z.string() })) }),
       comments: z.object({ nodes: z.array(commentNodeShape) }),
+    }),
+  }),
+});
+const MERGE_STATE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      isDraft changedFiles mergeStateStatus reviewDecision
+      autoMergeRequest { enabledAt }
+      reviewRequests(first: ${PAGE}) { nodes { asCodeOwner } }
+    }
+  }
+}`;
+const mergeStateShape = z.object({
+  repository: z.object({
+    pullRequest: z.object({
+      isDraft: z.boolean(),
+      changedFiles: z.int().nonnegative(),
+      mergeStateStatus: z.string(),
+      reviewDecision: z.string().nullable(),
+      autoMergeRequest: z.object({}).nullable(),
+      reviewRequests: z.object({ nodes: z.array(z.object({ asCodeOwner: z.boolean() })) }),
     }),
   }),
 });
@@ -552,6 +601,7 @@ export const gitHubRepositoryApi = (
           merged: z.boolean(),
           head: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }),
           mergeable: z.boolean().nullable().optional(),
+          node_id: z.string(),
         }),
         `${settings.apiUrl}${repoPath}/pulls/${String(number)}`,
         { method: "GET", authorization: bearer(token) },
@@ -562,8 +612,65 @@ export const gitHubRepositoryApi = (
             merged: read.value.merged,
             head: read.value.head.sha,
             mergeable: read.value.mergeable ?? null,
+            nodeId: read.value.node_id,
           })
         : read;
+    },
+
+    pullRequestMergeState: async (token, number) => {
+      const what = "reading the pull request's merge state";
+      const read = await graphql(what, token, mergeStateShape, MERGE_STATE_QUERY, {
+        owner: settings.owner,
+        name: settings.repository,
+        number,
+      });
+      if (!read.ok)
+        return read.error.includes("HTTP 403")
+          ? err(missingPermission(what, "Pull requests: read"))
+          : read;
+      const pull = read.value.repository.pullRequest;
+      return ok({
+        draft: pull.isDraft,
+        changedFiles: pull.changedFiles,
+        mergeStateStatus: pull.mergeStateStatus,
+        reviewDecision: pull.reviewDecision,
+        codeOwnerRequested: pull.reviewRequests.nodes.some((request) => request.asCodeOwner),
+        autoMergeReserved: pull.autoMergeRequest !== null,
+      });
+    },
+
+    mergePullRequest: async (token, number, sha) => {
+      const what = "merging the pull request";
+      const merged = await send(
+        what,
+        `${settings.apiUrl}${repoPath}/pulls/${String(number)}/merge`,
+        {
+          method: "PUT",
+          authorization: bearer(token),
+          body: { sha, merge_method: "merge" },
+        },
+      );
+      if (!merged.ok)
+        return merged.error.includes("HTTP 403")
+          ? err(missingPermission(what, "Contents: write"))
+          : merged;
+      await merged.value.body?.cancel();
+      return ok(undefined);
+    },
+
+    closePullRequest: async (token, number) => {
+      const what = "closing the pull request";
+      const closed = await send(what, `${settings.apiUrl}${repoPath}/pulls/${String(number)}`, {
+        method: "PATCH",
+        authorization: bearer(token),
+        body: { state: "closed" },
+      });
+      if (!closed.ok)
+        return closed.error.includes("HTTP 403")
+          ? err(missingPermission(what, "Pull requests: write"))
+          : closed;
+      await closed.value.body?.cancel();
+      return ok(undefined);
     },
 
     findOpenPullRequest: async (token, branch) => {

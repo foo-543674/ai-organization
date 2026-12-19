@@ -51,7 +51,8 @@ roles:
       - 自分を起動した Task を、まだ誰も引き受けていなければ引き受ける (aiorg claim)
       - 自分が引き受けて、まだ終えていない Task についてだけ、Escalation を出し (aiorg escalate)、成果を報告する (aiorg report)
       - 自分が出した Escalation がすべて答えられたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
-      # PR は、マージされるか閉じられるまで、出した Agent が持つ (ADR 0008)
+      # PR は、マージされるか閉じられるまで、出した Agent が持つ (ADR 0008)。マージと自動マージの予約は、
+      # 遂行役ではなく本体が Organization の設定のマージの方針で行う (ADR 0008 決定 25)
       - 自分が出した PR が止まって再開されたら、同じ Agent としてその Task を続ける (引き受け直さない。aiorg report / aiorg escalate)
       # 返信できるのは、本体が渡したコメントにだけ (ADR 0008 決定 20)
       - 自分の Task の PR に付いた、本体が渡したコメントにだけ、どう直したかを返信する (aiorg reply)

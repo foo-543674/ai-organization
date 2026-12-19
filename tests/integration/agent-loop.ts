@@ -129,7 +129,7 @@ export const waitFor = async <T>(
 // All three suites share the same numeric UIDs. A Linux abstract socket releases the lock
 // automatically if a test process exits unexpectedly.
 const poolLock = createServer();
-const start = async (identity: boolean) => {
+const start = async (identity: boolean, merge: "auto-merge" | "external") => {
   await waitFor(async () => {
     poolLock.listen("\0aiorg-test-61000");
     await once(poolLock, "listening");
@@ -242,6 +242,7 @@ const start = async (identity: boolean) => {
           checksWaitMs: 20_000,
           checksPollMs: 200,
           pullRequestWatchMs: 300,
+          merge,
         },
       },
       dispatchIntervalMs: 100,
@@ -314,9 +315,14 @@ const stop = async () => {
   }
 };
 
-export const agentSuite = (name: string, tests: () => void, identity = false) => {
+export const agentSuite = (
+  name: string,
+  tests: () => void,
+  identity = false,
+  merge: "auto-merge" | "external" = "auto-merge",
+) => {
   describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")(name, () => {
-    beforeAll(() => start(identity), 480_000);
+    beforeAll(() => start(identity, merge), 480_000);
     afterAll(stop, 30_000);
     tests();
   });

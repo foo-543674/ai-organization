@@ -297,7 +297,6 @@ export const openTaskPullRequest =
       readonly title: PullRequestTitle;
       readonly body: PullRequestBody;
       readonly draft: boolean;
-      readonly autoMerge: boolean;
     },
   ): Promise<Result<PullRequestOpened, PublishRefused>> =>
     asWorker(deps)(input, async (work): Promise<Result<PullRequestOpened, PublishRefused>> => {
@@ -305,7 +304,6 @@ export const openTaskPullRequest =
         title: input.title,
         body: input.body,
         draft: input.draft,
-        autoMerge: input.autoMerge,
       });
       if (opened.ok) {
         // A report while it is open makes the task wait for its outcome (ADR 0008).

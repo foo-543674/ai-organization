@@ -93,13 +93,14 @@ case "$request" in
     aiorg commit --message-file "$HOME/commit-message.md" >"$out"
     aiorg push >>"$out"
     printf 'Changes the README.\n' >"$HOME/pull-request.md"
-    aiorg pr --auto-merge --title 'Change the README' --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg pr --title 'Change the README' --body-file "$HOME/pull-request.md" >>"$out"
     aiorg report --artifact-file "$out"
     exit 0
     ;;
   *comments-probe*)
     # Comments on its pull request (ADR 0008 decision 7). The first run opens the pull request
-    # with auto-merge, titled after the variant so the fake GitHub seeds its discussion. The run
+    # (the server reserves auto-merge), titled after the variant so the fake GitHub seeds its
+    # discussion. The run
     # resumed on the comments fixes the README, pushes and answers every item it was given with
     # the aiorg reply command the description names. It notes whether a passer-by's text reached it.
     out="$HOME/comments.txt"
@@ -132,7 +133,42 @@ case "$request" in
     aiorg commit --message-file "$HOME/commit-message.md" >"$out"
     aiorg push >>"$out"
     printf 'Changes the README.\n' >"$HOME/pull-request.md"
-    aiorg pr --auto-merge --title "Comment probe $variant" --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg pr --title "Comment probe $variant" --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
+  *merge-probe*)
+    # Takes its pull request to the merge the Organization set (ADR 0008 decisions 25-27). The
+    # first run opens it titled after the variant ("codeowners" makes the fake GitHub wait for a
+    # code owner). With "empty", the run resumed on a conflict merges main and resolves the
+    # README to main's text, so nothing of the change is left; it says so and pushes.
+    out="$HOME/merge.txt"
+    readme="$AIORG_WORKTREE/README.md"
+    case "$request" in
+      *'Your pull request is blocked: it conflicts'*)
+        printf 'resumed by %s on a conflict\n' "$AIORG_AGENT_ID" >"$out"
+        aiorg update-branch >>"$out"
+        printf '# fixture\nalready in main\n' >"$readme"
+        printf 'Take main as it is\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        aiorg push >>"$out"
+        printf 'Nothing of the change is left after merging main.\n' >>"$out"
+        aiorg report --artifact-file "$out"
+        exit 0
+        ;;
+    esac
+    aiorg claim >/dev/null
+    variant=external
+    case "$request" in
+      *'merge-probe codeowners'*) variant=codeowners ;;
+      *'merge-probe empty'*) variant=empty ;;
+    esac
+    printf '# fixture\nfrom the %s probe\n' "$variant" >"$readme"
+    printf 'Change the README\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >"$out"
+    aiorg push >>"$out"
+    printf 'Changes the README.\n' >"$HOME/pull-request.md"
+    aiorg pr --title "Merge probe $variant" --body-file "$HOME/pull-request.md" >>"$out"
     aiorg report --artifact-file "$out"
     exit 0
     ;;
