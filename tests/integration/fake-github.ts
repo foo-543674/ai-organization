@@ -11,6 +11,8 @@ import type { AddressInfo } from "node:net";
 // one with auto-merge on is merged once its head passes and is mergeable (ADR 0008). Like a
 // ruleset that requires conversation resolution, an unresolved review thread blocks the merge;
 // a pull request opened with a seeded title starts with that discussion (ADR 0008 decision 7).
+// A pull request opened with a title marked for code owners waits for their approval, which
+// nobody gives; GraphQL's mergeStateStatus says what blocks a pull request (ADR 0008 decision 26).
 
 export const FAKE_REPOSITORY = "octo/fixture";
 /** The account the App's replies are written as. */
@@ -76,6 +78,12 @@ export interface FakeGitHub {
    * before ADR 0008 did, with nothing recorded): returns its number.
    */
   openPullRequest(pull: { readonly head: string; readonly autoMerge: boolean }): number;
+  /** A pull request opened later with this title waits for a code owner's approval. */
+  requireCodeOwnerReview(title: string): void;
+  /** Merges the pull request as a process outside the server would; false if it is not open. */
+  mergePullRequest(number: number): boolean;
+  /** Whether the pull request was closed without being merged. */
+  closedUnmerged(number: number): boolean;
   close(): Promise<void>;
 }
 
@@ -155,9 +163,13 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     head: string;
     title: string;
     body: string;
+    draft: boolean;
     autoMerge: boolean;
     merged: boolean;
+    closed: boolean;
+    codeOwnerReview: boolean;
   }[] = [];
+  const codeOwnerTitles = new Set<string>();
   const logs = new Map<number, string>();
   let nextJob = 1000;
   let url = "";
@@ -217,8 +229,27 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
   };
 
   /** The GraphQL calls the server makes, told apart by the operation they name. */
-  const answerGraphql = (body: unknown) => {
+  const answerGraphql = async (body: unknown) => {
     const { query, variables } = body as { query: string; variables: Record<string, unknown> };
+    if (query.includes("mergeStateStatus")) {
+      const pull = pulls.find((item) => item.number === Number(variables["number"]));
+      if (pull === undefined) return { data: { repository: { pullRequest: null } } };
+      const merge = await mergeStateOf(pull);
+      return {
+        data: {
+          repository: {
+            pullRequest: {
+              isDraft: pull.draft,
+              changedFiles: merge.changedFiles,
+              mergeStateStatus: merge.status,
+              reviewDecision: pull.codeOwnerReview ? "REVIEW_REQUIRED" : null,
+              autoMergeRequest: pull.autoMerge ? { enabledAt: "2026-12-19T00:00:00Z" } : null,
+              reviewRequests: { nodes: pull.codeOwnerReview ? [{ asCodeOwner: true }] : [] },
+            },
+          },
+        },
+      };
+    }
     if (query.includes("enablePullRequestAutoMerge")) {
       const pull = pulls.find((item) => pullResponse(item).node_id === variables["id"]);
       if (pull !== undefined) pull.autoMerge = true;
@@ -304,6 +335,25 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     return { broken, incomplete };
   };
 
+  /**
+   * What GitHub would say of the pull request's merge: its head, the files it changes against
+   * main (the three-dot diff), and mergeStateStatus. Only an open pull request is asked about.
+   */
+  const mergeStateOf = async (pull: (typeof pulls)[number]) => {
+    const sha = await branchHead(upstream, pull.head);
+    if (sha === "") return { sha, changedFiles: 0, status: "UNKNOWN" };
+    const changed = await gitOutput(upstream, ["diff", "--name-only", `main...${sha}`]);
+    const changedFiles = changed.split("\n").filter((line) => line !== "").length;
+    if (pull.draft) return { sha, changedFiles, status: "DRAFT" };
+    if (!(await mergesCleanly(upstream, sha))) return { sha, changedFiles, status: "DIRTY" };
+    const verdict = await verdictOf(sha);
+    const unresolved = (threads.get(pull.number) ?? []).some((thread) => !thread.resolved);
+    const blocked = verdict.broken || verdict.incomplete || unresolved || pull.codeOwnerReview;
+    return { sha, changedFiles, status: blocked ? "BLOCKED" : "CLEAN" };
+  };
+  const pullAt = (pathname: string) =>
+    pulls.find((item) => pathname === `${repo}/pulls/${String(item.number)}`);
+
   const answer = async (req: IncomingMessage, res: ServerResponse) => {
     const target = new URL(req.url ?? "/", "http://fake");
     const authorization = req.headers.authorization;
@@ -338,7 +388,10 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     if (method === "GET" && target.pathname === `${repo}/pulls`) {
       const head = target.searchParams.get("head") ?? "";
       const open = pulls.filter(
-        (pull) => !pull.merged && `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
+        (pull) =>
+          !pull.merged &&
+          !pull.closed &&
+          `${FAKE_REPOSITORY.split("/")[0] ?? ""}:${pull.head}` === head,
       );
       const listed = open.map((pull) => ({
         ...pullResponse(pull),
@@ -352,53 +405,70 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
         head,
         title,
         body: description,
+        draft,
       } = body as {
         head: string;
         title: string;
         body: string;
+        draft?: boolean;
       };
       const pull = {
         number: pulls.length + 1,
         head,
         title,
         body: description,
+        draft: draft === true,
         autoMerge: false,
         merged: false,
+        closed: false,
+        codeOwnerReview: codeOwnerTitles.has(title),
       };
       pulls.push(pull);
       seedFor(pull.number, title);
       return send(res, 201, pullResponse(pull));
     }
-    if (method === "PATCH" && target.pathname.startsWith(`${repo}/pulls/`)) {
-      const pull = pulls.find((item) => target.pathname === `${repo}/pulls/${String(item.number)}`);
+    const merging = /^(.*)\/merge$/.exec(target.pathname);
+    if (method === "PUT" && merging?.[1] !== undefined) {
+      const pull = pullAt(merging[1]);
       if (pull === undefined) return send(res, 404, { message: "Not Found" });
-      const update = body as { title: string; body: string };
-      pull.title = update.title;
-      pull.body = update.body;
+      if (pull.merged || pull.closed)
+        return send(res, 405, { message: "Pull Request is not mergeable" });
+      const merge = await mergeStateOf(pull);
+      const { sha } = body as { sha?: string };
+      if (sha !== merge.sha) return send(res, 409, { message: "Head branch was modified" });
+      if (merge.status !== "CLEAN")
+        return send(res, 405, { message: "Pull Request is not mergeable" });
+      pull.merged = true;
+      return send(res, 200, { merged: true, message: "Pull Request successfully merged" });
+    }
+    if (method === "PATCH" && target.pathname.startsWith(`${repo}/pulls/`)) {
+      const pull = pullAt(target.pathname);
+      if (pull === undefined) return send(res, 404, { message: "Not Found" });
+      const update = body as { title?: string; body?: string; state?: string };
+      if (update.state === "closed") pull.closed = !pull.merged;
+      if (update.title !== undefined) pull.title = update.title;
+      if (update.body !== undefined) pull.body = update.body;
       return send(res, 200, pullResponse(pull));
     }
     if (method === "GET" && target.pathname.startsWith(`${repo}/pulls/`)) {
-      // Reading a pull request merges it first if auto-merge is on and its head passes, like
+      // Reading a pull request merges it first if auto-merge is on and nothing blocks it, like
       // GitHub would have done meanwhile (ADR 0008).
-      const pull = pulls.find((item) => target.pathname === `${repo}/pulls/${String(item.number)}`);
+      const pull = pullAt(target.pathname);
       if (pull === undefined) return send(res, 404, { message: "Not Found" });
-      const sha = await branchHead(upstream, pull.head);
-      const mergeable = sha !== "" && (await mergesCleanly(upstream, sha));
-      const unresolved = (threads.get(pull.number) ?? []).some((thread) => !thread.resolved);
-      if (pull.autoMerge && !pull.merged && mergeable && !unresolved) {
-        const verdict = await verdictOf(sha);
-        pull.merged = !verdict.broken && !verdict.incomplete;
-      }
+      const open = !pull.merged && !pull.closed;
+      const merge = await mergeStateOf(pull);
+      if (open && pull.autoMerge && merge.status === "CLEAN") pull.merged = true;
+      const done = pull.merged || pull.closed;
       return send(res, 200, {
         ...pullResponse(pull),
-        state: pull.merged ? "closed" : "open",
+        state: done ? "closed" : "open",
         merged: pull.merged,
-        mergeable: pull.merged ? null : mergeable,
-        head: { ref: pull.head, sha },
+        mergeable: done ? null : merge.status !== "DIRTY" && merge.sha !== "",
+        head: { ref: pull.head, sha: merge.sha },
       });
     }
     if (method === "POST" && target.pathname === "/graphql") {
-      return send(res, 200, answerGraphql(body));
+      return send(res, 200, await answerGraphql(body));
     }
     const permission = /^\/repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/.exec(
       target.pathname,
@@ -504,11 +574,24 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
         head,
         title: "Opened before ADR 0008",
         body: "Done.",
+        draft: false,
         autoMerge,
         merged: false,
+        closed: false,
+        codeOwnerReview: false,
       });
       return number;
     },
+    requireCodeOwnerReview: (title) => {
+      codeOwnerTitles.add(title);
+    },
+    mergePullRequest: (number) => {
+      const pull = pulls.find((item) => item.number === number);
+      if (pull === undefined || pull.merged || pull.closed) return false;
+      pull.merged = true;
+      return true;
+    },
+    closedUnmerged: (number) => pulls.find((item) => item.number === number)?.closed === true,
     close: async () => {
       server.closeAllConnections();
       await new Promise<void>((done) => {

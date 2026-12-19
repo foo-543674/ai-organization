@@ -37,7 +37,7 @@ export const USAGE = [
   "       aiorg commit [--task <id>] (--message <text> | --message-file <path>) [--replace-unpushed]",
   "       aiorg push   [--task <id>]",
   "       aiorg update-branch [--task <id>]",
-  "       aiorg pr     [--task <id>] --title <text> (--body <text> | --body-file <path>) [--draft] [--auto-merge]",
+  "       aiorg pr     [--task <id>] --title <text> (--body <text> | --body-file <path>) [--draft]",
   "       aiorg pr     [--task <id>] --show",
   "       aiorg pr     [--task <id>] --update --title <text> (--body <text> | --body-file <path>)",
   "       aiorg checks [--task <id>]",
@@ -80,7 +80,6 @@ type Command =
       readonly title: string;
       readonly source: TextSource;
       readonly draft: boolean;
-      readonly autoMerge: boolean;
     }
   | {
       readonly kind: "pr-update";
@@ -119,7 +118,7 @@ const OPTION_NAMES = [
 ] as const;
 type OptionName = (typeof OPTION_NAMES)[number];
 /** Options without a value. */
-const FLAG_NAMES = ["replace-unpushed", "draft", "auto-merge", "update", "show"] as const;
+const FLAG_NAMES = ["replace-unpushed", "draft", "update", "show"] as const;
 type FlagName = (typeof FLAG_NAMES)[number];
 
 /** The options each publishing command accepts besides --task (ADR 0007). */
@@ -127,7 +126,7 @@ const PUBLISHING: Readonly<Record<string, readonly (OptionName | FlagName)[]>> =
   commit: ["message", "message-file", "replace-unpushed"],
   push: [],
   "update-branch": [],
-  pr: ["title", "body", "body-file", "draft", "auto-merge", "update", "show"],
+  pr: ["title", "body", "body-file", "draft", "update", "show"],
   checks: [],
   reply: ["to", "body", "body-file"],
 };
@@ -175,10 +174,7 @@ const parsePublishing = (name: string, taskId: string, args: SplitArgs): Parsed 
     }
     const update = flags.has("update");
     const draft = flags.has("draft");
-    const autoMerge = flags.has("auto-merge");
     if (update && draft) return { ok: false, message: "--draft does not apply to pr --update" };
-    if (update && autoMerge)
-      return { ok: false, message: "--auto-merge does not apply to pr --update" };
     const source = sourceOf(values.body, values["body-file"]);
     if (values.title === undefined || source === undefined) {
       return { ok: false, message: "give --title and either --body or --body-file" };
@@ -187,7 +183,7 @@ const parsePublishing = (name: string, taskId: string, args: SplitArgs): Parsed 
       return { ok: true, command: { kind: "pr-update", taskId, title: values.title, source } };
     return {
       ok: true,
-      command: { kind: "pr", taskId, title: values.title, source, draft, autoMerge },
+      command: { kind: "pr", taskId, title: values.title, source, draft },
     };
   }
   if (name === "update-branch") return { ok: true, command: { kind: "update-branch", taskId } };
@@ -460,12 +456,15 @@ const renderers: Record<Command["kind"], (json: unknown) => readonly string[] | 
     const opened = pullRequestResponse.safeParse(json);
     if (!opened.success) return undefined;
     const { url, created, autoMerge } = opened.data;
+    // The server's choice (ADR 0008): told so the executor need not act on it.
     const merge =
       autoMerge.kind === "failed"
-        ? [`auto-merge not enabled: ${autoMerge.reason}`]
+        ? [`auto-merge not reserved yet (the server tries again): ${autoMerge.reason}`]
         : autoMerge.kind === "enabled"
-          ? ["auto-merge enabled"]
-          : [];
+          ? ["auto-merge reserved by the server"]
+          : autoMerge.why === "draft"
+            ? ["auto-merge not reserved: the pull request is a draft"]
+            : ["the repository's own process merges it"];
     return [`${created ? "opened" : "already open"} ${url}`, ...merge];
   },
   reply: (json) => {
@@ -588,8 +587,8 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
     return post(deps, socketPath, path, { title: command.title, body: text }, command.kind);
   }
   if (command.kind === "pr") {
-    const { title, draft, autoMerge } = command;
-    const body = { title, body: text, draft, autoMerge };
+    const { title, draft } = command;
+    const body = { title, body: text, draft };
     return post(deps, socketPath, `${taskPath(command.taskId)}/pull-request`, body, command.kind);
   }
   if (command.kind === "context") {

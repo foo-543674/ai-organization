@@ -295,6 +295,36 @@ describe("sqliteTaskRepository with the task's pull request (ADR 0008)", () => {
     });
   });
 
+  it("puts the server's note under the latest stored report, even one that came after the task was read", async () => {
+    const path = tempDbPath();
+    const first = sqliteTaskRepository(openDatabase(path));
+    const second = sqliteTaskRepository(openDatabase(path));
+    const seen = await awaiting(first);
+    // Another connection takes a newer report after the watch read the task.
+    const newer = { ...seen, artifact: "新しい報告" as ArtifactText };
+    expect((await second.recordReport(newer)).ok).toBe(true);
+    const settled = await first.recordSettlement(
+      {
+        ...seen,
+        state: "completed",
+        completedAt: merged,
+        pullRequest: { ...pullRequest, outcome: "already-in-base" },
+      },
+      "本体が閉じました",
+    );
+    expect(settled).toMatchObject({
+      ok: true,
+      value: {
+        artifact: "新しい報告\n\n---\n本体が閉じました",
+        pullRequest: { ...pullRequest, outcome: "already-in-base" },
+      },
+    });
+    expect(await second.find(org, "t-1" as TaskId)).toMatchObject({
+      artifact: "新しい報告\n\n---\n本体が閉じました",
+      pullRequest: { outcome: "already-in-base" },
+    });
+  });
+
   it("refuses to abandon a task awaiting its pull request", async () => {
     const repo = sqliteTaskRepository(openDatabase(":memory:"));
     await awaiting(repo);

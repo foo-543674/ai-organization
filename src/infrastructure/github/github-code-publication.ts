@@ -13,6 +13,7 @@ import {
   PULL_REQUEST_TITLE_MAX_LENGTH,
 } from "../../domain/code-change-text.js";
 import { conversationCommentKey, threadCommentKey } from "../../domain/pull-request-discussion.js";
+import type { MergePolicy } from "../../domain/pull-request-watch.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
   findInPushedLog,
@@ -54,6 +55,8 @@ export interface GitHubCodePublicationOptions {
   readonly author: CommitAuthor;
   /** The branch pull requests target (the code repository's branch). */
   readonly baseBranch: string;
+  /** Whether the server reserves auto-merge on the pull requests it opens (ADR 0008 decision 25). */
+  readonly mergePolicy: MergePolicy;
   /** Whether pushes go over https (then they carry an installation token). */
   readonly pushesOverHttps: boolean;
   /** Reads what must not be published, each time (the term list may change). */
@@ -250,8 +253,13 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
         if (!opened.ok) return githubFailed(opened.error);
         pullRequest = opened.value;
       }
-      let autoMerge: AutoMergeOutcome = { kind: "not-requested" };
-      if (request.autoMerge) {
+      // By the Organization's merge policy, never by the executor (ADR 0008 decision 25). A failure
+      // is not the executor's to fix: the watch reserves again, or merges once GitHub finds the
+      // pull request mergeable.
+      let autoMerge: AutoMergeOutcome;
+      if (options.mergePolicy === "external") autoMerge = { kind: "not-reserved", why: "external" };
+      else if (request.draft) autoMerge = { kind: "not-reserved", why: "draft" };
+      else {
         const enabled = await options.github.enableAutoMerge(token.value, pullRequest);
         autoMerge = enabled.ok ? { kind: "enabled" } : { kind: "failed", reason: enabled.error };
       }

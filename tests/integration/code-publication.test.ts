@@ -39,20 +39,22 @@ agentSuite("publishing a task's code", () => {
     });
     expect(response.status).toBe(201);
     const { taskId } = submitRequestResponse.parse(await response.json());
-    // Reported with its pull request open and without auto-merge, so the task waits on it (ADR 0008).
+    // Reported with its pull request open; the server reserved auto-merge by the default merge
+    // policy, so GitHub merges it once its checks pass and the task completes (ADR 0008).
     const task = await waitFor(async () => {
       const found = (await fetchBoard()).find((item) => item.id === taskId);
-      return found?.state === "awaiting-pull-request" ||
-        found?.state === "completed" ||
-        found?.state === "abandoned"
-        ? found
-        : undefined;
+      return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
     }, 90_000);
-    expect(task.state).toBe("awaiting-pull-request");
-    const artifact = task.state === "awaiting-pull-request" ? task.artifact : "";
-    if (task.state === "awaiting-pull-request") {
-      expect(task.pullRequest).toEqual({ number: 1, url: `${github?.url ?? ""}/pull/1` });
+    expect(task.state).toBe("completed");
+    const artifact = task.state === "completed" ? task.artifact : "";
+    if (task.state === "completed") {
+      expect(task.pullRequest).toEqual({
+        number: 1,
+        url: `${github?.url ?? ""}/pull/1`,
+        outcome: "merged",
+      });
     }
+    expect(artifact).toContain("auto-merge reserved by the server");
 
     // The push with the business term was refused, naming the place but not the term.
     expect(artifact).toContain("aiorg: refused (content-refused)");
@@ -103,6 +105,13 @@ agentSuite("publishing a task's code", () => {
       title: "Add a line to the README",
       body: "TODO",
     });
+    // The server reserved auto-merge on its own (the executor has no flag for it); GitHub merged.
+    const reserved = requests.filter((r) =>
+      JSON.stringify(r.body ?? "").includes("enablePullRequestAutoMerge"),
+    );
+    expect(reserved.length).toBeGreaterThan(0);
+    expect(reserved[0]?.body).toMatchObject({ variables: { id: "PR_1" } });
+    expect(requests.filter((r) => r.method === "PUT")).toEqual([]);
     const updates = requests.filter((r) => r.method === "PATCH");
     expect(updates).toHaveLength(1);
     expect(updates[0]?.path).toBe("/repos/octo/fixture/pulls/1");
@@ -251,7 +260,120 @@ agentSuite("publishing a task's code", () => {
       "on comments",
     );
   }, 180_000);
+
+  it("asks the owner once, without resuming the executor, when the merge waits for a code owner (ADR 0008 decision 26)", async () => {
+    github?.requireCodeOwnerReview("Merge probe codeowners");
+    const taskId = await submitTask("merge-probe codeowners: README を変えて");
+    const listAsked = async () =>
+      escalationsResponse
+        .parse(await (await ownerFetch(`${baseUrl}/api/escalations`)).json())
+        .escalations.filter((item) => item.taskId === taskId);
+    const [asked] = await waitFor(async () => {
+      const listed = await listAsked();
+      return listed.length > 0 ? listed : undefined;
+    }, 120_000);
+    const board = (await fetchBoard()).find((item) => item.id === taskId);
+    expect(board?.state).toBe("awaiting-pull-request");
+    if (board?.state !== "awaiting-pull-request") return;
+    const { number, url } = board.pullRequest;
+    expect(asked?.question).toContain("CODEOWNERS");
+    expect(asked?.question).toContain(`#${String(number)} ${url}`);
+    expect(board.artifact).toContain("auto-merge reserved by the server");
+    expect(board.artifact).not.toContain("resumed by");
+    // Several rounds of the watch later, still the one question and still open.
+    await new Promise((done) => setTimeout(done, 2_000));
+    expect((await listAsked()).map((item) => item.id)).toEqual([asked?.id]);
+    const later = (await fetchBoard()).find((item) => item.id === taskId);
+    expect(later?.state).toBe("awaiting-pull-request");
+  }, 180_000);
 });
+
+// A repository whose own process merges its pull requests (the publish.merge "external" policy,
+// ADR 0008 decision 25): the server reserves nothing and merges nothing, and waits for the merge
+// or the close. Conflicts are still the executor's, and a pull request left with no change is
+// closed by the server (decision 27).
+agentSuite(
+  "a repository whose own process merges",
+  () => {
+    const submitTask = async (text: string) => {
+      const response = await ownerFetch(`${baseUrl}/api/requests`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      expect(response.status).toBe(201);
+      return submitRequestResponse.parse(await response.json()).taskId;
+    };
+    const awaitingPullRequest = (taskId: string) =>
+      waitFor(async () => {
+        const found = (await fetchBoard()).find((item) => item.id === taskId);
+        return found?.state === "awaiting-pull-request" ? found : undefined;
+      }, 90_000);
+    const finished = (taskId: string) =>
+      waitFor(async () => {
+        const found = (await fetchBoard()).find((item) => item.id === taskId);
+        return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
+      }, 120_000);
+    const reservations = () =>
+      (github?.requests ?? []).filter((r) =>
+        JSON.stringify(r.body ?? "").includes("enablePullRequestAutoMerge"),
+      );
+
+    it("reserves nothing, merges nothing, and completes the task once the outside process merges", async () => {
+      const taskId = await submitTask("merge-probe external: README を変えて");
+      const waiting = await awaitingPullRequest(taskId);
+      expect(waiting.artifact).toContain("the repository's own process merges it");
+      // Several rounds of the watch on a pull request GitHub would merge: nothing happens.
+      await new Promise((done) => setTimeout(done, 2_000));
+      expect((await fetchBoard()).find((item) => item.id === taskId)?.state).toBe(
+        "awaiting-pull-request",
+      );
+      expect(reservations()).toEqual([]);
+      expect((github?.requests ?? []).filter((r) => r.method === "PUT")).toEqual([]);
+
+      expect(github?.mergePullRequest(waiting.pullRequest.number)).toBe(true);
+      const task = await finished(taskId);
+      expect(task.state).toBe("completed");
+      if (task.state !== "completed") return;
+      expect(task.pullRequest).toEqual({ ...waiting.pullRequest, outcome: "merged" });
+    }, 180_000);
+
+    it("closes the pull request and completes the task when the change is in main already", async () => {
+      const taskId = await submitTask("merge-probe empty: README を変えて");
+      const waiting = await awaitingPullRequest(taskId);
+      const { number, url } = waiting.pullRequest;
+      // main gets the same line's change the executor will take as it is: a conflict first.
+      const config = ["-c", "user.name=main", "-c", "user.email=main@example.invalid"];
+      writeFileSync(join(upstreamDir, "README.md"), "# fixture\nalready in main\n");
+      expect((await git("--work-tree", upstreamDir, "add", "README.md")).code).toBe(0);
+      expect(
+        (await git("--work-tree", upstreamDir, ...config, "commit", "-q", "-m", "main has it"))
+          .code,
+      ).toBe(0);
+
+      const task = await finished(taskId);
+      expect(task.state).toBe("completed");
+      if (task.state !== "completed") return;
+      expect(task.pullRequest).toEqual({ number, url, outcome: "already-in-base" });
+      expect(github?.closedUnmerged(number)).toBe(true);
+      // The executor's last report stays, and the server's note says why it was closed.
+      expect(task.artifact).toContain(`resumed by ${task.claimedBy} on a conflict`);
+      expect(task.artifact).toContain("Nothing of the change is left after merging main.");
+      const note = task.artifact.slice(task.artifact.indexOf("\n---\n"));
+      expect(note).toContain(`#${String(number)}`);
+      expect(note).toContain(url);
+      const closing = (github?.requests ?? []).filter(
+        (r) =>
+          r.method === "PATCH" && r.path === `/repos/${FAKE_REPOSITORY}/pulls/${String(number)}`,
+      );
+      expect(closing.map((r) => r.body)).toEqual([{ state: "closed" }]);
+      expect(reservations()).toEqual([]);
+      expect(serverLog()).toContain(`task ${taskId} completed: pull request already-in-base`);
+    }, 300_000);
+  },
+  false,
+  "external",
+);
 
 // Tasks that completed before ADR 0008 left their pull requests open with nobody to fix them. At
 // start-up the server puts such a task back on its open pull request, held by the agent that

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentOutputTail } from "./agent-output-tail.js";
-import type { ArtifactText } from "./artifact-text.js";
+import { ARTIFACT_TEXT_MAX_LENGTH, type ArtifactText } from "./artifact-text.js";
 import type { AgentId, OrganizationId, TaskId } from "./ids.js";
 import type { RequestText } from "./request-text.js";
 import {
@@ -11,6 +11,7 @@ import {
   openTask,
   reportTask,
   settlePullRequest,
+  withServerNote,
   type Task,
 } from "./task.js";
 
@@ -291,6 +292,37 @@ describe("settlePullRequest", () => {
       ok: false,
       error: { kind: "not-awaiting-pull-request", state },
     });
+  });
+
+  it("keeps the last report and puts the server's note under it (ADR 0008 decision 27)", () => {
+    const settled = settlePullRequest(awaitingByAlice(), "already-in-base", merged, "closed it");
+    expect(settled).toMatchObject({
+      ok: true,
+      value: {
+        artifact: `${artifact}\n\n---\nclosed it`,
+        pullRequest: { ...pullRequest, outcome: "already-in-base" },
+      },
+    });
+  });
+});
+
+describe("withServerNote", () => {
+  it("leaves a short report whole", () => {
+    expect(withServerNote("report" as ArtifactText, "note")).toBe("report\n\n---\nnote");
+  });
+
+  it("cuts the report, never the note, to stay within the artifact's length", () => {
+    const long = "r".repeat(ARTIFACT_TEXT_MAX_LENGTH) as ArtifactText;
+    const noted = withServerNote(long, "note");
+    expect(noted).toHaveLength(ARTIFACT_TEXT_MAX_LENGTH);
+    expect(noted.endsWith("r\n\n---\nnote")).toBe(true);
+  });
+
+  it("keeps at least half the length for the report when the note is long", () => {
+    const long = "r".repeat(ARTIFACT_TEXT_MAX_LENGTH) as ArtifactText;
+    const noted = withServerNote(long, "n".repeat(ARTIFACT_TEXT_MAX_LENGTH));
+    expect(noted).toHaveLength(ARTIFACT_TEXT_MAX_LENGTH);
+    expect(noted.indexOf("\n\n---\n")).toBe(ARTIFACT_TEXT_MAX_LENGTH / 2 - "\n\n---\n".length);
   });
 });
 

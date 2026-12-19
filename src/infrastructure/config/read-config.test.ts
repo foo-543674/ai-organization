@@ -311,6 +311,25 @@ describe("codeRepository.publish", () => {
     });
   });
 
+  describe("merge (ADR 0008 decision 25)", () => {
+    const mergeOf = (overrides: Record<string, unknown>) => {
+      const result = parse(overrides);
+      return result.ok ? result.value.codeRepository?.publish?.merge : result.error.kind;
+    };
+
+    it("has the server reserve auto-merge by default", () => {
+      expect(mergeOf({})).toBe("auto-merge");
+    });
+
+    it.each(["auto-merge", "external"])("takes %s", (merge) => {
+      expect(mergeOf({ merge })).toBe(merge);
+    });
+
+    it.each(["manual", "", "AUTO-MERGE", true, null])("refuses %j", (merge) => {
+      expect(mergeOf({ merge })).toBe("invalid-config");
+    });
+  });
+
   it("refuses an https remote that is not the App's repository", () => {
     expect(parse({}, "https://github.com/other/repo.git").ok).toBe(false);
     expect(parse({}, "https://github.com/example/repo").ok).toBe(true);

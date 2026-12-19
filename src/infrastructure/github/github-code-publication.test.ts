@@ -11,6 +11,7 @@ import type {
   PullRequestTitle,
 } from "../../domain/code-change-text.js";
 import type { AgentId, TaskId } from "../../domain/ids.js";
+import type { MergePolicy } from "../../domain/pull-request-watch.js";
 import { err, ok } from "../../domain/result.js";
 import { readForbiddenContent } from "../code/published-content.js";
 import type { BusinessTermsCheck } from "../config/read-config.js";
@@ -112,6 +113,10 @@ const fakeGitHub = () => {
       state.autoMerged.push(pull.nodeId);
       return Promise.resolve(ok(undefined));
     },
+    // The watch reserves, merges and closes (github-pull-request-reading.ts).
+    pullRequestMergeState: () => Promise.reject(new Error("publication must not read merge state")),
+    mergePullRequest: () => Promise.reject(new Error("publication must not merge")),
+    closePullRequest: () => Promise.reject(new Error("publication must not close")),
     checkRuns: (_token, commit) => {
       state.checkCalls += 1;
       return Promise.resolve(ok(state.runs.get(commit) ?? []));
@@ -159,6 +164,7 @@ const setup = (
   terms = "zorblax\n",
   pushesOverHttps = false,
   termsCheck: "list" | "off" = "list",
+  mergePolicy: MergePolicy = "auto-merge",
 ) => {
   const root = mkdtempSync(join(tmpdir(), "publication-"));
   dirs.push(root);
@@ -206,6 +212,7 @@ const setup = (
         : undefined,
     author: { name: "aiorg[bot]", email: "bot@example.invalid" },
     baseBranch: "main",
+    mergePolicy,
     pushesOverHttps,
     forbiddenContent: readForbiddenContent(businessTerms, ["box-secret-value"]),
     checksWaitMs: 1000,
@@ -253,7 +260,6 @@ const pr = (title: string, body = "") => ({
   title: title as PullRequestTitle,
   body: body as PullRequestBody,
   draft: false,
-  autoMerge: true,
 });
 
 describe("gitHubCodePublication", () => {
@@ -271,6 +277,32 @@ describe("gitHubCodePublication", () => {
       ok: true,
       value: { number: 2, url: "https://example.test/pull/2", title: "Fix", body: "Why" },
     });
+  });
+
+  it("reserves auto-merge by the merge policy, never for a draft or a repository that merges by its own process (ADR 0008 decision 25)", async () => {
+    const opened = async (policy: MergePolicy, draft: boolean) => {
+      const { publication, work, github, edit } = setup(undefined, false, "list", policy);
+      await edit("README.md", "hello\nfixed\n");
+      await publication.commit(work, message("[fix] Fix the readme"), false);
+      await publication.push(work);
+      const result = await publication.openPullRequest(work, { ...pr("Fix"), draft });
+      return { result, reserved: github.state.autoMerged };
+    };
+    const reserved = await opened("auto-merge", false);
+    expect(reserved.result).toMatchObject({ ok: true, value: { autoMerge: { kind: "enabled" } } });
+    expect(reserved.reserved).toHaveLength(1);
+    const external = await opened("external", false);
+    expect(external.result).toMatchObject({
+      ok: true,
+      value: { autoMerge: { kind: "not-reserved", why: "external" } },
+    });
+    expect(external.reserved).toEqual([]);
+    const draft = await opened("auto-merge", true);
+    expect(draft.result).toMatchObject({
+      ok: true,
+      value: { autoMerge: { kind: "not-reserved", why: "draft" } },
+    });
+    expect(draft.reserved).toEqual([]);
   });
 
   it("shows both fields in full at the update limits", async () => {

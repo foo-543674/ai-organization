@@ -345,4 +345,64 @@ export const migrations: readonly string[] = [
      resolved_at INTEGER NOT NULL,
      PRIMARY KEY (organization_id, task_id, thread_id)
    ) STRICT;`,
+  // Merging (ADR 0008 decisions 25-27). What only the owner can give for a pull request to be
+  // merged (a code owner's approval, a required review, the latest base, ...) is a cause put to
+  // the owner only, its reasons in `reasons`; the hand-offs are rebuilt with the wider CHECK, and
+  // events with them, as in the migrations before. A pull request the server closed because its
+  // change was in the base already is `closed`, with why in `pull_request_closed_as`.
+  `ALTER TABLE tasks ADD COLUMN pull_request_closed_as TEXT
+     CHECK (pull_request_closed_as IS NULL
+        OR (pull_request_closed_as = 'already-in-base' AND pull_request_outcome = 'closed'));
+   CREATE TABLE pull_request_handoffs_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     cause TEXT NOT NULL CHECK (cause IN ('checks-failed', 'merge-conflict', 'review-comments',
+                                          'unresolved-threads', 'merge-requirements')),
+     cause_key TEXT NOT NULL,
+     checks TEXT NOT NULL, -- a JSON array of the failing checks' names; [] for other causes
+     comments TEXT NOT NULL DEFAULT '[]', -- a JSON array of the items or threads of the cause
+     reasons TEXT NOT NULL DEFAULT '[]', -- a JSON array of the merge requirements of the cause
+     head TEXT NOT NULL,
+     handed_at INTEGER NOT NULL,
+     run_ended_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     CHECK (cause NOT IN ('unresolved-threads', 'merge-requirements') OR escalation_id IS NOT NULL)
+   ) STRICT;
+   INSERT INTO pull_request_handoffs_next (rowid, id, organization_id, task_id, cause, cause_key,
+                                           checks, comments, head, handed_at, run_ended_at,
+                                           escalation_id)
+     SELECT rowid, id, organization_id, task_id, cause, cause_key, checks, comments, head,
+            handed_at, run_ended_at, escalation_id FROM pull_request_handoffs;
+   CREATE TABLE events_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('unclaimed-task-exists', 'escalation-raised',
+                                        'decision-recorded', 'pull-request-blocked')),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     occurred_at INTEGER NOT NULL,
+     dispatched_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     handoff_id TEXT REFERENCES pull_request_handoffs_next (id),
+     recorded_by_kind TEXT NOT NULL DEFAULT 'unverified'
+       CHECK (recorded_by_kind IN ('owner', 'server', 'agent', 'unverified')),
+     recorded_by_agent TEXT,
+     recorded_by_role TEXT,
+     CHECK ((kind IN ('escalation-raised', 'decision-recorded')) = (escalation_id IS NOT NULL)),
+     CHECK ((kind = 'pull-request-blocked') = (handoff_id IS NOT NULL)),
+     CHECK ((recorded_by_kind = 'agent') = (recorded_by_agent IS NOT NULL)
+        AND (recorded_by_kind = 'agent') = (recorded_by_role IS NOT NULL))
+   ) STRICT;
+   INSERT INTO events_next (rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at,
+                            escalation_id, handoff_id, recorded_by_kind, recorded_by_agent,
+                            recorded_by_role)
+     SELECT rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at, escalation_id,
+            handoff_id, recorded_by_kind, recorded_by_agent, recorded_by_role FROM events;
+   DROP TABLE events;
+   DROP TABLE pull_request_handoffs;
+   ALTER TABLE pull_request_handoffs_next RENAME TO pull_request_handoffs;
+   ALTER TABLE events_next RENAME TO events;
+   CREATE INDEX pull_request_handoffs_by_task
+     ON pull_request_handoffs (organization_id, task_id, handed_at);
+   CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
 ];

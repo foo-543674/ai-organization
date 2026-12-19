@@ -96,12 +96,18 @@ describe("the watch's reading (ADR 0008)", () => {
   it("reads whether a pull request is open, merged, and its head commit", async () => {
     const head = "d".repeat(40);
     const { seen, fetchImpl } = fakeFetch(() =>
-      json({ number: 5, state: "closed", merged: true, head: { ref: "aiorg/t-1", sha: head } }),
+      json({
+        number: 5,
+        state: "closed",
+        merged: true,
+        node_id: "PR_5",
+        head: { ref: "aiorg/t-1", sha: head },
+      }),
     );
     const api = gitHubRepositoryApi(settings, fetchImpl);
     expect(await api.pullRequestState("tok", 5)).toEqual({
       ok: true,
-      value: { state: "closed", merged: true, head, mergeable: null },
+      value: { state: "closed", merged: true, head, mergeable: null, nodeId: "PR_5" },
     });
     expect(seen[0]).toMatchObject({
       method: "GET",
@@ -119,14 +125,110 @@ describe("the watch's reading (ADR 0008)", () => {
     async (raw, read) => {
       const head = "d".repeat(40);
       const { fetchImpl } = fakeFetch(() =>
-        json({ number: 5, state: "open", merged: false, mergeable: raw, head: { sha: head } }),
+        json({
+          number: 5,
+          state: "open",
+          merged: false,
+          mergeable: raw,
+          node_id: "PR_5",
+          head: { sha: head },
+        }),
       );
       expect(await gitHubRepositoryApi(settings, fetchImpl).pullRequestState("tok", 5)).toEqual({
         ok: true,
-        value: { state: "open", merged: false, head, mergeable: read },
+        value: { state: "open", merged: false, head, mergeable: read, nodeId: "PR_5" },
       });
     },
   );
+
+  it("reads the merge state, review decision, pending code owner requests and auto-merge in one query", async () => {
+    const { seen, fetchImpl } = fakeFetch(() =>
+      json({
+        data: {
+          repository: {
+            pullRequest: {
+              isDraft: false,
+              changedFiles: 0,
+              mergeStateStatus: "BLOCKED",
+              reviewDecision: "REVIEW_REQUIRED",
+              autoMergeRequest: { enabledAt: "2026-12-19T00:00:00Z" },
+              reviewRequests: { nodes: [{ asCodeOwner: false }, { asCodeOwner: true }] },
+            },
+          },
+        },
+      }),
+    );
+    expect(await gitHubRepositoryApi(settings, fetchImpl).pullRequestMergeState("tok", 5)).toEqual({
+      ok: true,
+      value: {
+        draft: false,
+        changedFiles: 0,
+        mergeStateStatus: "BLOCKED",
+        reviewDecision: "REVIEW_REQUIRED",
+        codeOwnerRequested: true,
+        autoMergeReserved: true,
+      },
+    });
+    expect(seen[0]).toMatchObject({
+      method: "POST",
+      url: "https://api.example.test/graphql",
+      body: { variables: { owner: "octo", name: "repo", number: 5 } },
+    });
+  });
+
+  it("names the permission when GitHub refuses to answer the merge state", async () => {
+    const { fetchImpl } = fakeFetch(() => json({ message: "Resource not accessible" }, 403));
+    expect(await gitHubRepositoryApi(settings, fetchImpl).pullRequestMergeState("tok", 5)).toEqual({
+      ok: false,
+      error:
+        "reading the pull request's merge state: GitHub refused; the GitHub App may need the Pull requests: read permission",
+    });
+  });
+});
+
+describe("the server's own merging (ADR 0008 decisions 25 and 27)", () => {
+  it("merges with a merge commit only while the head is the one it saw", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ merged: true, sha: "m" }));
+    expect(await gitHubRepositoryApi(settings, fetchImpl).mergePullRequest("tok", 5, "h")).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(seen[0]).toMatchObject({
+      method: "PUT",
+      url: "https://api.example.test/repos/octo/repo/pulls/5/merge",
+      body: { sha: "h", merge_method: "merge" },
+    });
+  });
+
+  it("reports a merge GitHub refused, with its message", async () => {
+    const { fetchImpl } = fakeFetch(() => json({ message: "Head branch was modified" }, 409));
+    expect(await gitHubRepositoryApi(settings, fetchImpl).mergePullRequest("tok", 5, "h")).toEqual({
+      ok: false,
+      error: "merging the pull request: HTTP 409 Head branch was modified",
+    });
+  });
+
+  it("closes a pull request without merging it", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ number: 5, state: "closed" }));
+    expect(await gitHubRepositoryApi(settings, fetchImpl).closePullRequest("tok", 5)).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    expect(seen[0]).toMatchObject({
+      method: "PATCH",
+      url: "https://api.example.test/repos/octo/repo/pulls/5",
+      body: { state: "closed" },
+    });
+  });
+
+  it("names the permission when GitHub refuses to close", async () => {
+    const { fetchImpl } = fakeFetch(() => json({ message: "Resource not accessible" }, 403));
+    expect(await gitHubRepositoryApi(settings, fetchImpl).closePullRequest("tok", 5)).toEqual({
+      ok: false,
+      error:
+        "closing the pull request: GitHub refused; the GitHub App may need the Pull requests: write permission",
+    });
+  });
 
   it("refuses a pull request answer of an unexpected shape", async () => {
     const { fetchImpl } = fakeFetch(() =>
@@ -283,7 +385,7 @@ describe("pull requests", () => {
   it("uses GitHub Enterprise's GraphQL endpoint next to /api/v3", async () => {
     const { seen, fetchImpl } = fakeFetch(() => json({ data: {} }));
     const api = gitHubRepositoryApi({ ...settings, apiUrl: "https://ghe.test/api/v3" }, fetchImpl);
-    expect(await api.enableAutoMerge("tok", { number: 1, url: "u", nodeId: "n" })).toEqual({
+    expect(await api.enableAutoMerge("tok", { nodeId: "n" })).toEqual({
       ok: true,
       value: undefined,
     });

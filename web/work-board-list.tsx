@@ -10,6 +10,14 @@ const RUN_ENDINGS: Readonly<Record<AbandonedTask["runEnding"], string>> = {
   "not-started": "起動できませんでした",
 };
 
+type CompletedTask = Extract<WorkBoardTask, { state: "completed" }>;
+
+const OUTCOMES: Readonly<Record<NonNullable<CompletedTask["pullRequest"]>["outcome"], string>> = {
+  merged: "をマージしました",
+  closed: "は閉じられました",
+  "already-in-base": "は、変更が既に base に入っていたので、本体が閉じました",
+};
+
 const describeAssignee = (task: WorkBoardTask): string => {
   switch (task.state) {
     case "unclaimed":
@@ -21,7 +29,7 @@ const describeAssignee = (task: WorkBoardTask): string => {
     case "completed":
       return task.pullRequest === undefined
         ? `${task.claimedBy} が完了しました`
-        : `${task.claimedBy} が完了しました (PR #${String(task.pullRequest.number)} ${task.pullRequest.outcome === "merged" ? "をマージしました" : "は閉じられました"})`;
+        : `${task.claimedBy} が完了しました (PR #${String(task.pullRequest.number)} ${OUTCOMES[task.pullRequest.outcome]})`;
     case "abandoned":
       return `${task.claimedBy} が${RUN_ENDINGS[task.runEnding]}。この仕事は止まっています (続けるにはもう一度依頼してください)`;
   }
@@ -31,11 +39,12 @@ const CAUSES = {
   "merge-conflict": "base のブランチと衝突していました",
   "review-comments": "一覧の書き手がコメントしていました",
   "unresolved-threads": "一覧に無い書き手の未解決のスレッドがありました",
+  "merge-requirements": "マージが、オーナーにしか出せない承認や条件を待っていました",
 } as const;
 
 const describeBlocker = (blocker: NonNullable<AwaitingTask["blocker"]>): string => {
   const done =
-    blocker.cause === "unresolved-threads"
+    blocker.cause === "unresolved-threads" || blocker.cause === "merge-requirements"
       ? "判断を求めました"
       : blocker.askedOwner
         ? "同じ原因で直せなかったので、判断を求めました"

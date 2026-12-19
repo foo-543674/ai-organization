@@ -43,6 +43,7 @@ interface TaskRow {
   readonly reported_at: number | null;
   readonly reported_artifact: string | null;
   readonly pull_request_outcome: string | null;
+  readonly pull_request_closed_as: string | null;
   readonly pull_request_number: number | null;
   readonly pull_request_url: string | null;
 }
@@ -64,7 +65,24 @@ const RUN_ENDINGS: readonly RunEnding[] = [
   "not-started",
 ];
 
-const OUTCOMES: readonly PullRequestOutcome[] = ["merged", "closed"];
+/**
+ * How an outcome is stored: GitHub's outcome, and for a pull request the server closed because
+ * its change was in the base already, why (ADR 0008 decision 27).
+ */
+const STORED_OUTCOMES: Readonly<
+  Record<PullRequestOutcome, { readonly outcome: string; readonly closedAs: string | null }>
+> = {
+  merged: { outcome: "merged", closedAs: null },
+  closed: { outcome: "closed", closedAs: null },
+  "already-in-base": { outcome: "closed", closedAs: "already-in-base" },
+};
+
+const outcomeOf = (row: TaskRow): PullRequestOutcome | undefined =>
+  (Object.keys(STORED_OUTCOMES) as PullRequestOutcome[]).find(
+    (outcome) =>
+      STORED_OUTCOMES[outcome].outcome === row.pull_request_outcome &&
+      STORED_OUTCOMES[outcome].closedAs === row.pull_request_closed_as,
+  );
 
 const isNullOr = (value: unknown, type: "string" | "number"): boolean =>
   value === null || typeof value === type;
@@ -84,6 +102,7 @@ const isTaskRow = (row: Record<string, unknown>): row is Record<string, unknown>
   isNullOr(row["reported_at"], "number") &&
   isNullOr(row["reported_artifact"], "string") &&
   isNullOr(row["pull_request_outcome"], "string") &&
+  isNullOr(row["pull_request_closed_as"], "string") &&
   isNullOr(row["pull_request_number"], "number") &&
   isNullOr(row["pull_request_url"], "string");
 
@@ -126,7 +145,7 @@ const toTask = (row: TaskRow): Task => {
       artifact: row.artifact as ArtifactText,
     };
     if (row.pull_request_outcome === null) return completed;
-    const outcome = OUTCOMES.find((value) => value === row.pull_request_outcome);
+    const outcome = outcomeOf(row);
     if (outcome === undefined || pullRequest === undefined)
       throw new Error("tasks row has an unexpected pull request outcome");
     return { ...completed, pullRequest: { ...pullRequest, outcome } };
@@ -183,7 +202,8 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
       "AND abandoned_at IS NULL",
   );
   const settle = db.prepare(
-    "UPDATE tasks SET completed_at = ?, artifact = reported_artifact, pull_request_outcome = ? " +
+    "UPDATE tasks SET completed_at = ?, artifact = ?, pull_request_outcome = ?, " +
+      "pull_request_closed_as = ? " +
       "WHERE id = ? AND organization_id = ? AND reported_at IS NOT NULL " +
       "AND completed_at IS NULL AND abandoned_at IS NULL",
   );
@@ -309,25 +329,43 @@ export const sqliteTaskRepository = (db: DatabaseSync): TaskRepository => {
       return Promise.resolve(refusal);
     },
 
-    recordSettlement: (task: CompletedTask): Promise<Result<CompletedTask, SettlementRefused>> => {
+    recordSettlement: (
+      task: CompletedTask,
+      serverNote?: string,
+    ): Promise<Result<CompletedTask, SettlementRefused>> => {
       if (task.pullRequest === undefined)
         throw new Error("a settlement needs the pull request's outcome");
-      const { changes } = settle.run(
-        task.completedAt.getTime(),
-        task.pullRequest.outcome,
-        task.id,
-        task.organizationId,
+      const stored = STORED_OUTCOMES[task.pullRequest.outcome];
+      // The settled artifact is the latest report as stored (a report may have come since the task
+      // was read), with the server's note under it. The read and the write are one IMMEDIATE
+      // transaction, so no report, abandonment or settlement from another process comes between.
+      const pullRequest = task.pullRequest;
+      return Promise.resolve(
+        inTransaction(db, (): Result<CompletedTask, SettlementRefused> => {
+          const current = findTask(task.organizationId, task.id);
+          if (current === undefined) throw new Error("a settled task disappeared from storage");
+          const settled = settlePullRequest(
+            current,
+            pullRequest.outcome,
+            task.completedAt,
+            serverNote,
+          );
+          if (!settled.ok) return settled;
+          const { changes } = settle.run(
+            task.completedAt.getTime(),
+            settled.value.artifact,
+            stored.outcome,
+            stored.closedAs,
+            task.id,
+            task.organizationId,
+          );
+          if (Number(changes) !== 1)
+            throw new Error("a settlement failed to persist, but the rule allows it");
+          const completed = findTask(task.organizationId, task.id);
+          if (completed?.state !== "completed") throw new Error("a settled task did not complete");
+          return ok(completed);
+        }),
       );
-      if (Number(changes) === 1) {
-        const stored = findTask(task.organizationId, task.id);
-        if (stored?.state !== "completed") throw new Error("a settled task did not complete");
-        return Promise.resolve(ok(stored));
-      }
-      const current = findTask(task.organizationId, task.id);
-      if (current === undefined) throw new Error("a settled task disappeared from storage");
-      const refusal = settlePullRequest(current, task.pullRequest.outcome, task.completedAt);
-      if (refusal.ok) throw new Error("a settlement failed to persist, but the rule allows it");
-      return Promise.resolve(refusal);
     },
 
     recordAbandonment: (
