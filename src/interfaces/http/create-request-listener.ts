@@ -36,6 +36,7 @@ import {
   updateTaskPullRequest,
   pushTaskCode,
   readTaskChecks,
+  replyOnTaskPullRequest,
   type PublishRefused,
   type PublishTaskCodeDeps,
 } from "../../application/publish-task-code.js";
@@ -43,6 +44,7 @@ import {
   commitBody,
   pullRequestBody,
   pullRequestUpdateBody,
+  replyBody,
   type PushResponse,
 } from "../../contract/code-publication.js";
 import { parseArtifactText } from "../../domain/artifact-text.js";
@@ -50,6 +52,7 @@ import {
   parseCommitMessage,
   parsePullRequestBody,
   parsePullRequestTitle,
+  parseReplyBody,
 } from "../../domain/code-change-text.js";
 import { parseEscalationId, parseTaskId, type OrganizationId } from "../../domain/ids.js";
 import { ok, unreachable, type Result } from "../../domain/result.js";
@@ -81,7 +84,7 @@ const DECISION_PATH = /^\/api\/escalations\/([^/]+)\/decision$/;
 const CLAIM_PATH = /^\/api\/tasks\/([^/]+)\/claim$/;
 const REPORT_PATH = /^\/api\/tasks\/([^/]+)\/report$/;
 const PUBLISH_PATH =
-  /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request(?:\/(?:update|show))?|checks)$/;
+  /^\/api\/tasks\/([^/]+)\/(commits|push|pull-request(?:\/(?:update|show|replies))?|checks)$/;
 
 const forbidden = (res: ServerResponse): void => {
   sendError(res, 403, "forbidden", "Operation not permitted");
@@ -138,16 +141,17 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
             `${finding.what === "secret" ? "a secret" : "a business term"} in ${finding.where}`,
         )
         .join("; ");
-      // A pull request's title and body are sent again as a whole, so no commit needs replacing.
-      const inPullRequest = refused.findings.every((finding) =>
-        finding.where.startsWith("pull request "),
+      // A pull request's title and body, and a reply, are sent again as a whole, so no commit
+      // needs replacing.
+      const inPullRequest = refused.findings.every(
+        (finding) => finding.where.startsWith("pull request ") || finding.where === "reply body",
       );
       sendError(
         res,
         422,
         refused.kind,
         inPullRequest
-          ? `Refused to publish: ${where}. Remove it there and run the same aiorg pr command again.`
+          ? `Refused to publish: ${where}. Remove it there and run the same aiorg command again.`
           : `Refused to publish: ${where}. Remove it there, then replace the commits not yet pushed with one clean commit (aiorg commit --replace-unpushed) and push again.`,
       );
       return;
@@ -176,6 +180,22 @@ const sendPublishRefusal = (res: ServerResponse, refused: PublishRefused): void 
         409,
         refused.kind,
         `Nothing is pushed yet: the push waits for the owner's approval (escalation ${refused.escalationId}). The server pushes it if the owner approves; open the pull request after that.`,
+      );
+      return;
+    case "reply-target-not-found":
+      sendError(
+        res,
+        404,
+        refused.kind,
+        "No review thread, comment or review with this id was quoted to you for this task; reply only to the ids in your task description",
+      );
+      return;
+    case "resolve-not-applicable":
+      sendError(
+        res,
+        400,
+        refused.kind,
+        "Only a review thread can be resolved; reply without --resolve",
       );
       return;
     case "git-failed":
@@ -479,6 +499,7 @@ export const createAgentListener = (
   const showPullRequest = showTaskPullRequest(deps);
   const updatePullRequest = updateTaskPullRequest(deps);
   const readChecks = readTaskChecks(deps);
+  const reply = replyOnTaskPullRequest(deps);
 
   /** Commit, push, pull request and checks of the caller's task (ADR 0007). */
   const respondToPublish = async (
@@ -555,6 +576,19 @@ export const createAgentListener = (
         return;
       }
       result = await updatePullRequest({ ...caller, title: title.value, body: text.value });
+    } else if (action === "pull-request/replies") {
+      const body = replyBody.safeParse(raw.value);
+      const text = body.success ? parseReplyBody(body.data.body) : undefined;
+      if (!body.success || !text?.ok) {
+        invalid("Body must be { to, body, resolve? } with a non-empty body");
+        return;
+      }
+      result = await reply({
+        ...caller,
+        to: body.data.to,
+        body: text.value,
+        resolve: body.data.resolve,
+      });
     } else if (action === "pull-request") {
       const body = pullRequestBody.safeParse(raw.value);
       const title = body.success ? parsePullRequestTitle(body.data.title) : undefined;

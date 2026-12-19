@@ -27,8 +27,16 @@ const describeAssignee = (task: WorkBoardTask): string => {
   }
 };
 
-const describeBlocker = (blocker: NonNullable<AwaitingTask["blocker"]>): string =>
-  `最後の止まり: ${blocker.askedOwner ? "同じ原因で直せなかったので、判断を求めました" : "遂行役に直しを頼みました"} (そのとき通っていなかった検査: ${blocker.checks.join(", ")})`;
+const describeBlocker = (blocker: NonNullable<AwaitingTask["blocker"]>): string => {
+  const causes = [
+    ...(blocker.checks.length > 0 ? [`通っていなかった検査: ${blocker.checks.join(", ")}`] : []),
+    ...(blocker.reviewThreads > 0
+      ? [`解決されていないレビューのスレッド ${String(blocker.reviewThreads)} 件`]
+      : []),
+    ...(blocker.comments > 0 ? [`新しいコメント ${String(blocker.comments)} 件`] : []),
+  ];
+  return `最後の止まり: ${blocker.askedOwner ? "同じ原因で直せなかったので、判断を求めました" : "遂行役に直しを頼みました"} (そのとき: ${causes.join("、")})`;
+};
 
 const PullRequestLink = ({ number, url }: { readonly number: number; readonly url: string }) => (
   <a href={url} target="_blank" rel="noreferrer">

@@ -370,3 +370,152 @@ describe("checks", () => {
     expect(seen[1]?.headers.get("authorization")).toBeNull();
   });
 });
+
+describe("pull request feedback (ADR 0008 decision 11)", () => {
+  const author = (login: string, bot = false) => ({ __typename: bot ? "Bot" : "User", login });
+  const node = (
+    databaseId: number | null,
+    who: ReturnType<typeof author> | null,
+    body: string,
+  ) => ({
+    databaseId,
+    url: `https://github.test/c/${String(databaseId)}`,
+    body,
+    author: who,
+  });
+
+  it("reads threads, reviews and comments with lower-case logins and bots named as [bot]", async () => {
+    const { seen, fetchImpl } = fakeFetch(() =>
+      json({
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "PRRT_1",
+                    isResolved: false,
+                    path: "a.ts",
+                    line: null,
+                    comments: { nodes: [node(11, author("Reviewer", true), "rename")] },
+                  },
+                ],
+              },
+              reviews: { nodes: [node(21, author("Owner"), "LGTM"), node(null, null, "lost")] },
+              comments: { nodes: [node(31, author("aiorg", true), "replied")] },
+            },
+          },
+        },
+      }),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.pullRequestFeedback("tok", 7, "aiorg[bot]")).toEqual({
+      ok: true,
+      value: {
+        threads: [
+          {
+            id: "PRRT_1",
+            resolved: false,
+            path: "a.ts",
+            comments: [
+              {
+                author: "reviewer[bot]",
+                bySelf: false,
+                url: "https://github.test/c/11",
+                body: "rename",
+              },
+            ],
+          },
+        ],
+        comments: [
+          {
+            id: "review-21",
+            author: "owner",
+            bySelf: false,
+            url: "https://github.test/c/21",
+            body: "LGTM",
+          },
+          {
+            id: "comment-31",
+            author: "aiorg[bot]",
+            bySelf: true,
+            url: "https://github.test/c/31",
+            body: "replied",
+          },
+        ],
+      },
+    });
+    expect(seen[0]?.url).toBe("https://api.example.test/graphql");
+    expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
+    expect(seen[0]?.body).toMatchObject({ variables: { owner: "octo", name: "repo", number: 7 } });
+  });
+
+  it("reports GraphQL errors and a missing pull request", async () => {
+    const refused = gitHubRepositoryApi(
+      settings,
+      fakeFetch(() => json({ errors: [{ message: "Resource not accessible by integration" }] }))
+        .fetchImpl,
+    );
+    expect(await refused.pullRequestFeedback("tok", 7, "a[bot]")).toEqual({
+      ok: false,
+      error: "reading the pull request's feedback: Resource not accessible by integration",
+    });
+    const missing = gitHubRepositoryApi(
+      settings,
+      fakeFetch(() => json({ data: { repository: { pullRequest: null } } })).fetchImpl,
+    );
+    expect(await missing.pullRequestFeedback("tok", 7, "a[bot]")).toEqual({
+      ok: false,
+      error: "reading the pull request's feedback: no such pull request",
+    });
+  });
+
+  it("names the App's bot account from its slug, asking GitHub only once", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ slug: "AIorg-Box" }));
+    const api = gitHubRepositoryApi(settings, fetchImpl, () => 1_800_000_000);
+    expect(await api.appLogin()).toEqual({ ok: true, value: "aiorg-box[bot]" });
+    expect(await api.appLogin()).toEqual({ ok: true, value: "aiorg-box[bot]" });
+    expect(seen.map((request) => request.url)).toEqual(["https://api.example.test/app"]);
+    const jwt = seen[0]?.headers.get("authorization")?.slice("Bearer ".length) ?? "";
+    const [header = "", payload = "", signature = ""] = jwt.split(".");
+    expect(
+      verify(
+        "sha256",
+        Buffer.from(`${header}.${payload}`),
+        publicKey,
+        Buffer.from(signature, "base64url"),
+      ),
+    ).toBe(true);
+  });
+
+  it("replies in a thread, resolves it and comments on the conversation", async () => {
+    const { seen, fetchImpl } = fakeFetch((request) => {
+      const query = JSON.stringify(request.body);
+      if (request.url.endsWith("/issues/7/comments"))
+        return json({ html_url: "https://github.test/c/3" }, 201);
+      if (query.includes("addPullRequestReviewThreadReply"))
+        return json({
+          data: {
+            addPullRequestReviewThreadReply: { comment: { url: "https://github.test/c/2" } },
+          },
+        });
+      return json({ data: { resolveReviewThread: { thread: { isResolved: true } } } });
+    });
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.replyToReviewThread("tok", "PRRT_1", "Done.")).toEqual({
+      ok: true,
+      value: "https://github.test/c/2",
+    });
+    expect(await api.resolveReviewThread("tok", "PRRT_1")).toEqual({ ok: true, value: undefined });
+    expect(await api.commentOnPullRequest("tok", 7, "Thanks.")).toEqual({
+      ok: true,
+      value: "https://github.test/c/3",
+    });
+    expect(seen.map((request) => request.body)).toEqual([
+      expect.objectContaining({ variables: { thread: "PRRT_1", body: "Done." } }),
+      expect.objectContaining({ variables: { thread: "PRRT_1" } }),
+      { body: "Thanks." },
+    ]);
+    expect(seen[2]?.url).toBe("https://api.example.test/repos/octo/repo/issues/7/comments");
+  });
+});

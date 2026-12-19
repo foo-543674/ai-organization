@@ -12,7 +12,7 @@ import {
   upstreamDir,
   waitFor,
 } from "./agent-loop.js";
-import { FAKE_REPOSITORY, FAKE_TOKEN } from "./fake-github.js";
+import { FAKE_REPOSITORY, FAKE_TOKEN, STRANGER_TEXT } from "./fake-github.js";
 
 // The executor publishes its task's changes through the server (ADR 0007): the server commits as
 // the run's user, checks the content, pushes the task's branch, opens the pull request and reads
@@ -142,6 +142,44 @@ agentSuite("publishing a task's code", () => {
     const pullPath = `/repos/${FAKE_REPOSITORY}/pulls/${String(number)}`;
     expect(requests.some((r) => r.method === "GET" && r.path === pullPath)).toBe(true);
     expect(requests.some((r) => r.path === "/graphql")).toBe(true);
+  }, 180_000);
+
+  it("hands only the listed authors' feedback to the executor, which replies and resolves (ADR 0008)", async () => {
+    const response = await ownerFetch(`${baseUrl}/api/requests`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "comment-probe: README を変えて" }),
+    });
+    expect(response.status).toBe(201);
+    const { taskId } = submitRequestResponse.parse(await response.json());
+    // Opened with feedback seeded → the watch hands the listed reviewer's thread and the listed
+    // owner's comment to the same agent → it fixes, replies, resolves the thread → auto-merge.
+    const task = await waitFor(async () => {
+      const found = (await fetchBoard()).find((item) => item.id === taskId);
+      return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
+    }, 120_000);
+    expect(task.state).toBe("completed");
+    if (task.state !== "completed") return;
+    expect(task.pullRequest?.outcome).toBe("merged");
+    expect(task.artifact).toContain(`resumed by ${task.claimedBy}`);
+    expect(task.artifact).toMatch(/thread PRRT_seed\d+ comment comment-\d+/);
+    expect(task.artifact).toMatch(/replied \S+ and resolved the thread/);
+    expect(task.artifact).toContain("resolve-not-applicable");
+    expect(task.artifact).not.toContain("stranger-text-reached-the-executor");
+    expect(task.artifact).not.toContain("resolving-a-comment-was-not-refused");
+    expect(task.artifact).not.toContain(STRANGER_TEXT);
+
+    const requests = github?.requests ?? [];
+    const graphql = requests
+      .filter((r) => r.path === "/graphql")
+      .map((r) => JSON.stringify(r.body));
+    expect(graphql.some((query) => query.includes("addPullRequestReviewThreadReply"))).toBe(true);
+    expect(graphql.some((query) => query.includes("resolveReviewThread"))).toBe(true);
+    const commented = requests.filter(
+      (r) => r.method === "POST" && /\/issues\/\d+\/comments$/.test(r.path),
+    );
+    expect(commented).toHaveLength(1);
+    expect(JSON.stringify(commented[0]?.body)).toContain("Thanks for the review.");
   }, 180_000);
 });
 

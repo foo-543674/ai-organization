@@ -212,4 +212,9 @@ export const migrations: readonly string[] = [
    DROP TABLE events;
    ALTER TABLE events_next RENAME TO events;
    CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;`,
+  // The listed authors' feedback a hand-off carries (ADR 0008 decision 11), as JSON arrays: the
+  // unresolved review threads and the new comments, quoted as handed. `cause` keeps its one value:
+  // the table is referenced by events, so it is not rebuilt for a column nobody reads any more.
+  `ALTER TABLE pull_request_handoffs ADD COLUMN threads TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE pull_request_handoffs ADD COLUMN comments TEXT NOT NULL DEFAULT '[]';`,
 ];

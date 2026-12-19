@@ -8,6 +8,7 @@ import type {
   CommitMessage,
   PullRequestBody,
   PullRequestTitle,
+  ReplyBody,
 } from "../domain/code-change-text.js";
 import { raiseEscalation } from "../domain/escalation.js";
 import { parseEscalationQuestion } from "../domain/escalation-question.js";
@@ -30,9 +31,12 @@ import type {
   PullRequestShown,
   PullRequestUpdate,
   PullRequestUpdated,
+  ReplyPosted,
+  ReplyTarget,
   TaskWork,
   WorkflowFinding,
 } from "./code-publication.js";
+import type { PullRequestHandoffRepository } from "./pull-request-handoff-repository.js";
 import type { EscalationIdIssuer, EscalationRepository } from "./escalation-repository.js";
 import type { EventIdIssuer } from "./event-log.js";
 import type { OwnerWording } from "./owner-wording.js";
@@ -50,6 +54,8 @@ export interface PublishTaskCodeDeps {
   readonly clock: Clock;
   /** The language of the questions the server writes to the owner itself (ADR 0008). */
   readonly ownerWording: OwnerWording;
+  /** What the watch handed the executor: replies go only to that feedback (ADR 0008). */
+  readonly handoffs: PullRequestHandoffRepository;
 }
 
 interface Caller {
@@ -71,7 +77,11 @@ export type PublishRefused =
       readonly reason: string;
     }
   /** Nothing is pushed yet, and the task's push waits for the owner's approval. */
-  | { readonly kind: "push-awaits-approval"; readonly escalationId: EscalationId };
+  | { readonly kind: "push-awaits-approval"; readonly escalationId: EscalationId }
+  /** The reply names no thread or comment the watch handed the executor on this task. */
+  | { readonly kind: "reply-target-not-found" }
+  /** Only a review thread can be resolved; a comment or review is answered without it. */
+  | { readonly kind: "resolve-not-applicable" };
 
 /** What a push of the task's branch did. */
 export type PushDone =
@@ -327,3 +337,33 @@ export const readTaskChecks =
     input: Caller & { readonly stop?: AbortSignal },
   ): Promise<Result<ChecksReport, PublishRefused>> =>
     asWorker(deps)(input, (work) => deps.publication.readChecks(work, input.stop));
+
+/**
+ * Replies on the task's pull request to feedback the watch handed the executor: a review thread
+ * by its id (resolving it if asked; the owner's decision, 2026-12-18), or a comment or review by
+ * its id. Anything else is refused, so the executor cannot write under other people's threads.
+ */
+export const replyOnTaskPullRequest =
+  (deps: PublishTaskCodeDeps) =>
+  (
+    input: Caller & { readonly to: string; readonly body: ReplyBody; readonly resolve: boolean },
+  ): Promise<Result<ReplyPosted, PublishRefused>> =>
+    asWorker(deps)(input, async (work): Promise<Result<ReplyPosted, PublishRefused>> => {
+      const task = await deps.tasks.find(input.organizationId, input.taskId);
+      if (task?.state !== "awaiting-pull-request") return err({ kind: "reply-target-not-found" });
+      const handed = await deps.handoffs.listOf(input.organizationId, input.taskId);
+      const toExecutor = handed.filter((handoff) => handoff.escalationId === undefined);
+      const thread = toExecutor.some((handoff) =>
+        handoff.blocker.threads.some((item) => item.id === input.to),
+      );
+      const comment = toExecutor
+        .flatMap((handoff) => handoff.blocker.comments)
+        .find((item) => item.id === input.to);
+      let target: ReplyTarget;
+      if (thread) target = { kind: "thread", threadId: input.to, resolve: input.resolve };
+      else if (comment !== undefined) {
+        if (input.resolve) return err({ kind: "resolve-not-applicable" });
+        target = { kind: "comment", url: comment.url };
+      } else return err({ kind: "reply-target-not-found" });
+      return deps.publication.reply(work, task.pullRequest.number, target, input.body);
+    });

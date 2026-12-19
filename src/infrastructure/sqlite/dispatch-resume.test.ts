@@ -67,6 +67,7 @@ const setup = async () => {
       updatePullRequest: notConfigured,
       readPullRequest: notConfigured,
       readChecks: notConfigured,
+      reply: notConfigured,
     },
   };
   const launched: AgentAssignment[] = [];

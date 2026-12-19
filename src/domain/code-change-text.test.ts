@@ -3,9 +3,11 @@ import {
   COMMIT_MESSAGE_MAX_LENGTH,
   PULL_REQUEST_BODY_MAX_LENGTH,
   PULL_REQUEST_TITLE_MAX_LENGTH,
+  REPLY_BODY_MAX_LENGTH,
   parseCommitMessage,
   parsePullRequestBody,
   parsePullRequestTitle,
+  parseReplyBody,
 } from "./code-change-text.js";
 
 const refused = (field: string, reason: string) => ({
@@ -65,5 +67,23 @@ describe("parsePullRequestBody", () => {
     expect(parsePullRequestBody("b".repeat(PULL_REQUEST_BODY_MAX_LENGTH + 1))).toEqual(
       refused("pull-request-body", "too-long"),
     );
+  });
+});
+
+describe("parseReplyBody", () => {
+  it("accepts a reply of one character and of the maximum length", () => {
+    expect(parseReplyBody("ok")).toEqual({ ok: true, value: "ok" });
+    expect(parseReplyBody("r".repeat(REPLY_BODY_MAX_LENGTH)).ok).toBe(true);
+  });
+
+  it("refuses an empty reply: there is nothing to answer with", () => {
+    expect(parseReplyBody(" \n ")).toEqual(refused("reply-body", "empty"));
+  });
+
+  it("refuses a reply one character over the maximum and one with control characters", () => {
+    expect(parseReplyBody("r".repeat(REPLY_BODY_MAX_LENGTH + 1))).toEqual(
+      refused("reply-body", "too-long"),
+    );
+    expect(parseReplyBody("a\u0000b")).toEqual(refused("reply-body", "control-characters"));
   });
 });

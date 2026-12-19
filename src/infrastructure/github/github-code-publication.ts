@@ -258,6 +258,29 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
       return ok({ number: updated.value.number, url: updated.value.url });
     },
 
+    reply: async (_work, pullRequestNumber, target, body) => {
+      const content = await forbidden();
+      if (!content.ok) return content;
+      const findings = findInText(body, "reply body", content.value);
+      if (findings.length > 0) return err({ kind: "content-refused", findings });
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      if (target.kind === "comment") {
+        // A comment or review has no thread to answer in: the reply links what it answers.
+        const posted = await options.github.commentOnPullRequest(
+          token.value,
+          pullRequestNumber,
+          `> ${target.url}\n\n${body}`,
+        );
+        return posted.ok ? ok({ url: posted.value, resolved: false }) : githubFailed(posted.error);
+      }
+      const posted = await options.github.replyToReviewThread(token.value, target.threadId, body);
+      if (!posted.ok) return githubFailed(posted.error);
+      if (!target.resolve) return ok({ url: posted.value, resolved: false });
+      const resolved = await options.github.resolveReviewThread(token.value, target.threadId);
+      return resolved.ok ? ok({ url: posted.value, resolved: true }) : githubFailed(resolved.error);
+    },
+
     readPullRequest: async (work) => {
       const token = await options.github.issueToken();
       if (!token.ok) return githubFailed(token.error);

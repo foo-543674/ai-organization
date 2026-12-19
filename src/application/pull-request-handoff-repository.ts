@@ -33,7 +33,15 @@ export interface PullRequestHandoffRepository {
     id: PullRequestHandoffId,
   ): Promise<PullRequestHandoff | undefined>;
   latestOf(organizationId: OrganizationId, taskId: TaskId): Promise<PullRequestHandoff | undefined>;
-  /** Hand-offs (not escalations) of the task with the cause, handed after `since` (all without). */
+  /** Every hand-off of the task, oldest first. */
+  listOf(organizationId: OrganizationId, taskId: TaskId): Promise<readonly PullRequestHandoff[]>;
+  /** The ids of the comments any hand-off of the task carried (ADR 0008 decision 11). */
+  handedComments(organizationId: OrganizationId, taskId: TaskId): Promise<ReadonlySet<string>>;
+  /**
+   * Hand-offs (not escalations) of the task with the cause, handed after `since` (all without).
+   * A hand-off that carried new comments is not counted: the executor had something new to do
+   * (ADR 0008 decision 13).
+   */
   countHandedOff(
     organizationId: OrganizationId,
     taskId: TaskId,

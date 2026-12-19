@@ -396,6 +396,34 @@ describe("aiorg publishing commands (ADR 0007)", () => {
       "  the body is cut: 4 more characters are not shown. aiorg pr --update replaces the whole text, so it would drop them: do not update the pull request; escalate instead.",
     );
   });
+  it.each([
+    [["--body", "Renamed it."], "Renamed it.", true, " and resolved the thread"],
+    [["--body-file", "reply.md"], "contents of reply.md", false, ""],
+  ])("posts reply %j to the thread or comment it names", async (source, body, resolve, tail) => {
+    const url = "https://example.test/pull/3#r9";
+    const h = harness(
+      () => json(201, { url, resolved: resolve }),
+      ["reply", "--to", "PRRT_1", ...source, ...(resolve ? ["--resolve"] : [])],
+    );
+    expect(await runCli(h.deps)).toBe(EXIT_OK);
+    expect(h.sent).toEqual([
+      { url: "/api/tasks/t-1/pull-request/replies", body: { to: "PRRT_1", body, resolve } },
+    ]);
+    expect(h.out).toEqual([`replied ${url}${tail}`]);
+  });
+  it.each([
+    [["reply", "--body", "x"]],
+    [["reply", "--to", "PRRT_1"]],
+    [["reply", "--to", "", "--body", "x"]],
+    [["reply", "--to", "PRRT_1", "--body", "x", "--body-file", "f"]],
+    [["reply", "--to", "PRRT_1", "--body", "x", "--draft"]],
+    [["checks", "--resolve"]],
+    [["claim", "--to", "PRRT_1"]],
+  ])("refuses the malformed reply call %j without calling the server", async (argv) => {
+    const h = harness(() => json(201, {}), argv);
+    expect(await runCli(h.deps)).toBe(EXIT_USAGE);
+    expect(h.sent).toEqual([]);
+  });
   it("refuses an unexpected pr --show response", async () => {
     const h = harness(() => json(200, { number: 3, url: "u" }), ["pr", "--show"]);
     expect(await runCli(h.deps)).toBe(EXIT_REFUSED);

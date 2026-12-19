@@ -2,6 +2,7 @@ import type {
   CommitMessage,
   PullRequestBody,
   PullRequestTitle,
+  ReplyBody,
 } from "../domain/code-change-text.js";
 import type { AgentId, TaskId } from "../domain/ids.js";
 import type { Result } from "../domain/result.js";
@@ -94,6 +95,19 @@ export interface PullRequestShown extends PullRequestUpdated {
   readonly bodyCut?: number;
 }
 
+/**
+ * What the executor answers on its pull request (ADR 0008 decision 11): a review thread, which it
+ * may resolve with the reply, or a comment or review, answered in the conversation with a link.
+ */
+export type ReplyTarget =
+  | { readonly kind: "thread"; readonly threadId: string; readonly resolve: boolean }
+  | { readonly kind: "comment"; readonly url: string };
+
+export interface ReplyPosted {
+  readonly url: string;
+  readonly resolved: boolean;
+}
+
 export interface PullRequestOpened extends PullRequestUpdated {
   /** False when a pull request for the task's branch was already open. */
   readonly created: boolean;
@@ -163,6 +177,16 @@ export interface CodePublication {
     work: TaskWork,
     update: PullRequestUpdate,
   ): Promise<Result<PullRequestUpdated, PublicationRefused>>;
+  /**
+   * Posts the executor's reply on the task's pull request after checking it for business terms
+   * and secrets, like a pull request's body.
+   */
+  reply(
+    work: TaskWork,
+    pullRequestNumber: number,
+    target: ReplyTarget,
+    body: ReplyBody,
+  ): Promise<Result<ReplyPosted, PublicationRefused>>;
   /** Stops waiting (and answers with what it has) once `stop` is aborted (the caller left). */
   readChecks(work: TaskWork, stop?: AbortSignal): Promise<Result<ChecksReport, PublicationRefused>>;
 }

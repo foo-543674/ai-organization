@@ -1,6 +1,7 @@
 import type { Clock } from "../domain/clock.js";
 import { parseEscalationQuestion } from "../domain/escalation-question.js";
 import type { OrganizationId } from "../domain/ids.js";
+import { selectListedFeedback } from "../domain/pull-request-feedback.js";
 import {
   asksOwner,
   causeKeyOf,
@@ -37,6 +38,8 @@ export interface WatchPullRequestsDeps {
   readonly escalationIds: EscalationIdIssuer;
   readonly clock: Clock;
   readonly ownerWording: OwnerWording;
+  /** Lower-case GitHub logins whose feedback is handed to the executor (ADR 0008 decision 11). */
+  readonly commentAuthors: ReadonlySet<string>;
   readonly reportSettled: (task: CompletedTask) => void;
   readonly reportHandedOff: (handoff: PullRequestHandoff) => void;
   readonly reportEscalated: (handoff: PullRequestHandoff) => void;
@@ -61,24 +64,28 @@ export const fixAttemptsQuestion = (
   const rest = blocker.checks.length - shown.length;
   const times = String(PULL_REQUEST_FIX_ATTEMPTS_MAX);
   const number = String(task.pullRequest.number);
+  // Thread links come from GitHub; only the link of each thread's first quoted comment is shown.
+  const threads = blocker.threads
+    .slice(0, CHECK_NAMES_SHOWN_MAX)
+    .map((thread) => `- ${(thread.comments[0]?.url ?? thread.id).replace(/\p{Cc}+/gu, " ")}`);
+  const checksLines = (heading: string, more: string): string[] =>
+    blocker.checks.length === 0 ? [] : [heading, ...shown, ...(rest > 0 ? [more] : [])];
   const lines =
     wording === "ja"
       ? [
           `遂行役が、Task の PR を同じ原因で ${times} 回直せませんでした。どう進めるかを決めてください。`,
           `Task: ${task.id}`,
           `PR: #${number} ${task.pullRequest.url}`,
-          "通っていない検査 (check run の名前):",
-          ...shown,
-          ...(rest > 0 ? [`- ほか ${String(rest)} 件`] : []),
+          ...checksLines("通っていない検査 (check run の名前):", `- ほか ${String(rest)} 件`),
+          ...(threads.length === 0 ? [] : ["解決されていないレビューのスレッド:", ...threads]),
           "答えると、同じ遂行役が答えに従って続けます (ADR 0008)。PR を閉じれば、Task はそこで終わります。",
         ]
       : [
           `The executor could not fix the task's pull request for the same cause ${times} times. Please decide how to go on.`,
           `Task: ${task.id}`,
           `Pull request: #${number} ${task.pullRequest.url}`,
-          "Checks that do not pass (check run names):",
-          ...shown,
-          ...(rest > 0 ? [`- ${String(rest)} more`] : []),
+          ...checksLines("Checks that do not pass (check run names):", `- ${String(rest)} more`),
+          ...(threads.length === 0 ? [] : ["Review threads not resolved:", ...threads]),
           "When you answer, the same executor goes on with your answer (ADR 0008). Closing the pull request ends the task.",
         ];
   return lines.join("\n");
@@ -127,7 +134,7 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
       head,
       handedAt: now,
     };
-    if (!asksOwner(handedBack)) {
+    if (!asksOwner(blocker, handedBack)) {
       const handed = await deps.handoffs.recordHandOff(handoff, {
         id: deps.eventIds.issue(),
         recordedBy: { kind: "server" },
@@ -179,8 +186,18 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
       (escalation) => escalation.taskId === task.id,
     );
     const last = await deps.handoffs.latestOf(task.organizationId, task.id);
+    const observation = observed.value;
+    const listed =
+      observation.state === "open" && observation.feedback !== undefined
+        ? selectListedFeedback(
+            observation.feedback,
+            deps.commentAuthors,
+            await deps.handoffs.handedComments(task.organizationId, task.id),
+          )
+        : undefined;
     const step = decideWatchStep({
-      observation: observed.value,
+      observation,
+      ...(listed === undefined ? {} : { listed }),
       last:
         last === undefined
           ? undefined

@@ -58,6 +58,17 @@ export const pullRequestShowResponse = z.object({
   bodyCut: z.int().optional(),
 });
 
+/** A reply to feedback the server quoted to the executor (ADR 0008 decision 11). */
+export const replyBody = z.object({
+  /** The thread's id, or the comment's or review's id, as the server quoted it. */
+  to: z.string().min(1).max(200),
+  body: z.string(),
+  /** Resolve the review thread with the reply. */
+  resolve: z.boolean().default(false),
+});
+export const replyResponse = z.object({ url: z.string(), resolved: z.boolean() });
+export type ReplyResponse = z.infer<typeof replyResponse>;
+
 export const checksResponse = z.object({
   commit: z.string(),
   state: z.enum(["pending", "success", "failure"]),

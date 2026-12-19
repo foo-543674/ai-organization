@@ -1,5 +1,6 @@
 import { sign } from "node:crypto";
 import { z } from "zod";
+import type { PullRequestFeedback } from "../../domain/pull-request-feedback.js";
 import { err, ok, type Result } from "../../domain/result.js";
 
 /** The Organization's GitHub App and the one repository its tokens are issued for (ADR 0007). */
@@ -138,7 +139,39 @@ export interface GitHubRepositoryApi {
   checkRuns(token: string, commit: string): Promise<Result<readonly CheckRun[], string>>;
   /** The last `maxChars` characters of an Actions job's log. */
   jobLogTail(token: string, jobId: number, maxChars: number): Promise<Result<string, string>>;
+  /**
+   * The login of the App's bot account (`<slug>[bot]`, lower case), which writes the executor's
+   * replies. Asked once and remembered.
+   */
+  appLogin(): Promise<Result<string, string>>;
+  /**
+   * The review threads, review bodies and comments of a pull request (ADR 0008 decision 11), at
+   * most FEEDBACK_PAGE of each (the newest), with authors as lower-case logins. `self` marks
+   * what the App's bot wrote.
+   */
+  pullRequestFeedback(
+    token: string,
+    number: number,
+    self: string,
+  ): Promise<Result<PullRequestFeedback, string>>;
+  /** Replies in a review thread; answers the reply's URL. */
+  replyToReviewThread(
+    token: string,
+    threadId: string,
+    body: string,
+  ): Promise<Result<string, string>>;
+  resolveReviewThread(token: string, threadId: string): Promise<Result<void, string>>;
+  /** Comments on a pull request's conversation; answers the comment's URL. */
+  commentOnPullRequest(
+    token: string,
+    number: number,
+    body: string,
+  ): Promise<Result<string, string>>;
 }
+
+/** How many threads, comments in a thread, reviews and comments one reading of feedback gets. */
+export const FEEDBACK_PAGE = 100;
+export const FEEDBACK_THREAD_COMMENTS = 50;
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const MESSAGE_MAX = 300;
@@ -204,6 +237,67 @@ const checkRunsShape = z.object({
   ),
 });
 const errorShape = z.object({ message: z.string() });
+
+/** A GraphQL answer: data, or errors (GitHub answers 200 with errors for a refused query). */
+const graphqlShape = <T extends z.ZodType>(data: T) =>
+  z.object({ data: data.nullable().optional(), errors: z.array(errorShape).optional() });
+
+const authorShape = z.object({ __typename: z.string(), login: z.string() }).nullable();
+const feedbackCommentShape = z.object({
+  databaseId: z.int().nullable(),
+  url: z.string(),
+  body: z.string(),
+  author: authorShape,
+});
+const feedbackShape = z.object({
+  repository: z
+    .object({
+      pullRequest: z
+        .object({
+          reviewThreads: z.object({
+            nodes: z.array(
+              z.object({
+                id: z.string(),
+                isResolved: z.boolean(),
+                path: z.string().nullable().optional(),
+                line: z.int().nullable().optional(),
+                comments: z.object({ nodes: z.array(feedbackCommentShape) }),
+              }),
+            ),
+          }),
+          reviews: z.object({ nodes: z.array(feedbackCommentShape) }),
+          comments: z.object({ nodes: z.array(feedbackCommentShape) }),
+        })
+        .nullable(),
+    })
+    .nullable(),
+});
+
+/**
+ * A login as the server compares it. GraphQL names an App's bot account without the `[bot]` the
+ * REST API and the web show, so it is added back for bots (NOTE: unverified against github.com;
+ * see ADR 0008 "引き受けること").
+ */
+const loginOf = (author: z.infer<typeof authorShape>): string | undefined => {
+  if (author === null) return undefined;
+  const login = author.login.toLowerCase();
+  return author.__typename === "Bot" && !login.endsWith("[bot]") ? `${login}[bot]` : login;
+};
+
+const FEEDBACK_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(last: ${String(FEEDBACK_PAGE)}) {
+        nodes {
+          id isResolved path line
+          comments(last: ${String(FEEDBACK_THREAD_COMMENTS)}) { nodes { databaseId url body author { __typename login } } }
+        }
+      }
+      reviews(last: ${String(FEEDBACK_PAGE)}) { nodes { databaseId url body author { __typename login } } }
+      comments(last: ${String(FEEDBACK_PAGE)}) { nodes { databaseId url body author { __typename login } } }
+    }
+  }
+}`;
 
 /** GitHub's error message in a failed answer's body, or "" when there is none. */
 const errorMessageOf = (text: string): string => {
@@ -289,18 +383,46 @@ export const gitHubRepositoryApi = (
 
   const bearer = (token: string) => `Bearer ${token}`;
 
-  /** Issues an installation token for the configured repository only, with these permissions. */
-  const issue = async (
-    permissions: Readonly<Record<string, "read" | "write">>,
-  ): Promise<Result<string, string>> => {
-    let jwt: string;
+  /** Sends one GraphQL request and answers its data, or its first error. */
+  const graphql = async <T>(
+    what: string,
+    data: z.ZodType<T>,
+    token: string,
+    query: string,
+    variables: Readonly<Record<string, unknown>>,
+  ): Promise<Result<T, string>> => {
+    const answered = await json(what, graphqlShape(data), graphqlUrl(settings.apiUrl), {
+      method: "POST",
+      authorization: bearer(token),
+      body: { query, variables },
+    });
+    if (!answered.ok) return answered;
+    const [first] = answered.value.errors ?? [];
+    if (first !== undefined) return err(`${what}: ${first.message.slice(0, MESSAGE_MAX)}`);
+    const value = answered.value.data;
+    return value === undefined || value === null
+      ? err(`${what}: the answer has no data`)
+      : ok(value);
+  };
+
+  const signJwt = async (): Promise<Result<string, string>> => {
     try {
-      jwt = appJwt(settings.appId, await settings.privateKey(), nowSeconds());
+      return ok(appJwt(settings.appId, await settings.privateKey(), nowSeconds()));
     } catch (cause) {
       return err(
         `cannot sign as the GitHub App: ${cause instanceof Error ? cause.message : String(cause)}`,
       );
     }
+  };
+  let appLogin: string | undefined;
+
+  /** Issues an installation token for the configured repository only, with these permissions. */
+  const issue = async (
+    permissions: Readonly<Record<string, "read" | "write">>,
+  ): Promise<Result<string, string>> => {
+    const signed = await signJwt();
+    if (!signed.ok) return signed;
+    const jwt = signed.value;
     let installationId = settings.installationId;
     if (installationId === undefined) {
       const found = await json(
@@ -488,6 +610,97 @@ export const gitHubRepositoryApi = (
       const tail = await streamTail(response, maxChars * 4).catch(() => undefined);
       if (tail === undefined) return err(`${what}: the log could not be read`);
       return ok(tail.toString("utf8").slice(-maxChars));
+    },
+
+    appLogin: async () => {
+      if (appLogin !== undefined) return ok(appLogin);
+      const jwt = await signJwt();
+      if (!jwt.ok) return jwt;
+      const read = await json(
+        "reading the App",
+        z.object({ slug: z.string().min(1) }),
+        `${settings.apiUrl}/app`,
+        { method: "GET", authorization: bearer(jwt.value) },
+      );
+      if (!read.ok) return read;
+      appLogin = `${read.value.slug.toLowerCase()}[bot]`;
+      return ok(appLogin);
+    },
+
+    pullRequestFeedback: async (token, number, self) => {
+      const read = await graphql(
+        "reading the pull request's feedback",
+        feedbackShape,
+        token,
+        FEEDBACK_QUERY,
+        {
+          owner: settings.owner,
+          name: settings.repository,
+          number,
+        },
+      );
+      if (!read.ok) return read;
+      const pull = read.value.repository?.pullRequest;
+      if (pull === undefined || pull === null)
+        return err("reading the pull request's feedback: no such pull request");
+      const written = (raw: z.infer<typeof feedbackCommentShape>) => {
+        const author = loginOf(raw.author);
+        return { author, bySelf: author === self, url: raw.url, body: raw.body };
+      };
+      // A comment without a database id cannot be told from another: it is left out.
+      const withId = (prefix: string) => (raw: z.infer<typeof feedbackCommentShape>) =>
+        raw.databaseId === null
+          ? []
+          : [{ id: `${prefix}-${String(raw.databaseId)}`, ...written(raw) }];
+      return ok({
+        threads: pull.reviewThreads.nodes.map((thread) => ({
+          id: thread.id,
+          resolved: thread.isResolved,
+          ...(thread.path === undefined || thread.path === null ? {} : { path: thread.path }),
+          ...(thread.line === undefined || thread.line === null ? {} : { line: thread.line }),
+          comments: thread.comments.nodes.map(written),
+        })),
+        comments: [
+          ...pull.reviews.nodes.flatMap(withId("review")),
+          ...pull.comments.nodes.flatMap(withId("comment")),
+        ],
+      });
+    },
+
+    replyToReviewThread: async (token, threadId, body) => {
+      const replied = await graphql(
+        "replying in the review thread",
+        z.object({
+          addPullRequestReviewThreadReply: z.object({ comment: z.object({ url: z.string() }) }),
+        }),
+        token,
+        "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { url } } }",
+        { thread: threadId, body },
+      );
+      return replied.ok ? ok(replied.value.addPullRequestReviewThreadReply.comment.url) : replied;
+    },
+
+    resolveReviewThread: async (token, threadId) => {
+      const resolved = await graphql(
+        "resolving the review thread",
+        z.object({
+          resolveReviewThread: z.object({ thread: z.object({ isResolved: z.boolean() }) }),
+        }),
+        token,
+        "mutation($thread: ID!) { resolveReviewThread(input: {threadId: $thread}) { thread { isResolved } } }",
+        { thread: threadId },
+      );
+      return resolved.ok ? ok(undefined) : resolved;
+    },
+
+    commentOnPullRequest: async (token, number, body) => {
+      const created = await json(
+        "commenting on the pull request",
+        z.object({ html_url: z.string() }),
+        `${settings.apiUrl}${repoPath}/issues/${String(number)}/comments`,
+        { method: "POST", authorization: bearer(token), body: { body } },
+      );
+      return created.ok ? ok(created.value.html_url) : created;
     },
   };
 };

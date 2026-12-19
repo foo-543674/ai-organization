@@ -63,6 +63,15 @@ const identityText = z
   // eslint-disable-next-line no-control-regex -- refusing control characters is the point
   .regex(/^[^\u0000-\u001f\u007f<>]+$/);
 
+/** How many comment authors the config may list. */
+const COMMENT_AUTHORS_MAX = 50;
+
+/** A GitHub login: a user's, or an App's bot account written `<name>[bot]` (case is ignored). */
+const gitHubLogin = z
+  .string()
+  .regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/, "must be a GitHub login")
+  .transform((login) => login.toLowerCase());
+
 /**
  * How the executor's commits are published (ADR 0007): the Organization's GitHub App (whose
  * tokens the server issues and keeps), the commits' author, the business-term list checked
@@ -94,6 +103,12 @@ const publishFields = z.strictObject({
   checksPollMs: z.int().positive().default(15_000),
   /** How often the server reads the pull requests of tasks awaiting them (ADR 0008 decision 3). */
   pullRequestWatchMs: z.int().positive().default(60_000),
+  /**
+   * The GitHub logins whose pull request comments, reviews and review threads are quoted to the
+   * executor (the owner and the chosen reviewers, AI bots as `<name>[bot]`; ADR 0008 decision 11).
+   * Nobody else's comments reach an agent.
+   */
+  commentAuthors: z.array(gitHubLogin).max(COMMENT_AUTHORS_MAX).default([]),
 });
 
 /** A list to check against and "do not check" contradict each other: the box does not start. */
@@ -221,6 +236,8 @@ export interface CodePublishing {
   readonly checksWaitMs: number;
   readonly checksPollMs: number;
   readonly pullRequestWatchMs: number;
+  /** Lower-case GitHub logins whose pull request feedback reaches the executor (ADR 0008). */
+  readonly commentAuthors: readonly string[];
 }
 
 /**
@@ -304,6 +321,7 @@ export const parseConfig = (
       checksWaitMs,
       checksPollMs,
       pullRequestWatchMs,
+      commentAuthors,
     } = publish;
     const businessTerms: BusinessTermsCheck =
       businessTermsFile !== undefined
@@ -327,6 +345,7 @@ export const parseConfig = (
         checksWaitMs,
         checksPollMs,
         pullRequestWatchMs,
+        commentAuthors: [...new Set(commentAuthors)],
       },
     };
   };

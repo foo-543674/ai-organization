@@ -325,6 +325,35 @@ describe("codeRepository.publish", () => {
     expect(parse({ checksWaitMs }).ok).toBe(false);
   });
 
+  describe("comment authors (ADR 0008 decision 11)", () => {
+    const authorsOf = (commentAuthors?: unknown) => {
+      const result = parse(commentAuthors === undefined ? {} : { commentAuthors });
+      return result.ok ? result.value.codeRepository?.publish?.commentAuthors : "refused";
+    };
+
+    it("lists nobody when not configured: no comment reaches an agent", () => {
+      expect(authorsOf()).toEqual([]);
+    });
+
+    it("keeps users and bots in lower case, once each", () => {
+      expect(authorsOf(["Foo-543674", "Reviewer-App[bot]", "foo-543674"])).toEqual([
+        "foo-543674",
+        "reviewer-app[bot]",
+      ]);
+    });
+
+    it.each(["", "-lead", "a b", "x[bot][bot]", "a".repeat(40), "name[app]", "owner/repo"])(
+      "refuses the login %j",
+      (login) => {
+        expect(authorsOf([login])).toBe("refused");
+      },
+    );
+
+    it("accepts the longest login GitHub allows", () => {
+      expect(authorsOf(["a".repeat(39)])).toEqual(["a".repeat(39)]);
+    });
+  });
+
   it("refuses an invalid repository name", () => {
     expect(parse({ github: { ...publish.github, repository: "no-slash" } }).ok).toBe(false);
   });

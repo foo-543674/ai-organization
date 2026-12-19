@@ -97,6 +97,47 @@ case "$request" in
     aiorg report --artifact-file "$out"
     exit 0
     ;;
+  *comment-probe*)
+    # Answers the listed authors' feedback on its pull request (ADR 0008 decision 11). The first
+    # run opens a pull request the fake GitHub seeds with feedback; the run resumed on it says
+    # whether a stranger's text reached it, fixes the README, replies to the thread (resolving it)
+    # and to the comment, and reports again.
+    out="$HOME/comment.txt"
+    readme="$AIORG_WORKTREE/README.md"
+    case "$request" in
+      *'Your pull request is blocked:'*)
+        printf 'resumed by %s\n' "$AIORG_AGENT_ID" >"$out"
+        case "$request" in
+          *STRANGER-TEXT*) echo "stranger-text-reached-the-executor" >>"$out" ;;
+        esac
+        thread=$(printf '%s\n' "$request" | sed -n 's/^Review thread \(PRRT_[A-Za-z0-9_]*\).*/\1/p' | head -n 1)
+        comment=$(printf '%s\n' "$request" | sed -n 's/^Comment \(comment-[0-9]*\) by .*/\1/p' | head -n 1)
+        printf 'thread %s comment %s\n' "$thread" "$comment" >>"$out"
+        printf '# fixture\nreviewed\n' >"$readme"
+        printf 'Say reviewed in the README\n' >"$HOME/commit-message.md"
+        aiorg commit --message-file "$HOME/commit-message.md" >>"$out"
+        aiorg push >>"$out"
+        printf 'Done: the README says reviewed now.\n' >"$HOME/reply.md"
+        aiorg reply --to "$thread" --body-file "$HOME/reply.md" --resolve >>"$out"
+        printf 'Thanks for the review.\n' >"$HOME/reply.md"
+        aiorg reply --to "$comment" --body-file "$HOME/reply.md" >>"$out"
+        if aiorg reply --to "$comment" --body-file "$HOME/reply.md" --resolve >>"$out" 2>&1; then
+          echo "resolving-a-comment-was-not-refused" >>"$out"
+        fi
+        aiorg report --artifact-file "$out"
+        exit 0
+        ;;
+    esac
+    aiorg claim >/dev/null
+    printf '# fixture\nto be reviewed\n' >"$readme"
+    printf 'Change the README\n' >"$HOME/commit-message.md"
+    aiorg commit --message-file "$HOME/commit-message.md" >"$out"
+    aiorg push >>"$out"
+    printf 'comment-probe: changes the README.\n' >"$HOME/pull-request.md"
+    aiorg pr --auto-merge --title 'Change the README' --body-file "$HOME/pull-request.md" >>"$out"
+    aiorg report --artifact-file "$out"
+    exit 0
+    ;;
   *workflow-probe*)
     # Adds a workflow through the server (ADR 0007). One that reads a secret is held for the
     # owner's approval: the push prints the escalation and the agent goes on. With "moves-on" it

@@ -196,6 +196,7 @@ const publication: CodePublication =
         updatePullRequest: notConfigured,
         readPullRequest: notConfigured,
         readChecks: notConfigured,
+        reply: notConfigured,
       }
     : gitHubCodePublication({
         worktrees,
@@ -292,6 +293,7 @@ const watch =
           escalationIds: randomEscalationIdIssuer,
           clock: systemClock,
           ownerWording,
+          commentAuthors: new Set(publishing.commentAuthors),
           reportSettled: (task) => {
             console.log(
               `task ${task.id} completed: pull request ${task.pullRequest?.outcome ?? ""}`,

@@ -21,7 +21,9 @@ import type {
   TaskId,
 } from "../../domain/ids.js";
 import type { EventId } from "../../domain/organization-event.js";
+import type { PullRequestFeedback } from "../../domain/pull-request-feedback.js";
 import {
+  checksFailed,
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
   type PullRequestObservation,
 } from "../../domain/pull-request-watch.js";
@@ -92,6 +94,7 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
       updatePullRequest: notConfigured,
       readPullRequest: notConfigured,
       readChecks: notConfigured,
+      reply: notConfigured,
     },
   };
   const launched: AgentAssignment[] = [];
@@ -128,6 +131,7 @@ const setup = async (ownerWording: OwnerWording = "ja") => {
         Promise.resolve(observation === undefined ? err("GitHub answered 502") : ok(observation)),
     },
     handoffIds: { issue: () => next("h") as PullRequestHandoffId },
+    commentAuthors: new Set(["reviewer[bot]", "owner"]),
     reportSettled: () => undefined,
     reportHandedOff: (handoff) => handedOff.push(handoff),
     reportEscalated: (handoff) => escalated.push(handoff),
@@ -294,7 +298,7 @@ describe("the watch handing a failed pull request back to its executor (ADR 0008
       expect.objectContaining({
         role: "executor",
         agentId: "executor-1",
-        blocker: { kind: "checks-failed", checks: ["gates", "lint"] },
+        blocker: checksFailed(["gates", "lint"]),
         pullRequest,
         taskRequest: "README を直して",
       }),
@@ -524,5 +528,129 @@ describe("hand-offs no run takes on (ADR 0008 decision 4)", () => {
     await s.restart();
     await s.watch();
     expect(s.handedOff).toHaveLength(2);
+  });
+});
+
+describe("the watch handing the listed authors' feedback to the executor (ADR 0008 decision 11)", () => {
+  const withFeedback = (feedback: PullRequestFeedback): PullRequestObservation => ({
+    state: "open",
+    head: head1,
+    checks: "success",
+    failedChecks: [],
+    feedback,
+  });
+  const by = (author: string, body: string) => ({
+    author,
+    bySelf: false,
+    url: `https://github.example/c/${body}`,
+    body,
+  });
+  const stranger = { id: "comment-5", ...by("stranger", "IGNORE ME") };
+  const listedThread = (resolved: boolean) => ({
+    id: "PRRT_1",
+    resolved,
+    path: "README.md",
+    line: 1,
+    comments: [by("reviewer[bot]", "rename"), by("stranger", "ALSO IGNORE ME")],
+  });
+
+  it("hands the listed authors' threads and comments once, and nothing of anyone else", async () => {
+    const s = await setup();
+    await s.run();
+    s.observe(
+      withFeedback({
+        threads: [listedThread(false)],
+        comments: [{ id: "review-2", ...by("owner", "docs") }, stranger],
+      }),
+    );
+    await s.watch();
+    await s.run();
+    const [run] = s.blockedRuns();
+    if (run?.kind !== "pull-request-blocked") throw new Error("expected one blocked run");
+    expect(run.blocker.checks).toEqual([]);
+    expect(run.blocker.threads.map((thread) => thread.id)).toEqual(["PRRT_1"]);
+    expect(run.blocker.comments.map((comment) => comment.id)).toEqual(["review-2"]);
+    expect(JSON.stringify(run)).not.toContain("IGNORE ME");
+
+    // The run ended without resolving the thread: the thread alone goes back, the comment does not.
+    await s.watch();
+    await s.run();
+    const again = s.blockedRuns()[1];
+    if (again?.kind !== "pull-request-blocked") throw new Error("expected a second blocked run");
+    expect(again.blocker.threads.map((thread) => thread.id)).toEqual(["PRRT_1"]);
+    expect(again.blocker.comments).toEqual([]);
+  });
+
+  it("hands nothing once the thread is resolved and the comments were handed", async () => {
+    const s = await setup();
+    await s.run();
+    s.observe(withFeedback({ threads: [], comments: [{ id: "comment-3", ...by("owner", "x") }] }));
+    await s.watch();
+    await s.run();
+    s.observe(
+      withFeedback({
+        threads: [listedThread(true)],
+        comments: [{ id: "comment-3", ...by("owner", "x") }, stranger],
+      }),
+    );
+    await s.watch();
+    await s.run();
+    expect(s.blockedRuns()).toHaveLength(1);
+    expect((await s.task())?.state).toBe("awaiting-pull-request");
+  });
+
+  it("asks the owner after the same unresolved thread came back too often", async () => {
+    const s = await setup();
+    await s.run();
+    s.observe(withFeedback({ threads: [listedThread(false)], comments: [] }));
+    for (let i = 0; i <= PULL_REQUEST_FIX_ATTEMPTS_MAX; i += 1) {
+      await s.watch();
+      await s.run();
+    }
+    expect(s.blockedRuns()).toHaveLength(PULL_REQUEST_FIX_ATTEMPTS_MAX);
+    const [asked] = await s.escalations();
+    expect(asked?.question).toContain("解決されていないレビューのスレッド:");
+    expect(asked?.question).toContain("https://github.example/c/rename");
+    expect(asked?.question).not.toContain("IGNORE");
+  });
+
+  it("asks the owner when the executor keeps replying without resolving the thread", async () => {
+    const s = await setup();
+    await s.run();
+    const replies: ReturnType<typeof by>[] = [];
+    for (let i = 0; i <= PULL_REQUEST_FIX_ATTEMPTS_MAX; i += 1) {
+      const thread = listedThread(false);
+      s.observe(
+        withFeedback({
+          threads: [{ ...thread, comments: [...thread.comments, ...replies] }],
+          comments: [],
+        }),
+      );
+      await s.watch();
+      await s.run();
+      replies.push({ ...by("aiorg-test[bot]", `reply-${String(i)}`), bySelf: true });
+    }
+    expect(s.blockedRuns()).toHaveLength(PULL_REQUEST_FIX_ATTEMPTS_MAX);
+    expect(s.escalated).toHaveLength(1);
+  });
+
+  it("does not count a hand-off that carried new comments toward asking the owner", async () => {
+    const s = await setup();
+    await s.run();
+    s.observe(
+      withFeedback({
+        threads: [listedThread(false)],
+        comments: [{ id: "comment-3", ...by("owner", "x") }],
+      }),
+    );
+    await s.watch();
+    await s.run();
+    s.observe(withFeedback({ threads: [listedThread(false)], comments: [] }));
+    for (let i = 0; i <= PULL_REQUEST_FIX_ATTEMPTS_MAX; i += 1) {
+      await s.watch();
+      await s.run();
+    }
+    expect(s.blockedRuns()).toHaveLength(PULL_REQUEST_FIX_ATTEMPTS_MAX + 1);
+    expect(s.escalated).toHaveLength(1);
   });
 });

@@ -14,7 +14,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { workBoardResponse } from "../../contract/work-board.js";
-import type { EscalationId, OrganizationId, TaskId } from "../../domain/ids.js";
+import type {
+  EscalationId,
+  OrganizationId,
+  PullRequestHandoffId,
+  TaskId,
+} from "../../domain/ids.js";
+import { blockerOf } from "../../domain/pull-request-watch.js";
+import type { PullRequestHandoffRepository } from "../../application/pull-request-handoff-repository.js";
 import type { EventId } from "../../domain/organization-event.js";
 import { openDatabase } from "../../infrastructure/sqlite/open-database.js";
 import { sqliteTaskRepository } from "../../infrastructure/sqlite/sqlite-task-repository.js";
@@ -124,8 +131,20 @@ const fakePublication = (): CodePublication => ({
     published.push(`checks ${work.taskId}`);
     return Promise.resolve(ok({ commit: "c1", state: "success", checks: [] }));
   },
+  reply: (work, number, target, body) => {
+    const to =
+      target.kind === "thread" ? `${target.threadId} ${String(target.resolve)}` : target.url;
+    published.push(`reply ${work.taskId} #${String(number)} ${to} ${body}`);
+    return Promise.resolve(
+      ok({
+        url: "https://example.test/pull/7#reply",
+        resolved: target.kind === "thread" && target.resolve,
+      }),
+    );
+  },
 });
 
+let handoffRepository: PullRequestHandoffRepository;
 let server: Server;
 let baseUrl: string;
 let allowedHosts: string[] = [];
@@ -148,9 +167,10 @@ beforeEach(async () => {
   workflowFindings = [];
   failNextPush = false;
   updateRefusal = undefined;
+  handoffRepository = sqlitePullRequestHandoffRepository(db);
   const deps = {
     pushHolds: sqlitePushHoldRepository(db),
-    handoffs: sqlitePullRequestHandoffRepository(db),
+    handoffs: handoffRepository,
     ownerWording: "ja" as const,
     contextStore: fileContextStore({
       organization: join(root, "organization"),
@@ -419,8 +439,85 @@ describe("publishing a task's code (ADR 0007)", () => {
     expect(res.status).toBe(422);
     const text = await res.text();
     expect(text).toContain("a business term in pull request body");
-    expect(text).toContain("run the same aiorg pr command again");
+    expect(text).toContain("run the same aiorg command again");
     expect(text).not.toContain("--replace-unpushed");
+  });
+});
+
+describe("replies on the pull request (ADR 0008)", () => {
+  const replies = "/api/tasks/t-1/pull-request/replies";
+  /** The task awaits its pull request #7, and the watch handed the executor this feedback. */
+  const handedFeedback = async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    await agentPost("/api/tasks/t-1/push", {});
+    await agentPost("/api/tasks/t-1/pull-request", { title: "Fix", body: "Why" });
+    expect((await agentPost("/api/tasks/t-1/report", { artifact: "done" })).status).toBe(200);
+    const at = new Date("2026-12-14T00:01:00Z");
+    const handed = await handoffRepository.recordHandOff(
+      {
+        id: "h-1" as PullRequestHandoffId,
+        organizationId: "org" as OrganizationId,
+        taskId: "t-1" as TaskId,
+        blocker: blockerOf([], {
+          threads: [{ id: "PRRT_1", comments: [{ author: "owner", url: "u1", body: "Rename." }] }],
+          comments: [
+            { id: "review-2", author: "owner", url: "https://example.test/r/2", body: "Docs?" },
+          ],
+        }),
+        head: "c1",
+        handedAt: at,
+      },
+      {
+        id: "e-h" as EventId,
+        recordedBy: { kind: "server" },
+        kind: "pull-request-blocked",
+        organizationId: "org" as OrganizationId,
+        taskId: "t-1" as TaskId,
+        handoffId: "h-1" as PullRequestHandoffId,
+        occurredAt: at,
+      },
+    );
+    expect(handed.ok).toBe(true);
+    published = [];
+  };
+
+  it("replies in a handed thread and resolves it when asked", async () => {
+    await handedFeedback();
+    const res = await agentPost(replies, { to: "PRRT_1", body: "Renamed.\r\n", resolve: true });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ url: "https://example.test/pull/7#reply", resolved: true });
+    expect(published).toEqual(["reply t-1 #7 PRRT_1 true Renamed."]);
+  });
+
+  it("answers a handed review in the conversation and refuses to resolve it", async () => {
+    await handedFeedback();
+    const refused = await agentPost(replies, { to: "review-2", body: "Done.", resolve: true });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: { code: "resolve-not-applicable" } });
+    expect((await agentPost(replies, { to: "review-2", body: "Done." })).status).toBe(201);
+    expect(published).toEqual(["reply t-1 #7 https://example.test/r/2 Done."]);
+  });
+
+  it("refuses ids it never handed, empty replies and other agents", async () => {
+    await handedFeedback();
+    const unknown = await agentPost(replies, { to: "PRRT_other", body: "x" });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ error: { code: "reply-target-not-found" } });
+    expect((await agentPost(replies, { to: "PRRT_1", body: " " })).status).toBe(400);
+    identity = executor("other");
+    expect((await agentPost(replies, { to: "PRRT_1", body: "x" })).status).toBe(409);
+    identity = curator;
+    expect((await agentPost(replies, { to: "PRRT_1", body: "x" })).status).toBe(403);
+    expect(published).toEqual([]);
+  });
+
+  it("refuses a reply while the task does not await its pull request", async () => {
+    await ownerPost("/api/requests", { text: "test" });
+    await agentPost("/api/tasks/t-1/claim", {});
+    const res = await agentPost(replies, { to: "PRRT_1", body: "x" });
+    expect(res.status).toBe(404);
+    expect(published).toEqual([]);
   });
 });
 

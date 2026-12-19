@@ -37,6 +37,8 @@ export const toWorkBoardTask = (task: Task, lastHandoff?: PullRequestHandoff): W
           : {
               blocker: {
                 checks: [...lastHandoff.blocker.checks],
+                reviewThreads: lastHandoff.blocker.threads.length,
+                comments: lastHandoff.blocker.comments.length,
                 handedAt: lastHandoff.handedAt.toISOString(),
                 askedOwner: lastHandoff.escalationId !== undefined,
               },

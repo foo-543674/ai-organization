@@ -23,6 +23,7 @@ const publishing = (
     apiUrl: "https://api.github.com",
   },
   author: { name: "aiorg test", email: "aiorg-test@example.invalid" },
+  commentAuthors: [],
   pullRequestWatchMs: 60_000,
   businessTerms,
   checksWaitMs: 1,

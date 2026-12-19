@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 import type {
   PullRequestHandoff,
   PullRequestHandoffRepository,
@@ -10,7 +11,8 @@ import type {
   PullRequestHandoffId,
   TaskId,
 } from "../../domain/ids.js";
-import { causeKeyOf, checksFailed } from "../../domain/pull-request-watch.js";
+import type { QuotedComment, QuotedThread } from "../../domain/pull-request-feedback.js";
+import { blockerOf, causeKeyOf } from "../../domain/pull-request-watch.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import { inTransaction } from "./in-transaction.js";
 import { recorderColumns } from "./sqlite-event-log.js";
@@ -26,14 +28,55 @@ const readChecks = (stored: string): readonly string[] => {
   return parsed;
 };
 
+const quotedComment = z.object({
+  id: z.string(),
+  author: z.string(),
+  url: z.string(),
+  body: z.string(),
+});
+const quotedThread = z.object({
+  id: z.string(),
+  path: z.string().optional(),
+  line: z.int().optional(),
+  comments: z.array(quotedComment.omit({ id: true })),
+});
+
+/** The quoted feedback as stored: read back exactly, or the row is not ours. */
+const readJson = <T>(shape: z.ZodType<T>, stored: string, what: string): T => {
+  const parsed = shape.safeParse(JSON.parse(stored));
+  if (!parsed.success) throw new Error(`pull_request_handoffs row has unexpected ${what}`);
+  return parsed.data;
+};
+const readThreads = (stored: string): readonly QuotedThread[] =>
+  readJson(z.array(quotedThread), stored, "threads").map((thread) => ({
+    id: thread.id,
+    ...(thread.path === undefined ? {} : { path: thread.path }),
+    ...(thread.line === undefined ? {} : { line: thread.line }),
+    comments: thread.comments,
+  }));
+const readComments = (stored: string): readonly QuotedComment[] =>
+  readJson(z.array(quotedComment), stored, "comments");
+
 const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
-  const { id, organization_id, task_id, checks, head, handed_at, run_ended_at, escalation_id } =
-    row;
+  const {
+    id,
+    organization_id,
+    task_id,
+    checks,
+    threads,
+    comments,
+    head,
+    handed_at,
+    run_ended_at,
+    escalation_id,
+  } = row;
   if (
     typeof id !== "string" ||
     typeof organization_id !== "string" ||
     typeof task_id !== "string" ||
     typeof checks !== "string" ||
+    typeof threads !== "string" ||
+    typeof comments !== "string" ||
     typeof head !== "string" ||
     typeof handed_at !== "number" ||
     (run_ended_at !== null && typeof run_ended_at !== "number") ||
@@ -44,7 +87,10 @@ const toHandoff = (row: Record<string, unknown>): PullRequestHandoff => {
     id: id as PullRequestHandoffId,
     organizationId: organization_id as OrganizationId,
     taskId: task_id as TaskId,
-    blocker: checksFailed(readChecks(checks)),
+    blocker: blockerOf(readChecks(checks), {
+      threads: readThreads(threads),
+      comments: readComments(comments),
+    }),
     head,
     handedAt: new Date(handed_at),
     ...(run_ended_at === null ? {} : { runEndedAt: new Date(run_ended_at) }),
@@ -63,15 +109,20 @@ export const sqlitePullRequestHandoffRepository = (
     `SELECT * FROM pull_request_handoffs WHERE organization_id = ? AND task_id = ?
      ORDER BY handed_at DESC, rowid DESC LIMIT 1`,
   );
+  const all = db.prepare(
+    `SELECT * FROM pull_request_handoffs WHERE organization_id = ? AND task_id = ?
+     ORDER BY handed_at, rowid`,
+  );
   const count = db.prepare(
     `SELECT count(*) AS n FROM pull_request_handoffs
      WHERE organization_id = ? AND task_id = ? AND cause_key = ? AND escalation_id IS NULL
-       AND handed_at > ?`,
+       AND handed_at > ? AND comments = '[]'`,
   );
   const insert = db.prepare(
     `INSERT INTO pull_request_handoffs
-       (id, organization_id, task_id, cause, cause_key, checks, head, handed_at, escalation_id)
-     SELECT ?, organization_id, id, 'checks-failed', ?, ?, ?, ?, ? FROM tasks
+       (id, organization_id, task_id, cause, cause_key, checks, threads, comments, head,
+        handed_at, escalation_id)
+     SELECT ?, organization_id, id, 'checks-failed', ?, ?, ?, ?, ?, ?, ? FROM tasks
      WHERE organization_id = ? AND id = ? AND reported_at IS NOT NULL AND completed_at IS NULL
        AND abandoned_at IS NULL`,
   );
@@ -99,6 +150,8 @@ export const sqlitePullRequestHandoffRepository = (
       handoff.id,
       causeKeyOf(handoff.blocker),
       JSON.stringify(handoff.blocker.checks),
+      JSON.stringify(handoff.blocker.threads),
+      JSON.stringify(handoff.blocker.comments),
       handoff.head,
       handoff.handedAt.getTime(),
       escalationId,
@@ -128,6 +181,18 @@ export const sqlitePullRequestHandoffRepository = (
       const row = latest.get(organizationId, taskId);
       return Promise.resolve(row === undefined ? undefined : toHandoff(row));
     },
+
+    listOf: (organizationId, taskId) =>
+      Promise.resolve(all.all(organizationId, taskId).map(toHandoff)),
+
+    handedComments: (organizationId, taskId) =>
+      Promise.resolve(
+        new Set(
+          all
+            .all(organizationId, taskId)
+            .flatMap((row) => toHandoff(row).blocker.comments.map((comment) => comment.id)),
+        ),
+      ),
 
     countHandedOff: (organizationId, taskId, causeKey, since) => {
       const row = count.get(organizationId, taskId, causeKey, since?.getTime() ?? -1);

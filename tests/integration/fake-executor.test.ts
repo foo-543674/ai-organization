@@ -15,6 +15,7 @@ import type {
   TaskId,
 } from "../../src/domain/ids.js";
 import type { EventId } from "../../src/domain/organization-event.js";
+import { checksFailed } from "../../src/domain/pull-request-watch.js";
 import type { RequestText } from "../../src/domain/request-text.js";
 import { describeAssignment } from "../../src/infrastructure/agents/describe-assignment.js";
 
@@ -139,7 +140,7 @@ describe("fake executor resuming a task after the owner's decisions", () => {
         kind: "pull-request-blocked",
         handoffId: "handoff" as PullRequestHandoffId,
       },
-      blocker: { kind: "checks-failed", checks: ["gates"] },
+      blocker: checksFailed(["gates"]),
       pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
     };
     const input = describeAssignment(blocked, "D-1", places, dir);

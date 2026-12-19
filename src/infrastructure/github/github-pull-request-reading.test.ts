@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TaskId } from "../../domain/ids.js";
+import { NO_FEEDBACK, type PullRequestFeedback } from "../../domain/pull-request-feedback.js";
 import { err, ok } from "../../domain/result.js";
 import type { CheckRun, GitHubRepositoryApi, PullRequestState } from "./github-api.js";
 import { gitHubPullRequestReading } from "./github-pull-request-reading.js";
@@ -19,7 +20,11 @@ const run = (name: string, status: string, conclusion: string | null): CheckRun 
   app: "github-actions",
 });
 
-const fakeApi = (state: PullRequestState | string, runs: readonly CheckRun[] | string) => {
+const fakeApi = (
+  state: PullRequestState | string,
+  runs: readonly CheckRun[] | string,
+  feedback: PullRequestFeedback | string = NO_FEEDBACK,
+) => {
   const calls: string[] = [];
   const refuse = (what: string) => () => Promise.reject(new Error(`the watch must not ${what}`));
   const api: GitHubRepositoryApi = {
@@ -35,6 +40,17 @@ const fakeApi = (state: PullRequestState | string, runs: readonly CheckRun[] | s
       calls.push(`checks ${token} ${commit}`);
       return Promise.resolve(typeof runs === "string" ? err(runs) : ok(runs));
     },
+    appLogin: () => {
+      calls.push("app");
+      return Promise.resolve(ok("aiorg[bot]"));
+    },
+    pullRequestFeedback: (token, number, self) => {
+      calls.push(`feedback ${token} ${String(number)} ${self}`);
+      return Promise.resolve(typeof feedback === "string" ? err(feedback) : ok(feedback));
+    },
+    replyToReviewThread: refuse("reply"),
+    resolveReviewThread: refuse("resolve a thread"),
+    commentOnPullRequest: refuse("comment"),
     issueToken: refuse("ask for a write token"),
     issueReadToken: refuse("ask for a read token"),
     findOpenPullRequest: refuse("list pull requests"),
@@ -71,7 +87,13 @@ describe("gitHubPullRequestReading", () => {
       run("acceptance", "completed", "action_required"),
     ]);
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
-      ok({ state: "open", head, checks: "failure", failedChecks: ["gates", "acceptance"] }),
+      ok({
+        state: "open",
+        head,
+        checks: "failure",
+        failedChecks: ["gates", "acceptance"],
+        feedback: NO_FEEDBACK,
+      }),
     );
     expect(calls).toContain(`checks ${WATCH_TOKEN} ${head}`);
   });
@@ -82,14 +104,14 @@ describe("gitHubPullRequestReading", () => {
       run("lint", "completed", "failure"),
     ]);
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
-      ok({ state: "open", head, checks: "pending", failedChecks: ["lint"] }),
+      ok({ state: "open", head, checks: "pending", failedChecks: ["lint"], feedback: NO_FEEDBACK }),
     );
   });
 
   it("reads a head without checks yet as pending", async () => {
     const { api } = fakeApi({ state: "open", merged: false, head }, []);
     expect(await gitHubPullRequestReading(api).observe(taskId, pullRequest)).toEqual(
-      ok({ state: "open", head, checks: "pending", failedChecks: [] }),
+      ok({ state: "open", head, checks: "pending", failedChecks: [], feedback: NO_FEEDBACK }),
     );
   });
 
@@ -105,5 +127,23 @@ describe("gitHubPullRequestReading", () => {
         fakeApi({ state: "open", merged: false, head }, "403 Forbidden").api,
       ).observe(taskId, pullRequest),
     ).toEqual(err("403 Forbidden"));
+    expect(
+      await gitHubPullRequestReading(
+        fakeApi({ state: "open", merged: false, head }, [], "feedback unreadable").api,
+      ).observe(taskId, pullRequest),
+    ).toEqual(err("feedback unreadable"));
+  });
+
+  it("reads the feedback of an open pull request with the watch token, marking the App's own", async () => {
+    const feedback: PullRequestFeedback = {
+      threads: [],
+      comments: [
+        { id: "comment-1", author: "owner", bySelf: false, url: "u", body: "Fix the docs." },
+      ],
+    };
+    const { api, calls } = fakeApi({ state: "open", merged: false, head }, [], feedback);
+    const observed = await gitHubPullRequestReading(api).observe(taskId, pullRequest);
+    expect(observed).toMatchObject(ok({ state: "open", feedback }));
+    expect(calls).toContain(`feedback ${WATCH_TOKEN} 7 aiorg[bot]`);
   });
 });

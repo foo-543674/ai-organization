@@ -9,7 +9,9 @@ import { workBoardResponse, type WorkBoardTask } from "../../src/contract/work-b
 import {
   FAKE_APP_ID,
   FAKE_BUSINESS_TERM,
+  FAKE_OWNER_LOGIN,
   FAKE_REPOSITORY,
+  FAKE_REVIEWER,
   startFakeGitHub,
   type FakeGitHub,
 } from "./fake-github.js";
@@ -240,6 +242,7 @@ const start = async (identity: boolean) => {
           checksWaitMs: 20_000,
           checksPollMs: 200,
           pullRequestWatchMs: 300,
+          commentAuthors: [FAKE_REVIEWER, FAKE_OWNER_LOGIN],
         },
       },
       dispatchIntervalMs: 100,

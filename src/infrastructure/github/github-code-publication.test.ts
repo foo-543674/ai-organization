@@ -8,6 +8,7 @@ import type {
   CommitMessage,
   PullRequestBody,
   PullRequestTitle,
+  ReplyBody,
 } from "../../domain/code-change-text.js";
 import type { AgentId, TaskId } from "../../domain/ids.js";
 import { err, ok } from "../../domain/result.js";
@@ -57,6 +58,9 @@ const fakeGitHub = () => {
     checkCalls: 0,
     /** Per issued token, whether it was asked to change workflows. */
     workflowTokens: [] as boolean[],
+    /** What reached GitHub's comment and thread endpoints, in order. */
+    replies: [] as string[],
+    failReply: false,
   };
   const api: GitHubRepositoryApi = {
     issueToken: (options) => {
@@ -111,6 +115,23 @@ const fakeGitHub = () => {
       return Promise.resolve(ok(state.runs.get(commit) ?? []));
     },
     jobLogTail: (_token, id, max) => Promise.resolve(ok((state.logs.get(id) ?? "").slice(-max))),
+    // The watch reads feedback on its own (github-pull-request-reading.ts).
+    appLogin: () => Promise.reject(new Error("publication must not read the App")),
+    pullRequestFeedback: () => Promise.reject(new Error("publication must not read feedback")),
+    replyToReviewThread: (token, thread, body) => {
+      state.replies.push(`thread ${token} ${thread} ${body}`);
+      return Promise.resolve(
+        state.failReply ? err("thread gone") : ok(`https://example.test/r/${thread}`),
+      );
+    },
+    resolveReviewThread: (token, thread) => {
+      state.replies.push(`resolve ${token} ${thread}`);
+      return Promise.resolve(ok(undefined));
+    },
+    commentOnPullRequest: (token, number, body) => {
+      state.replies.push(`comment ${token} #${String(number)} ${body}`);
+      return Promise.resolve(ok("https://example.test/c/1"));
+    },
   };
   return { state, api };
 };
@@ -519,6 +540,76 @@ describe("gitHubCodePublication", () => {
         kind: "content-refused",
         findings: [{ what: "business-term", where: "pull request body" }],
       },
+    });
+  });
+
+  describe("replies on the pull request (ADR 0008)", () => {
+    const reply = (text: string) => text as ReplyBody;
+
+    it("replies in a thread and resolves it only when asked", async () => {
+      const { publication, work, github } = setup();
+      const thread = { kind: "thread", threadId: "PRRT_1" } as const;
+      expect(
+        await publication.reply(work, 7, { ...thread, resolve: false }, reply("Renamed.")),
+      ).toEqual(ok({ url: "https://example.test/r/PRRT_1", resolved: false }));
+      expect(
+        await publication.reply(work, 7, { ...thread, resolve: true }, reply("Done.")),
+      ).toEqual(ok({ url: "https://example.test/r/PRRT_1", resolved: true }));
+      expect(github.state.replies).toEqual([
+        "thread tok-1 PRRT_1 Renamed.",
+        "thread tok-2 PRRT_1 Done.",
+        "resolve tok-2 PRRT_1",
+      ]);
+    });
+
+    it("answers a comment in the conversation with a link to it", async () => {
+      const { publication, work, github } = setup();
+      const target = { kind: "comment", url: "https://example.test/r/9" } as const;
+      expect(await publication.reply(work, 7, target, reply("Thanks."))).toEqual(
+        ok({ url: "https://example.test/c/1", resolved: false }),
+      );
+      expect(github.state.replies).toEqual([
+        "comment tok-1 #7 > https://example.test/r/9\n\nThanks.",
+      ]);
+    });
+
+    it("refuses a reply with a business term or a box secret before calling GitHub", async () => {
+      const { publication, work, github } = setup();
+      const thread = { kind: "thread", threadId: "PRRT_1", resolve: true } as const;
+      expect(
+        await publication.reply(work, 7, thread, reply("Zorblax and box-secret-value")),
+      ).toEqual(
+        err({
+          kind: "content-refused",
+          findings: [
+            { what: "business-term", where: "reply body" },
+            { what: "secret", where: "reply body" },
+          ],
+        }),
+      );
+      expect(github.state.tokens).toBe(0);
+      expect(github.state.replies).toEqual([]);
+    });
+
+    it("replies nothing when the term list cannot be read", async () => {
+      const { publication, work, github, termsFile } = setup();
+      rmSync(termsFile);
+      const thread = { kind: "thread", threadId: "PRRT_1", resolve: false } as const;
+      expect(await publication.reply(work, 7, thread, reply("ok"))).toMatchObject({
+        ok: false,
+        error: { kind: "content-check-unavailable" },
+      });
+      expect(github.state.replies).toEqual([]);
+    });
+
+    it("does not resolve a thread when the reply failed", async () => {
+      const { publication, work, github } = setup();
+      github.state.failReply = true;
+      const thread = { kind: "thread", threadId: "PRRT_1", resolve: true } as const;
+      expect(await publication.reply(work, 7, thread, reply("ok"))).toEqual(
+        err({ kind: "github-failed", reason: "thread gone" }),
+      );
+      expect(github.state.replies).toEqual(["thread tok-1 PRRT_1 ok"]);
     });
   });
 

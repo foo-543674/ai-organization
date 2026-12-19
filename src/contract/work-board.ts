@@ -66,6 +66,9 @@ export const workBoardTask = z.discriminatedUnion("state", [
     blocker: z
       .object({
         checks: z.array(z.string()),
+        /** How many of the listed authors' unresolved review threads and new comments it held. */
+        reviewThreads: z.int().nonnegative(),
+        comments: z.int().nonnegative(),
         handedAt: z.iso.datetime(),
         /** Whether the owner was asked instead of the executor (the same cause failed again). */
         askedOwner: z.boolean(),
@@ -113,6 +116,8 @@ export const errorCode = z.enum([
   "nothing-to-push",
   "not-pushed",
   "pull-request-not-found",
+  "reply-target-not-found",
+  "resolve-not-applicable",
   "content-refused",
   "content-check-unavailable",
   "git-failed",

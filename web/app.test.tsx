@@ -290,6 +290,8 @@ describe("App", () => {
       pullRequest: { number: 7, url: "https://github.example/octo/fixture/pull/7" },
       blocker: {
         checks: ["gates", "lint"],
+        reviewThreads: 1,
+        comments: 2,
         handedAt: "2026-12-14T00:03:00.000Z",
         askedOwner: false,
       },
@@ -301,7 +303,7 @@ describe("App", () => {
     );
     expect(
       screen.getByText(
-        "最後の止まり: 遂行役に直しを頼みました (そのとき通っていなかった検査: gates, lint)",
+        "最後の止まり: 遂行役に直しを頼みました (そのとき: 通っていなかった検査: gates, lint、解決されていないレビューのスレッド 1 件、新しいコメント 2 件)",
       ),
     ).toBeDefined();
     expect(screen.getByText("README を直した")).toBeDefined();

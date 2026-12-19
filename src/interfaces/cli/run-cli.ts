@@ -7,6 +7,7 @@ import {
   pullRequestShowResponse,
   pullRequestUpdateResponse,
   pushResponse,
+  replyResponse,
   type ChecksResponse,
 } from "../../contract/code-publication.js";
 import { constants } from "node:fs";
@@ -38,6 +39,7 @@ export const USAGE = [
   "       aiorg pr     [--task <id>] --show",
   "       aiorg pr     [--task <id>] --update --title <text> (--body <text> | --body-file <path>)",
   "       aiorg checks [--task <id>]",
+  "       aiorg reply  [--task <id>] --to <id> (--body <text> | --body-file <path>) [--resolve]",
   "",
   "Defaults come from AIORG_TASK_ID, AIORG_ESCALATION_ID, and AIORG_API_SOCKET.",
 ].join("\n");
@@ -84,7 +86,14 @@ type Command =
       readonly source: TextSource;
     }
   | { readonly kind: "pr-show"; readonly taskId: string }
-  | { readonly kind: "checks"; readonly taskId: string };
+  | { readonly kind: "checks"; readonly taskId: string }
+  | {
+      readonly kind: "reply";
+      readonly taskId: string;
+      readonly to: string;
+      readonly source: TextSource;
+      readonly resolve: boolean;
+    };
 
 type Parsed =
   | { readonly ok: true; readonly command: Command }
@@ -104,10 +113,18 @@ const OPTION_NAMES = [
   "title",
   "body",
   "body-file",
+  "to",
 ] as const;
 type OptionName = (typeof OPTION_NAMES)[number];
 /** Options without a value. */
-const FLAG_NAMES = ["replace-unpushed", "draft", "auto-merge", "update", "show"] as const;
+const FLAG_NAMES = [
+  "replace-unpushed",
+  "draft",
+  "auto-merge",
+  "update",
+  "show",
+  "resolve",
+] as const;
 type FlagName = (typeof FLAG_NAMES)[number];
 
 /** The options each publishing command accepts besides --task (ADR 0007). */
@@ -116,6 +133,7 @@ const PUBLISHING: Readonly<Record<string, readonly (OptionName | FlagName)[]>> =
   push: [],
   pr: ["title", "body", "body-file", "draft", "auto-merge", "update", "show"],
   checks: [],
+  reply: ["to", "body", "body-file", "resolve"],
 };
 const PUBLISHING_OPTIONS = new Set(Object.values(PUBLISHING).flat());
 
@@ -137,7 +155,7 @@ const sourceOf = (text: string | undefined, file: string | undefined): TextSourc
   return undefined;
 };
 
-/** The commit, push, pr and checks commands; other options than theirs are refused. */
+/** The commit, push, pr, checks and reply commands; other options than theirs are refused. */
 const parsePublishing = (name: string, taskId: string, args: SplitArgs): Parsed => {
   const allowed = new Set<string>(PUBLISHING[name]);
   const given = [...Object.keys(args.values), ...args.flags].filter((option) => option !== "task");
@@ -175,6 +193,13 @@ const parsePublishing = (name: string, taskId: string, args: SplitArgs): Parsed 
       ok: true,
       command: { kind: "pr", taskId, title: values.title, source, draft, autoMerge },
     };
+  }
+  if (name === "reply") {
+    const source = sourceOf(values.body, values["body-file"]);
+    if (values.to === undefined || values.to === "" || source === undefined)
+      return { ok: false, message: "give --to and either --body or --body-file" };
+    const resolve = flags.has("resolve");
+    return { ok: true, command: { kind: "reply", taskId, to: values.to, source, resolve } };
   }
   return { ok: true, command: { kind: name === "push" ? "push" : "checks", taskId } };
 };
@@ -227,7 +252,7 @@ const parseCommand = (deps: CliDeps): Parsed => {
     PUBLISHING_OPTIONS.has(option as OptionName | FlagName),
   );
   if (misplaced !== undefined) {
-    return { ok: false, message: `--${misplaced} applies only to commit or pr` };
+    return { ok: false, message: `--${misplaced} applies only to commit, pr or reply` };
   }
   if (name === "context") {
     if (
@@ -434,6 +459,13 @@ const renderers: Record<Command["kind"], (json: unknown) => readonly string[] | 
     const report = checksResponse.safeParse(json);
     return report.success ? renderChecks(report.data) : undefined;
   },
+  reply: (json) => {
+    const posted = replyResponse.safeParse(json);
+    if (!posted.success) return undefined;
+    return [
+      `replied ${inline(posted.data.url)}${posted.data.resolved ? " and resolved the thread" : ""}`,
+    ];
+  },
 };
 
 const post = async (
@@ -475,7 +507,7 @@ const post = async (
 
 /**
  * Lets an agent claim, escalate, report, add context, and publish its task's code (commit, push,
- * pull request, checks) through the app's HTTP API.
+ * pull request, checks, replies on the pull request) through the app's HTTP API.
  */
 export const runCli = async (deps: CliDeps): Promise<number> => {
   const parsed = parseCommand(deps);
@@ -531,6 +563,11 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
     const { title, draft, autoMerge } = command;
     const body = { title, body: text, draft, autoMerge };
     return post(deps, socketPath, `${taskPath(command.taskId)}/pull-request`, body, command.kind);
+  }
+  if (command.kind === "reply") {
+    const path = `${taskPath(command.taskId)}/pull-request/replies`;
+    const body = { to: command.to, body: text, resolve: command.resolve };
+    return post(deps, socketPath, path, body, command.kind);
   }
   if (command.kind === "context") {
     const path = `/api/escalations/${encodeURIComponent(command.escalationId)}/context`;
