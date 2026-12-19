@@ -3,6 +3,7 @@ import {
   NO_FEEDBACK,
   QUOTED_BODY_MAX,
   QUOTED_COMMENTS_MAX,
+  QUOTED_THREAD_OWN_REPLIES_MAX,
   SELF_AUTHOR,
   selectListedFeedback,
   type FeedbackComment,
@@ -123,5 +124,20 @@ describe("selectListedFeedback", () => {
       comments: [],
     };
     expect(selectListedFeedback(feedback, listed, new Set(["T1"])).threads).toHaveLength(1);
+  });
+
+  it("never lets the App's own replies push a listed comment out of the quote", () => {
+    const replies = Array.from({ length: QUOTED_THREAD_OWN_REPLIES_MAX + 30 }, (_, i) =>
+      threadComment("app[bot]", `reply-${String(i)}`, true),
+    );
+    const feedback: PullRequestFeedback = {
+      threads: [thread("T1", [threadComment("owner", "fix"), ...replies])],
+      comments: [],
+    };
+    const [quoted] = selectListedFeedback(feedback, listed, none).threads;
+    const bodies = quoted?.comments.map((c) => c.body) ?? [];
+    expect(bodies[0]).toBe("fix");
+    expect(bodies).toHaveLength(1 + QUOTED_THREAD_OWN_REPLIES_MAX);
+    expect(bodies.at(-1)).toBe(`reply-${String(QUOTED_THREAD_OWN_REPLIES_MAX + 29)}`);
   });
 });

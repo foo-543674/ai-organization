@@ -61,7 +61,8 @@ export interface ListedFeedback {
 /** Bounds on what is quoted, so one pull request cannot flood the executor's description. */
 export const QUOTED_BODY_MAX = 4000;
 export const QUOTED_THREADS_MAX = 30;
-export const QUOTED_THREAD_COMMENTS_MAX = 20;
+export const QUOTED_THREAD_LISTED_COMMENTS_MAX = 20;
+export const QUOTED_THREAD_OWN_REPLIES_MAX = 10;
 export const QUOTED_COMMENTS_MAX = 30;
 
 /**
@@ -92,9 +93,17 @@ export const selectListedFeedback = (
     .filter((thread) => !thread.resolved && thread.comments.some(isListed))
     .slice(0, QUOTED_THREADS_MAX)
     .map((thread): QuotedThread => {
+      // The listed authors' comments and the App's own replies are bounded apart, so replies the
+      // executor adds can never push a listed comment out (the thread's cause key is built from
+      // the listed ones, ADR 0008 decision 13).
+      const listedKept = new Set(
+        thread.comments.filter(isListed).slice(-QUOTED_THREAD_LISTED_COMMENTS_MAX),
+      );
+      const ownKept = new Set(
+        thread.comments.filter((comment) => comment.bySelf).slice(-QUOTED_THREAD_OWN_REPLIES_MAX),
+      );
       const kept = thread.comments
-        .filter((comment) => comment.bySelf || isListed(comment))
-        .slice(-QUOTED_THREAD_COMMENTS_MAX)
+        .filter((comment) => listedKept.has(comment) || ownKept.has(comment))
         .map((comment) => ({
           author: comment.bySelf ? SELF_AUTHOR : (comment.author ?? ""),
           url: comment.url,
