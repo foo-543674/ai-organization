@@ -102,3 +102,15 @@ export const checksResponse = z.object({
   ),
 });
 export type ChecksResponse = z.infer<typeof checksResponse>;
+
+/**
+ * The executor's reply to a comment handed to it on its pull request (ADR 0008 decision 7). `to`
+ * names it as the work description does: `thread:<id>`, `review:<id>` or `comment:<id>`.
+ */
+export const commentReplyBody = z.object({ to: z.string(), body: z.string() });
+export const commentReplyResponse = z.object({
+  url: z.string(),
+  /** For a review thread: resolved by the server, left open, or not resolved for a failure. */
+  thread: z.enum(["resolved", "left-open", "resolve-failed"]).optional(),
+});
+export type CommentReplyResponse = z.infer<typeof commentReplyResponse>;

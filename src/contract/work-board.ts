@@ -65,8 +65,11 @@ export const workBoardTask = z.discriminatedUnion("state", [
      */
     blocker: z
       .object({
-        /** Its head's checks did not pass, or it conflicts with its base branch (ADR 0008). */
-        cause: z.enum(["checks-failed", "merge-conflict"]),
+        /**
+         * Its head's checks did not pass, it conflicts with its base branch, the listed authors
+         * commented on it, or review threads of authors outside the list keep it open (ADR 0008).
+         */
+        cause: z.enum(["checks-failed", "merge-conflict", "review-comments", "unresolved-threads"]),
         /** The checks that did not pass; empty for a conflict. */
         checks: z.array(z.string()),
         handedAt: z.iso.datetime(),
@@ -128,6 +131,9 @@ export const errorCode = z.enum([
   "push-awaits-approval",
   "push-decision-required",
   "no-held-push",
+  // Replying to a comment on the task's pull request (ADR 0008 decision 7).
+  "comment-not-found",
+  "already-replied",
 ]);
 export type ErrorCode = z.infer<typeof errorCode>;
 

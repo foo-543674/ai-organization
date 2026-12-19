@@ -281,6 +281,36 @@ describe("codeRepository.publish", () => {
     });
   });
 
+  describe("commentAuthors (ADR 0008 decision 7)", () => {
+    const authorsOf = (overrides: Record<string, unknown>) => {
+      const result = parse(overrides);
+      return result.ok ? result.value.codeRepository?.publish?.commentAuthors : result.error.kind;
+    };
+
+    it("lists nobody by default, so no comment reaches an agent", () => {
+      expect(authorsOf({})).toEqual([]);
+    });
+
+    it("takes logins, bot accounts and optional ids", () => {
+      expect(
+        authorsOf({
+          commentAuthors: [{ login: "Owner-1", id: 42 }, { login: "review-app[bot]" }],
+        }),
+      ).toEqual([{ login: "Owner-1", id: 42 }, { login: "review-app[bot]" }]);
+    });
+
+    it.each([
+      [["owner"]],
+      [[{ login: "" }]],
+      [[{ login: "-owner" }]],
+      [[{ login: "Display Name" }]],
+      [[{ login: "owner", id: 0 }]],
+      [[{ login: "owner", name: "Owner" }]],
+    ])("refuses %j", (commentAuthors) => {
+      expect(authorsOf({ commentAuthors })).toBe("invalid-config");
+    });
+  });
+
   it("refuses an https remote that is not the App's repository", () => {
     expect(parse({}, "https://github.com/other/repo.git").ok).toBe(false);
     expect(parse({}, "https://github.com/example/repo").ok).toBe(true);

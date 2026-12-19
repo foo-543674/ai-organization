@@ -84,14 +84,13 @@ describe("issueReadToken", () => {
 });
 
 describe("the watch's reading (ADR 0008)", () => {
-  it("asks for a token that may only read pull requests and checks", async () => {
+  it("asks for a token that may only read pull requests, checks and metadata", async () => {
     const { seen, fetchImpl } = fakeFetch(() => json({ token: "ghs_watch" }, 201));
     const api = gitHubRepositoryApi({ ...settings, installationId: 9 }, fetchImpl);
     expect(await api.issueWatchToken()).toEqual({ ok: true, value: "ghs_watch" });
-    expect(seen.map((request) => request.body)).toEqual([
-      { repositories: ["repo"], permissions: { pull_requests: "read", checks: "read" } },
-    ]);
-    expect(WATCH_PERMISSIONS).toEqual({ pull_requests: "read", checks: "read" });
+    const permissions = { pull_requests: "read", checks: "read", metadata: "read" };
+    expect(seen.map((request) => request.body)).toEqual([{ repositories: ["repo"], permissions }]);
+    expect(WATCH_PERMISSIONS).toEqual(permissions);
   });
 
   it("reads whether a pull request is open, merged, and its head commit", async () => {
@@ -386,5 +385,219 @@ describe("checks", () => {
     ]);
     expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
     expect(seen[1]?.headers.get("authorization")).toBeNull();
+  });
+});
+
+describe("pull request comments (ADR 0008 decision 7)", () => {
+  /** An author as GraphQL answers it: a bot's login comes without `[bot]`. */
+  const author = (login: string, databaseId?: number) => ({
+    ...(login.endsWith("[bot]")
+      ? { __typename: "Bot", login: login.slice(0, -"[bot]".length) }
+      : { __typename: "User", login }),
+    ...(databaseId === undefined ? {} : { databaseId }),
+  });
+  const node = (id: number, login: string | null, extra = {}) => ({
+    databaseId: id,
+    url: `https://github.example/pull/7#c${String(id)}`,
+    body: `body ${String(id)}`,
+    author: login === null ? null : author(login, id * 10),
+    ...extra,
+  });
+
+  it("writes a bot's login with [bot] as the author list does, and keeps one that has it", async () => {
+    const api = gitHubRepositoryApi(
+      settings,
+      fakeFetch(() =>
+        json({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: { nodes: [] },
+                reviews: { nodes: [] },
+                comments: {
+                  nodes: [
+                    node(1, "reviewer[bot]"),
+                    { ...node(2, null), author: { __typename: "Bot", login: "other[bot]" } },
+                    { ...node(3, null), author: { __typename: "User", login: "owner" } },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+      ).fetchImpl,
+    );
+    const read = await api.pullRequestDiscussion("tok", 7);
+    expect(read.ok && read.value.comments.map((comment) => comment.author.login)).toEqual([
+      "reviewer[bot]",
+      "other[bot]",
+      "owner",
+    ]);
+  });
+
+  it("reads the threads, reviews and conversation comments in one GraphQL query", async () => {
+    const { seen, fetchImpl } = fakeFetch(() =>
+      json({
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "PRRT_1",
+                    isResolved: false,
+                    path: "README.md",
+                    line: null,
+                    comments: { nodes: [node(1, "reviewer[bot]")] },
+                  },
+                ],
+              },
+              reviews: { nodes: [node(2, "owner", { state: "COMMENTED" })] },
+              comments: { nodes: [node(3, null)] },
+            },
+          },
+        },
+      }),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.pullRequestDiscussion("tok", 7)).toEqual({
+      ok: true,
+      value: {
+        threads: [
+          {
+            id: "PRRT_1",
+            resolved: false,
+            path: "README.md",
+            comments: [
+              {
+                id: 1,
+                author: { login: "reviewer[bot]", id: 10 },
+                url: "https://github.example/pull/7#c1",
+                body: "body 1",
+              },
+            ],
+          },
+        ],
+        reviews: [
+          {
+            id: 2,
+            author: { login: "owner", id: 20 },
+            url: "https://github.example/pull/7#c2",
+            body: "body 2",
+            state: "COMMENTED",
+          },
+        ],
+        // A deleted account is GitHub's ghost.
+        comments: [
+          {
+            id: 3,
+            author: { login: "ghost" },
+            url: "https://github.example/pull/7#c3",
+            body: "body 3",
+          },
+        ],
+      },
+    });
+    expect(seen[0]?.url).toBe("https://api.example.test/graphql");
+    expect(seen[0]?.body).toMatchObject({ variables: { owner: "octo", name: "repo", number: 7 } });
+  });
+
+  it("passes on GraphQL errors, and names the permission GitHub refused for", async () => {
+    const errors = gitHubRepositoryApi(
+      settings,
+      fakeFetch(() => json({ errors: [{ message: "Could not resolve to a PullRequest" }] }))
+        .fetchImpl,
+    );
+    expect(await errors.pullRequestDiscussion("tok", 7)).toEqual({
+      ok: false,
+      error: "reading the pull request's comments: Could not resolve to a PullRequest",
+    });
+    const refused = gitHubRepositoryApi(
+      settings,
+      fakeFetch(() => json({ message: "Resource not accessible by integration" }, 403)).fetchImpl,
+    );
+    expect(await refused.pullRequestDiscussion("tok", 7)).toEqual({
+      ok: false,
+      error:
+        "reading the pull request's comments: GitHub refused; the GitHub App may need the Pull requests: read permission",
+    });
+    expect(await refused.writeAccessOf("tok", "someone")).toEqual({
+      ok: false,
+      error:
+        "reading the repository permission of someone: GitHub refused; the GitHub App may need the Metadata: read permission",
+    });
+  });
+
+  it.each([
+    ["admin", "write"],
+    ["write", "write"],
+    ["read", "no-write"],
+    ["none", "no-write"],
+  ])("reads the permission %s as %s", async (permission, access) => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ permission, role_name: permission }));
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.writeAccessOf("tok", "a-user")).toEqual({ ok: true, value: access });
+    expect(seen[0]?.url).toBe(
+      "https://api.example.test/repos/octo/repo/collaborators/a-user/permission",
+    );
+  });
+
+  it("replies in a thread, then reads who wrote in it", async () => {
+    const { seen, fetchImpl } = fakeFetch((request) =>
+      JSON.stringify(request.body).includes("addPullRequestReviewThreadReply")
+        ? json({
+            data: {
+              addPullRequestReviewThreadReply: {
+                comment: { databaseId: 9, url: "u9", author: author("app[bot]", 5) },
+              },
+            },
+          })
+        : json({
+            data: {
+              node: {
+                pullRequest: { number: 7 },
+                comments: {
+                  nodes: [{ author: author("owner") }, { author: author("app[bot]") }],
+                },
+              },
+            },
+          }),
+    );
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.replyInThread("tok", "PRRT_1", "Fixed.")).toEqual({
+      ok: true,
+      value: {
+        id: 9,
+        url: "u9",
+        author: { login: "app[bot]", id: 5 },
+        threadAuthors: [{ login: "owner" }, { login: "app[bot]" }],
+      },
+    });
+    expect(seen[0]?.body).toMatchObject({ variables: { id: "PRRT_1", body: "Fixed." } });
+  });
+
+  it("finds no pull request for an id that is no review thread", async () => {
+    const api = gitHubRepositoryApi(
+      settings,
+      fakeFetch(() => json({ data: { node: {} } })).fetchImpl,
+    );
+    expect(await api.reviewThreadPullRequest("tok", "I_issue")).toEqual({
+      ok: true,
+      value: undefined,
+    });
+  });
+
+  it("comments on the pull request's conversation", async () => {
+    const { seen, fetchImpl } = fakeFetch(() => json({ id: 8, html_url: "u8" }, 201));
+    const api = gitHubRepositoryApi(settings, fetchImpl);
+    expect(await api.addConversationComment("tok", 7, "Done.")).toEqual({
+      ok: true,
+      value: { id: 8, url: "u8" },
+    });
+    expect(seen[0]).toMatchObject({
+      url: "https://api.example.test/repos/octo/repo/issues/7/comments",
+      method: "POST",
+      body: { body: "Done." },
+    });
   });
 });

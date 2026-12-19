@@ -12,6 +12,7 @@ import {
   PULL_REQUEST_BODY_MAX_LENGTH,
   PULL_REQUEST_TITLE_MAX_LENGTH,
 } from "../../domain/code-change-text.js";
+import { conversationCommentKey, threadCommentKey } from "../../domain/pull-request-discussion.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
   findInPushedLog,
@@ -153,6 +154,13 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
     return findings.length > 0 ? err({ kind: "content-refused", findings }) : ok(undefined);
   };
 
+  const checkReply = async (text: string): Promise<Result<void, PublicationRefused>> => {
+    const content = await forbidden();
+    if (!content.ok) return content;
+    const findings = findInText(text, "reply", content.value);
+    return findings.length > 0 ? err({ kind: "content-refused", findings }) : ok(undefined);
+  };
+
   return {
     commit: async (work, message, replaceUnpushed) => {
       const reader = options.readerOf(work);
@@ -289,6 +297,47 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
         ...(titleCut > 0 ? { titleCut } : {}),
         ...(bodyCut > 0 ? { bodyCut } : {}),
       });
+    },
+
+    // Replies leave the box like the pull request's text, so they are checked the same way.
+    replyInThread: async (_work, pullRequest, threadId, text) => {
+      const checked = await checkReply(text);
+      if (!checked.ok) return checked;
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      // Only a thread on the task's own pull request.
+      const on = await options.github.reviewThreadPullRequest(token.value, threadId);
+      if (!on.ok) return githubFailed(on.error);
+      if (on.value !== pullRequest.number) return err({ kind: "comment-not-found" });
+      const replied = await options.github.replyInThread(token.value, threadId, text);
+      if (!replied.ok) return githubFailed(replied.error);
+      return ok({
+        url: replied.value.url,
+        key: threadCommentKey(replied.value.id),
+        authors: replied.value.threadAuthors,
+        self: replied.value.author,
+      });
+    },
+
+    commentOnPullRequest: async (_work, pullRequest, text) => {
+      const checked = await checkReply(text);
+      if (!checked.ok) return checked;
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      const added = await options.github.addConversationComment(
+        token.value,
+        pullRequest.number,
+        text,
+      );
+      if (!added.ok) return githubFailed(added.error);
+      return ok({ url: added.value.url, key: conversationCommentKey(added.value.id) });
+    },
+
+    resolveThread: async (_work, threadId) => {
+      const token = await options.github.issueToken();
+      if (!token.ok) return githubFailed(token.error);
+      const resolved = await options.github.resolveThread(token.value, threadId);
+      return resolved.ok ? ok(undefined) : githubFailed(resolved.error);
     },
 
     readChecks: async (work, stop) => {

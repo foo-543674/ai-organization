@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { ForwardedItem, ThreadRef } from "./pull-request-discussion.js";
 import {
   asksOwner,
   causeKeyOf,
@@ -217,6 +218,143 @@ describe("decideWatchStep", () => {
         awaitsDecision: false,
       }).kind,
     ).toBe("blocked");
+  });
+});
+
+describe("decideWatchStep with comments (ADR 0008 decision 7)", () => {
+  const item = (id: number): ForwardedItem => ({
+    target: { kind: "comment", id },
+    comments: [{ key: `comment:${String(id)}`, author: "owner", url: `u${String(id)}`, body: "b" }],
+  });
+  const thread: ThreadRef = { id: "T1", url: "u", authors: ["colleague"], askedKey: "T1@1" };
+  const passing: PullRequestObservation = {
+    state: "open",
+    head,
+    checks: "pending",
+    failedChecks: [],
+    conflicts: "no",
+  };
+  const comments = (
+    forward: readonly ForwardedItem[],
+    ownerThreads: readonly ThreadRef[] = [],
+  ) => ({
+    forward,
+    ownerThreads,
+  });
+
+  it("hands the listed authors' comments back while the checks are still running", () => {
+    expect(
+      decideWatchStep({
+        observation: passing,
+        last: undefined,
+        awaitsDecision: false,
+        discussion: comments([item(1)]),
+      }),
+    ).toEqual({ kind: "blocked", blocker: { kind: "review-comments", items: [item(1)] }, head });
+  });
+
+  it("hands the comments before failed checks, and a conflict before both", () => {
+    const decide = (observation: PullRequestObservation) =>
+      decideWatchStep({
+        observation,
+        last: undefined,
+        awaitsDecision: false,
+        discussion: comments([item(1)]),
+      });
+    expect(decide(failing(["gates"]))).toMatchObject({ blocker: { kind: "review-comments" } });
+    expect(decide(conflicting())).toMatchObject({ blocker: { kind: "merge-conflict" } });
+  });
+
+  it("names the same comments by the same cause whatever their order", () => {
+    expect(causeKeyOf({ kind: "review-comments", items: [item(2), item(1)] })).toBe(
+      causeKeyOf({ kind: "review-comments", items: [item(1), item(2)] }),
+    );
+  });
+
+  it("does not hand again the comments the running run took, even after it replied to some", () => {
+    const last: LastHandoff = {
+      causeKey: causeKeyOf({ kind: "review-comments", items: [item(1), item(2)] }),
+      head,
+      toExecutor: true,
+      runEnded: false,
+      commentKeys: ["comment:1", "comment:2"],
+    };
+    expect(
+      decideWatchStep({
+        observation: passing,
+        last,
+        awaitsDecision: false,
+        discussion: comments([item(2)]),
+      }).kind,
+    ).toBe("none");
+    expect(
+      decideWatchStep({
+        observation: passing,
+        last,
+        awaitsDecision: false,
+        discussion: comments([item(2), item(3)]),
+      }).kind,
+    ).toBe("blocked");
+    expect(
+      decideWatchStep({
+        observation: passing,
+        last: { ...last, runEnded: true },
+        awaitsDecision: false,
+        discussion: comments([item(2)]),
+      }).kind,
+    ).toBe("blocked");
+  });
+
+  it("names threads to the owner only when nothing is left for the executor", () => {
+    expect(
+      decideWatchStep({
+        observation: passing,
+        last: undefined,
+        awaitsDecision: false,
+        discussion: comments([], [thread]),
+      }),
+    ).toEqual({
+      kind: "ask-owner",
+      blocker: { kind: "unresolved-threads", threads: [thread] },
+      head,
+    });
+    expect(
+      decideWatchStep({
+        observation: failing(["gates"]),
+        last: undefined,
+        awaitsDecision: false,
+        discussion: comments([], [thread]),
+      }).kind,
+    ).toBe("blocked");
+    expect(
+      decideWatchStep({
+        observation: passing,
+        last: undefined,
+        awaitsDecision: true,
+        discussion: comments([item(1)], [thread]),
+      }).kind,
+    ).toBe("none");
+  });
+
+  it("does not name a thread to the owner while the run on the last hand-off is going (its reply may not be resolved yet)", () => {
+    const last: LastHandoff = {
+      causeKey: causeKeyOf({ kind: "review-comments", items: [item(1)] }),
+      head,
+      toExecutor: true,
+      runEnded: false,
+      commentKeys: ["comment:1"],
+    };
+    const step = (input: LastHandoff) =>
+      decideWatchStep({
+        observation: passing,
+        last: input,
+        awaitsDecision: false,
+        discussion: comments([], [thread]),
+      }).kind;
+    expect(step(last)).toBe("none");
+    expect(step({ ...last, runEnded: true })).toBe("ask-owner");
+    // A question already put to the owner is not a run that is going.
+    expect(step({ ...last, toExecutor: false })).toBe("ask-owner");
   });
 });
 

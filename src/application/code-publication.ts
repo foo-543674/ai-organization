@@ -1,8 +1,11 @@
 import type {
+  CommentReplyText,
   CommitMessage,
   PullRequestBody,
   PullRequestTitle,
 } from "../domain/code-change-text.js";
+import type { Account } from "../domain/pull-request-discussion.js";
+import type { PullRequestRef } from "../domain/task.js";
 import type { AgentId, TaskId } from "../domain/ids.js";
 import type { Result } from "../domain/result.js";
 import type { WorkflowFinding } from "../domain/workflow-finding.js";
@@ -36,6 +39,8 @@ export type PublicationRefused =
   | { readonly kind: "nothing-to-push" }
   | { readonly kind: "not-pushed" }
   | { readonly kind: "pull-request-not-found" }
+  /** The review thread is not one of the task's pull request (or no longer exists). */
+  | { readonly kind: "comment-not-found" }
   | { readonly kind: "content-refused"; readonly findings: readonly ContentFinding[] }
   /** The business-term list is missing, unreadable or empty: nothing is published unchecked. */
   | { readonly kind: "content-check-unavailable"; readonly reason: string }
@@ -113,6 +118,21 @@ export interface PullRequestOpened extends PullRequestUpdated {
   readonly autoMerge: AutoMergeOutcome;
 }
 
+/** A comment the server wrote on the executor's behalf (ADR 0008 decision 7). */
+export interface CommentWritten {
+  readonly url: string;
+  /** The key of the server's own comment (`threadCommentKey` or `conversationCommentKey`). */
+  readonly key: string;
+}
+
+/** A reply in a review thread, with who wrote in the thread so far. */
+export interface ThreadReplyWritten extends CommentWritten {
+  /** The authors of the thread's comments, the reply included. */
+  readonly authors: readonly Account[];
+  /** The account the server writes as (the App's bot). */
+  readonly self: Account;
+}
+
 export interface CheckAnnotationReport {
   readonly path: string;
   readonly line?: number;
@@ -182,6 +202,23 @@ export interface CodePublication {
     work: TaskWork,
     update: PullRequestUpdate,
   ): Promise<Result<PullRequestUpdated, PublicationRefused>>;
+  /**
+   * Replies in a review thread of the task's pull request, after checking the text for business
+   * terms and secrets. Refused (`comment-not-found`) when the thread is not on that pull request.
+   */
+  replyInThread(
+    work: TaskWork,
+    pullRequest: PullRequestRef,
+    threadId: string,
+    text: CommentReplyText,
+  ): Promise<Result<ThreadReplyWritten, PublicationRefused>>;
+  /** Writes a conversation comment on the task's pull request, after the same check. */
+  commentOnPullRequest(
+    work: TaskWork,
+    pullRequest: PullRequestRef,
+    text: CommentReplyText,
+  ): Promise<Result<CommentWritten, PublicationRefused>>;
+  resolveThread(work: TaskWork, threadId: string): Promise<Result<void, PublicationRefused>>;
   /** Stops waiting (and answers with what it has) once `stop` is aborted (the caller left). */
   readChecks(work: TaskWork, stop?: AbortSignal): Promise<Result<ChecksReport, PublicationRefused>>;
 }

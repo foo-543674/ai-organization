@@ -8,9 +8,18 @@ import type { AddressInfo } from "node:net";
 // process. It checks the App's JWT and the installation token like GitHub would, and plays CI:
 // a pushed commit whose README.md contains "BROKEN" fails the "gates" check, with a job log.
 // A pull request whose head does not merge into main without conflicts is not mergeable, and
-// one with auto-merge on is merged once its head passes and is mergeable (ADR 0008).
+// one with auto-merge on is merged once its head passes and is mergeable (ADR 0008). Like a
+// ruleset that requires conversation resolution, an unresolved review thread blocks the merge;
+// a pull request opened with a seeded title starts with that discussion (ADR 0008 decision 7).
 
 export const FAKE_REPOSITORY = "octo/fixture";
+/** The account the App's replies are written as. */
+export const FAKE_APP_LOGIN = "aiorg-fixture[bot]";
+/** The authors the test configuration lists (publish.commentAuthors). */
+export const FAKE_COMMENT_AUTHORS = [
+  { login: "fixture-owner", id: 501 },
+  { login: "fixture-review[bot]" },
+] as const;
 export const FAKE_APP_ID = "4242";
 const INSTALLATION_ID = 77;
 /** A made-up business term; the test list holds only this. */
@@ -24,11 +33,44 @@ export interface FakeRequest {
   readonly body: unknown;
 }
 
+/** A comment as the fake keeps it: its author is a login and, for an account, its id. */
+export interface FakeComment {
+  readonly login: string;
+  readonly userId?: number;
+  readonly body: string;
+}
+
+export interface FakeThread {
+  readonly id: string;
+  resolved: boolean;
+  readonly path: string;
+  readonly line: number;
+  readonly comments: (FakeComment & { readonly id: number; readonly url: string })[];
+}
+
+/** What a pull request opened with a seeded title starts with. */
+export interface FakeDiscussionSeed {
+  readonly threads: readonly {
+    readonly path: string;
+    readonly line: number;
+    readonly comment: FakeComment;
+  }[];
+  readonly comments: readonly FakeComment[];
+}
+
 export interface FakeGitHub {
   readonly url: string;
   readonly privateKeyPem: string;
   /** Every request, in order. */
   readonly requests: readonly FakeRequest[];
+  /** A pull request opened later with this title starts with the discussion. */
+  seedDiscussion(title: string, seed: FakeDiscussionSeed): void;
+  /** The repository permission GitHub answers for a login (read when not set). */
+  setPermission(login: string, permission: "admin" | "write" | "read"): void;
+  /** The review threads of a pull request, as they are now. */
+  threadsOf(number: number): readonly FakeThread[];
+  /** The conversation comments of a pull request, as they are now. */
+  conversationOf(number: number): readonly (FakeComment & { readonly id: number })[];
   /**
    * Opens a pull request as someone would on GitHub, outside the server (as the executors of
    * before ADR 0008 did, with nothing recorded): returns its number.
@@ -120,6 +162,119 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
   let nextJob = 1000;
   let url = "";
   const repo = `/repos/${FAKE_REPOSITORY}`;
+  const seeds = new Map<string, FakeDiscussionSeed>();
+  const permissions = new Map<string, string>();
+  const threads = new Map<number, FakeThread[]>();
+  const conversations = new Map<number, (FakeComment & { id: number; url: string })[]>();
+  let nextComment = 5000;
+  let nextThread = 1;
+
+  /** An author as GraphQL answers it: a bot's login without the `[bot]` REST writes. */
+  const authorOf = ({ login, userId }: FakeComment) => ({
+    ...(login.endsWith("[bot]")
+      ? { __typename: "Bot", login: login.slice(0, -"[bot]".length) }
+      : { __typename: "User", login }),
+    ...(userId === undefined ? {} : { databaseId: userId }),
+  });
+  const commentNode = (comment: FakeComment & { id: number; url: string }) => ({
+    databaseId: comment.id,
+    url: comment.url,
+    body: comment.body,
+    author: authorOf(comment),
+  });
+  /** Starts a pull request's discussion from the seed registered for its title. */
+  const seedFor = (number: number, title: string) => {
+    const seed = seeds.get(title);
+    if (seed === undefined) return;
+    const place = `${url}/pull/${String(number)}`;
+    threads.set(
+      number,
+      seed.threads.map(({ path, line, comment }) => {
+        const id = (nextComment += 1);
+        return {
+          id: `PRRT_fake${String((nextThread += 1))}`,
+          resolved: false,
+          path,
+          line,
+          comments: [{ ...comment, id, url: `${place}#discussion_r${String(id)}` }],
+        };
+      }),
+    );
+    conversations.set(
+      number,
+      seed.comments.map((comment) => {
+        const id = (nextComment += 1);
+        return { ...comment, id, url: `${place}#issuecomment-${String(id)}` };
+      }),
+    );
+  };
+  const threadById = (id: string) => {
+    for (const [number, list] of threads) {
+      const thread = list.find((item) => item.id === id);
+      if (thread !== undefined) return { number, thread };
+    }
+    return undefined;
+  };
+
+  /** The GraphQL calls the server makes, told apart by the operation they name. */
+  const answerGraphql = (body: unknown) => {
+    const { query, variables } = body as { query: string; variables: Record<string, unknown> };
+    if (query.includes("enablePullRequestAutoMerge")) {
+      const pull = pulls.find((item) => pullResponse(item).node_id === variables["id"]);
+      if (pull !== undefined) pull.autoMerge = true;
+      return { data: { enablePullRequestAutoMerge: { clientMutationId: null } } };
+    }
+    if (query.includes("reviewThreads(")) {
+      const number = Number(variables["number"]);
+      return {
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: (threads.get(number) ?? []).map((thread) => ({
+                  id: thread.id,
+                  isResolved: thread.resolved,
+                  path: thread.path,
+                  line: thread.line,
+                  comments: { nodes: thread.comments.map(commentNode) },
+                })),
+              },
+              reviews: { nodes: [] },
+              comments: { nodes: (conversations.get(number) ?? []).map(commentNode) },
+            },
+          },
+        },
+      };
+    }
+    const found = threadById(String(variables["id"]));
+    if (found === undefined) return { data: { node: null } };
+    if (query.includes("addPullRequestReviewThreadReply")) {
+      const id = (nextComment += 1);
+      const comment = {
+        login: FAKE_APP_LOGIN,
+        userId: 999,
+        body: String(variables["body"]),
+        id,
+        url: `${url}/pull/${String(found.number)}#discussion_r${String(id)}`,
+      };
+      found.thread.comments.push(comment);
+      return { data: { addPullRequestReviewThreadReply: { comment: commentNode(comment) } } };
+    }
+    if (query.includes("resolveReviewThread")) {
+      found.thread.resolved = true;
+      return { data: { resolveReviewThread: { thread: { isResolved: true } } } };
+    }
+    return {
+      data: {
+        node: {
+          pullRequest: { number: found.number },
+          comments: {
+            nodes: found.thread.comments.map((comment) => ({ author: authorOf(comment) })),
+          },
+        },
+      },
+    };
+  };
 
   /** Answers with JSON. Returns true so a handler can `return send(...)`. */
   const send = (res: ServerResponse, status: number, body: unknown): true => {
@@ -211,6 +366,7 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
         merged: false,
       };
       pulls.push(pull);
+      seedFor(pull.number, title);
       return send(res, 201, pullResponse(pull));
     }
     if (method === "PATCH" && target.pathname.startsWith(`${repo}/pulls/`)) {
@@ -228,7 +384,8 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       if (pull === undefined) return send(res, 404, { message: "Not Found" });
       const sha = await branchHead(upstream, pull.head);
       const mergeable = sha !== "" && (await mergesCleanly(upstream, sha));
-      if (pull.autoMerge && !pull.merged && mergeable) {
+      const unresolved = (threads.get(pull.number) ?? []).some((thread) => !thread.resolved);
+      if (pull.autoMerge && !pull.merged && mergeable && !unresolved) {
         const verdict = await verdictOf(sha);
         pull.merged = !verdict.broken && !verdict.incomplete;
       }
@@ -241,10 +398,28 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       });
     }
     if (method === "POST" && target.pathname === "/graphql") {
-      const { variables } = body as { variables: { id: string } };
-      const pull = pulls.find((item) => pullResponse(item).node_id === variables.id);
-      if (pull !== undefined) pull.autoMerge = true;
-      return send(res, 200, { data: { enablePullRequestAutoMerge: { clientMutationId: null } } });
+      return send(res, 200, answerGraphql(body));
+    }
+    const permission = /^\/repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/.exec(
+      target.pathname,
+    );
+    if (method === "GET" && permission?.[1] !== undefined) {
+      const login = decodeURIComponent(permission[1]);
+      return send(res, 200, { permission: permissions.get(login.toLowerCase()) ?? "read" });
+    }
+    const issueComments = /^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/.exec(target.pathname);
+    if (method === "POST" && issueComments?.[1] !== undefined) {
+      const number = Number(issueComments[1]);
+      const id = (nextComment += 1);
+      const comment = {
+        login: FAKE_APP_LOGIN,
+        userId: 999,
+        body: (body as { body: string }).body,
+        id,
+        url: `${url}/pull/${String(number)}#issuecomment-${String(id)}`,
+      };
+      conversations.set(number, [...(conversations.get(number) ?? []), comment]);
+      return send(res, 201, { id, html_url: comment.url });
     }
     const checks = /^\/repos\/[^/]+\/[^/]+\/commits\/([0-9a-f]{40})\/check-runs$/.exec(
       target.pathname,
@@ -314,6 +489,14 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     url,
     privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }),
     requests,
+    seedDiscussion: (title, seed) => {
+      seeds.set(title, seed);
+    },
+    setPermission: (login, level) => {
+      permissions.set(login.toLowerCase(), level);
+    },
+    threadsOf: (number) => threads.get(number) ?? [],
+    conversationOf: (number) => conversations.get(number) ?? [],
     openPullRequest: ({ head, autoMerge }) => {
       const number = pulls.length + 1;
       pulls.push({

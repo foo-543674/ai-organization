@@ -359,6 +359,45 @@ describe("aiorg publishing commands (ADR 0007)", () => {
     expect(await runCli(extra.deps)).toBe(EXIT_USAGE);
     expect(extra.sent).toEqual([]);
   });
+  it("replies to a comment handed to the executor, from a file in its home (ADR 0008 decision 7)", async () => {
+    const thread = harness(
+      () => json(201, { url: "https://github.example/pull/7#discussion_r9", thread: "resolved" }),
+      ["reply", "--to", "thread:PRRT_1", "--body-file", "reply.md"],
+    );
+    expect(await runCli(thread.deps)).toBe(EXIT_OK);
+    expect(thread.sent).toEqual([
+      {
+        url: "/api/tasks/t-1/comment-replies",
+        body: { to: "thread:PRRT_1", body: "contents of reply.md" },
+      },
+    ]);
+    expect(thread.out).toEqual([
+      "replied https://github.example/pull/7#discussion_r9",
+      "the server resolved the thread",
+    ]);
+    const open = harness(
+      () => json(201, { url: "u", thread: "left-open" }),
+      ["reply", "--to", "thread:PRRT_1", "--body", "done"],
+    );
+    expect(await runCli(open.deps)).toBe(EXIT_OK);
+    expect(open.out[1]).toContain("the thread stays open");
+    const conversation = harness(
+      () => json(201, { url: "u#issuecomment-8" }),
+      ["reply", "--to", "comment:8", "--body", "done"],
+    );
+    expect(await runCli(conversation.deps)).toBe(EXIT_OK);
+    expect(conversation.out).toEqual(["replied u#issuecomment-8"]);
+    for (const argv of [
+      ["reply", "--body", "done"],
+      ["reply", "--to", "comment:8"],
+      ["reply", "--to", "comment:8", "--body", "a", "--body-file", "b"],
+      ["reply", "--to", "comment:8", "--body", "a", "--title", "t"],
+    ]) {
+      const refused = harness(() => json(201, {}), argv);
+      expect(await runCli(refused.deps), argv.join(" ")).toBe(EXIT_USAGE);
+      expect(refused.sent).toEqual([]);
+    }
+  });
   it("pushes and opens a draft pull request with auto-merge", async () => {
     const pushed = harness(
       () => json(201, { state: "pushed", branch: "aiorg/t-1", commit: "c2" }),

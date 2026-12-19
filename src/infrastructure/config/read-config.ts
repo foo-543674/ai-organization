@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+import type { ListedAuthor } from "../../domain/pull-request-discussion.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import type { RoleId } from "../../domain/role.js";
 
@@ -94,6 +95,21 @@ const publishFields = z.strictObject({
   checksPollMs: z.int().positive().default(15_000),
   /** How often the server reads the pull requests of tasks awaiting them (ADR 0008 decision 3). */
   pullRequestWatchMs: z.int().positive().default(60_000),
+  /**
+   * The GitHub accounts whose comments on a task's pull request go to its executor as quoted data
+   * (ADR 0008 decision 7): the owner and the reviewers the owner chose, AI bot accounts included
+   * (`<name>[bot]`). Matched by login, case-insensitively, never by display name; with `id` (the
+   * account's database id, `GET /users/<login>`), the id must match too. Anyone else's comments
+   * are never given to an agent.
+   */
+  commentAuthors: z
+    .array(
+      z.strictObject({
+        login: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/),
+        id: z.int().positive().optional(),
+      }),
+    )
+    .default([]),
 });
 
 /** A list to check against and "do not check" contradict each other: the box does not start. */
@@ -221,6 +237,8 @@ export interface CodePublishing {
   readonly checksWaitMs: number;
   readonly checksPollMs: number;
   readonly pullRequestWatchMs: number;
+  /** Whose pull request comments the executor is given (ADR 0008 decision 7). */
+  readonly commentAuthors: readonly ListedAuthor[];
 }
 
 /**
@@ -304,6 +322,7 @@ export const parseConfig = (
       checksWaitMs,
       checksPollMs,
       pullRequestWatchMs,
+      commentAuthors,
     } = publish;
     const businessTerms: BusinessTermsCheck =
       businessTermsFile !== undefined
@@ -327,6 +346,10 @@ export const parseConfig = (
         checksWaitMs,
         checksPollMs,
         pullRequestWatchMs,
+        commentAuthors: commentAuthors.map(({ login, id }) => ({
+          login,
+          ...(id === undefined ? {} : { id }),
+        })),
       },
     };
   };

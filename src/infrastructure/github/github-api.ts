@@ -1,5 +1,6 @@
 import { sign } from "node:crypto";
 import { z } from "zod";
+import type { Account } from "../../domain/pull-request-discussion.js";
 import { err, ok, type Result } from "../../domain/result.js";
 
 /** The Organization's GitHub App and the one repository its tokens are issued for (ADR 0007). */
@@ -34,10 +35,18 @@ export const TOKEN_PERMISSIONS = {
 export const WORKFLOW_PERMISSIONS = { workflows: "write" } as const;
 
 /**
- * What a token for the server's watch of the tasks' pull requests may do: read pull requests and
- * checks, nothing else (ADR 0008 decision 3).
+ * What a token for the server's watch of the tasks' pull requests may do: read pull requests
+ * (their comments included) and checks (ADR 0008 decision 3), and the repository's metadata, which
+ * answers whether an author may write to it (decision 7; every App has it). NOTE: unverified that
+ * `metadata: read` is enough for GET /repos/{owner}/{repo}/collaborators/{user}/permission with an
+ * installation token (GitHub's REST reference names it for fine-grained tokens). Check: issue a
+ * watch token in the box and ask for the owner's permission.
  */
-export const WATCH_PERMISSIONS = { pull_requests: "read", checks: "read" } as const;
+export const WATCH_PERMISSIONS = {
+  pull_requests: "read",
+  checks: "read",
+  metadata: "read",
+} as const;
 
 /**
  * What a token for cloning and fetching may do: read the repository's contents, nothing else
@@ -102,6 +111,34 @@ export interface PullRequestState {
   readonly mergeable: boolean | null;
 }
 
+/** A comment as GitHub answers it, with its text (the watch keeps it for listed authors only). */
+export interface RawComment {
+  readonly id: number;
+  readonly author: Account;
+  readonly url: string;
+  readonly body: string;
+}
+
+/** A pull request's review threads, reviews and conversation comments (ADR 0008 decision 7). */
+export interface RawDiscussion {
+  readonly threads: readonly {
+    readonly id: string;
+    readonly resolved: boolean;
+    readonly path?: string;
+    readonly line?: number;
+    readonly comments: readonly RawComment[];
+  }[];
+  readonly reviews: readonly (RawComment & { readonly state: string })[];
+  readonly comments: readonly RawComment[];
+}
+
+/** How many threads, comments per thread, reviews and conversation comments are read at most. */
+export const DISCUSSION_PAGE = 100;
+
+/** GitHub answers 403 when the App's installation lacks the permission an endpoint needs. */
+export const missingPermission = (what: string, permission: string): string =>
+  `${what}: GitHub refused; the GitHub App may need the ${permission} permission`;
+
 /** Calls GitHub's API for the Organization's code repository. */
 export interface GitHubRepositoryApi {
   /** A token that may only read pull requests and checks (WATCH_PERMISSIONS). */
@@ -143,6 +180,40 @@ export interface GitHubRepositoryApi {
   checkRuns(token: string, commit: string): Promise<Result<readonly CheckRun[], string>>;
   /** The last `maxChars` characters of an Actions job's log. */
   jobLogTail(token: string, jobId: number, maxChars: number): Promise<Result<string, string>>;
+  /**
+   * The first DISCUSSION_PAGE review threads (with their first DISCUSSION_PAGE comments), reviews
+   * and conversation comments of the pull request.
+   */
+  pullRequestDiscussion(token: string, number: number): Promise<Result<RawDiscussion, string>>;
+  /** Whether the account may write to the repository (GitHub's permission admin or write). */
+  writeAccessOf(token: string, login: string): Promise<Result<"write" | "no-write", string>>;
+  /** The pull request a review thread is on; undefined when the id is no review thread. */
+  reviewThreadPullRequest(
+    token: string,
+    threadId: string,
+  ): Promise<Result<number | undefined, string>>;
+  /** Replies in the thread; answers the reply and the authors of all the thread's comments. */
+  replyInThread(
+    token: string,
+    threadId: string,
+    body: string,
+  ): Promise<
+    Result<
+      {
+        readonly id: number;
+        readonly url: string;
+        readonly author: Account;
+        readonly threadAuthors: readonly Account[];
+      },
+      string
+    >
+  >;
+  resolveThread(token: string, threadId: string): Promise<Result<void, string>>;
+  addConversationComment(
+    token: string,
+    number: number,
+    body: string,
+  ): Promise<Result<{ readonly id: number; readonly url: string }, string>>;
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -209,6 +280,94 @@ const checkRunsShape = z.object({
   ),
 });
 const errorShape = z.object({ message: z.string() });
+
+/** An author as GraphQL answers it; a deleted account answers null (GitHub shows it as ghost). */
+const authorShape = z
+  .object({
+    __typename: z.string().optional(),
+    login: z.string(),
+    databaseId: z.int().nullable().optional(),
+  })
+  .nullable();
+/**
+ * The login as REST and the GitHub website write it. GraphQL answers a bot's login without the
+ * `[bot]` the configured author list holds (`<name>[bot]`), so it is added for a Bot.
+ * NOTE: unverified on github.com (read from the gh CLI's source, which adds it the same way).
+ * To check: read a bot's review comment with this query and compare the login with REST's.
+ */
+const loginOf = (raw: NonNullable<z.infer<typeof authorShape>>): string =>
+  raw.__typename === "Bot" && !raw.login.endsWith("[bot]") ? `${raw.login}[bot]` : raw.login;
+const toAccount = (raw: z.infer<typeof authorShape>): Account =>
+  raw === null
+    ? { login: "ghost" }
+    : { login: loginOf(raw), ...(raw.databaseId == null ? {} : { id: raw.databaseId }) };
+const commentNodeShape = z.object({
+  databaseId: z.int(),
+  url: z.string(),
+  body: z.string(),
+  author: authorShape,
+});
+const toRawComment = (raw: z.infer<typeof commentNodeShape>): RawComment => ({
+  id: raw.databaseId,
+  author: toAccount(raw.author),
+  url: raw.url,
+  body: raw.body,
+});
+const AUTHOR_FIELDS =
+  "author { __typename login ... on User { databaseId } ... on Bot { databaseId } }";
+const COMMENT_FIELDS = `databaseId url body ${AUTHOR_FIELDS}`;
+const PAGE = String(DISCUSSION_PAGE);
+const DISCUSSION_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: ${PAGE}) {
+        nodes { id isResolved path line comments(first: ${PAGE}) { nodes { ${COMMENT_FIELDS} } } }
+      }
+      reviews(first: ${PAGE}) { nodes { state ${COMMENT_FIELDS} } }
+      comments(first: ${PAGE}) { nodes { ${COMMENT_FIELDS} } }
+    }
+  }
+}`;
+const discussionShape = z.object({
+  repository: z.object({
+    pullRequest: z.object({
+      reviewThreads: z.object({
+        nodes: z.array(
+          z.object({
+            id: z.string(),
+            isResolved: z.boolean(),
+            path: z.string().nullable().optional(),
+            line: z.int().nullable().optional(),
+            comments: z.object({ nodes: z.array(commentNodeShape) }),
+          }),
+        ),
+      }),
+      reviews: z.object({ nodes: z.array(commentNodeShape.extend({ state: z.string() })) }),
+      comments: z.object({ nodes: z.array(commentNodeShape) }),
+    }),
+  }),
+});
+const REPLY_MUTATION = `mutation($id: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) {
+    comment { databaseId url ${AUTHOR_FIELDS} }
+  }
+}`;
+const THREAD_QUERY = `query($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      pullRequest { number }
+      comments(first: ${PAGE}) { nodes { ${AUTHOR_FIELDS} } }
+    }
+  }
+}`;
+const threadShape = z.object({
+  node: z
+    .object({
+      pullRequest: z.object({ number: z.int() }).optional(),
+      comments: z.object({ nodes: z.array(z.object({ author: authorShape })) }).optional(),
+    })
+    .nullable(),
+});
 
 /** GitHub's error message in a failed answer's body, or "" when there is none. */
 const errorMessageOf = (text: string): string => {
@@ -293,6 +452,49 @@ export const gitHubRepositoryApi = (
   };
 
   const bearer = (token: string) => `Bearer ${token}`;
+
+  /** A GraphQL call: its `data` in the shape, or GitHub's first error. */
+  const graphql = async <T>(
+    what: string,
+    token: string,
+    shape: z.ZodType<T>,
+    query: string,
+    variables: Readonly<Record<string, unknown>>,
+  ): Promise<Result<T, string>> => {
+    const answered = await json(
+      what,
+      z.object({ data: z.unknown().optional(), errors: z.array(errorShape).optional() }),
+      graphqlUrl(settings.apiUrl),
+      { method: "POST", authorization: bearer(token), body: { query, variables } },
+    );
+    if (!answered.ok) return answered;
+    const [first] = answered.value.errors ?? [];
+    if (first !== undefined) return err(`${what}: ${first.message.slice(0, MESSAGE_MAX)}`);
+    const parsed = shape.safeParse(answered.value.data);
+    return parsed.success ? ok(parsed.data) : err(`${what}: the answer has an unexpected shape`);
+  };
+
+  /** The pull request a review thread is on and its comments' authors; undefined if no thread. */
+  const threadOf = async (
+    token: string,
+    threadId: string,
+  ): Promise<
+    Result<
+      { readonly pullRequest: number; readonly authors: readonly Account[] } | undefined,
+      string
+    >
+  > => {
+    const read = await graphql("reading the review thread", token, threadShape, THREAD_QUERY, {
+      id: threadId,
+    });
+    if (!read.ok) return read;
+    const { node } = read.value;
+    if (node?.pullRequest === undefined || node.comments === undefined) return ok(undefined);
+    return ok({
+      pullRequest: node.pullRequest.number,
+      authors: node.comments.nodes.map((comment) => toAccount(comment.author)),
+    });
+  };
 
   /** Issues an installation token for the configured repository only, with these permissions. */
   const issue = async (
@@ -499,6 +701,106 @@ export const gitHubRepositoryApi = (
       const tail = await streamTail(response, maxChars * 4).catch(() => undefined);
       if (tail === undefined) return err(`${what}: the log could not be read`);
       return ok(tail.toString("utf8").slice(-maxChars));
+    },
+
+    pullRequestDiscussion: async (token, number) => {
+      const what = "reading the pull request's comments";
+      const read = await graphql(what, token, discussionShape, DISCUSSION_QUERY, {
+        owner: settings.owner,
+        name: settings.repository,
+        number,
+      });
+      if (!read.ok)
+        return read.error.includes("HTTP 403")
+          ? err(missingPermission(what, "Pull requests: read"))
+          : read;
+      const pull = read.value.repository.pullRequest;
+      return ok({
+        threads: pull.reviewThreads.nodes.map((thread) => ({
+          id: thread.id,
+          resolved: thread.isResolved,
+          ...(thread.path == null ? {} : { path: thread.path }),
+          ...(thread.line == null ? {} : { line: thread.line }),
+          comments: thread.comments.nodes.map(toRawComment),
+        })),
+        reviews: pull.reviews.nodes.map((review) => ({
+          ...toRawComment(review),
+          state: review.state,
+        })),
+        comments: pull.comments.nodes.map(toRawComment),
+      });
+    },
+
+    writeAccessOf: async (token, login) => {
+      const what = `reading the repository permission of ${login}`;
+      const read = await json(
+        what,
+        z.object({ permission: z.string() }),
+        `${settings.apiUrl}${repoPath}/collaborators/${encodeURIComponent(login)}/permission`,
+        { method: "GET", authorization: bearer(token) },
+      );
+      if (!read.ok)
+        return read.error.includes("HTTP 403")
+          ? err(missingPermission(what, "Metadata: read"))
+          : read;
+      // GitHub answers maintain as write and triage as read in `permission`.
+      const { permission } = read.value;
+      return ok(permission === "admin" || permission === "write" ? "write" : "no-write");
+    },
+
+    reviewThreadPullRequest: async (token, threadId) => {
+      const thread = await threadOf(token, threadId);
+      return thread.ok ? ok(thread.value?.pullRequest) : thread;
+    },
+
+    replyInThread: async (token, threadId, body) => {
+      const replied = await graphql(
+        "replying in the review thread",
+        token,
+        z.object({
+          addPullRequestReviewThreadReply: z.object({
+            comment: z.object({ databaseId: z.int(), url: z.string(), author: authorShape }),
+          }),
+        }),
+        REPLY_MUTATION,
+        { id: threadId, body },
+      );
+      if (!replied.ok) return replied;
+      const { comment } = replied.value.addPullRequestReviewThreadReply;
+      const thread = await threadOf(token, threadId);
+      if (!thread.ok) return thread;
+      return ok({
+        id: comment.databaseId,
+        url: comment.url,
+        author: toAccount(comment.author),
+        threadAuthors: thread.value?.authors ?? [],
+      });
+    },
+
+    resolveThread: async (token, threadId) => {
+      const resolved = await graphql(
+        "resolving the review thread",
+        token,
+        z.object({
+          resolveReviewThread: z.object({ thread: z.object({ isResolved: z.boolean() }) }),
+        }),
+        "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }",
+        { id: threadId },
+      );
+      if (!resolved.ok) return resolved;
+      return resolved.value.resolveReviewThread.thread.isResolved
+        ? ok(undefined)
+        : err("resolving the review thread: GitHub left it unresolved");
+    },
+
+    addConversationComment: async (token, number, body) => {
+      const added = await json(
+        "commenting on the pull request",
+        z.object({ id: z.int(), html_url: z.string() }),
+        `${settings.apiUrl}${repoPath}/issues/${String(number)}/comments`,
+        { method: "POST", authorization: bearer(token), body: { body } },
+      );
+      return added.ok ? ok({ id: added.value.id, url: added.value.html_url }) : added;
     },
   };
 };

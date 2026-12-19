@@ -31,7 +31,10 @@ import {
 import { ownerWordingOf } from "./application/owner-wording.js";
 import { endHandoffsOfStoppedRuns, watchPullRequests } from "./application/watch-pull-requests.js";
 import { adoptOpenPullRequests } from "./application/adopt-open-pull-requests.js";
-import { gitHubPullRequestReading } from "./infrastructure/github/github-pull-request-reading.js";
+import {
+  gitHubPullRequestReading,
+  gitHubThreadResolution,
+} from "./infrastructure/github/github-pull-request-reading.js";
 import { sqlitePullRequestHandoffRepository } from "./infrastructure/sqlite/sqlite-pull-request-handoff-repository.js";
 import { sqliteEscalationRepository } from "./infrastructure/sqlite/sqlite-escalation-repository.js";
 import { sqlitePushHoldRepository } from "./infrastructure/sqlite/sqlite-push-hold-repository.js";
@@ -198,6 +201,9 @@ const publication: CodePublication =
         updatePullRequest: notConfigured,
         readPullRequest: notConfigured,
         readChecks: notConfigured,
+        replyInThread: notConfigured,
+        commentOnPullRequest: notConfigured,
+        resolveThread: notConfigured,
       }
     : gitHubCodePublication({
         worktrees,
@@ -221,12 +227,15 @@ const publication: CodePublication =
         checksPollMs: publishing.checksPollMs,
       });
 
+// Whose pull request comments go to the executor (ADR 0008 decision 7); nobody's without publishing.
+const commentAuthors = publishing?.commentAuthors ?? [];
 const deps = {
   tasks,
   escalations,
   handoffs,
   pushHolds,
   ownerWording,
+  commentAuthors,
   contextStore: fileContextStore(config.value.contextDirs),
   additions: sqliteContextAdditionRepository(db),
   additionIds: randomContextAdditionIdIssuer,
@@ -288,15 +297,28 @@ const watch =
           tasks,
           escalations,
           handoffs,
-          pullRequests: gitHubPullRequestReading(github),
+          pullRequests: gitHubPullRequestReading(github, commentAuthors),
+          threads: gitHubThreadResolution(github),
+          commentAuthors,
           handoffIds: randomPullRequestHandoffIdIssuer,
           eventIds: randomEventIdIssuer,
           escalationIds: randomEscalationIdIssuer,
           clock: systemClock,
           ownerWording,
-          reportSettled: (task) => {
+          // The threads resolved unread are named to the owner here, after the task ended: link and
+          // authors only, in the server's log (ADR 0008 decision 7; no agent reads it).
+          reportSettled: (task, dismissed) => {
             console.log(
               `task ${task.id} completed: pull request ${task.pullRequest?.outcome ?? ""}`,
+            );
+            for (const { thread } of dismissed)
+              console.log(
+                `task ${task.id} pull request thread resolved unread by the server: ${thread.url} by ${thread.authors.join(", ")}`,
+              );
+          },
+          reportDismissed: (task, thread) => {
+            console.log(
+              `task ${task.id} pull request thread of authors who may not write resolved unread: ${thread.id}`,
             );
           },
           reportHandedOff: (handoff) => {

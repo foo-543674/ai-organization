@@ -16,7 +16,11 @@
         "name": "your-app[bot]",
         "email": "your-bot-user-id+your-app[bot]@users.noreply.github.com"
       },
-      "businessTermsFile": "/etc/aiorg/business-terms"
+      "businessTermsFile": "/etc/aiorg/business-terms",
+      "commentAuthors": [
+        { "login": "your-github-login", "id": 1234567 },
+        { "login": "your-review-app[bot]" }
+      ]
     }
   },
   "agents": {
@@ -46,11 +50,13 @@
         "Bash(aiorg update-branch)",
         "Bash(aiorg pr *)",
         "Bash(aiorg checks)",
+        "Bash(aiorg reply *)",
         "Bash(git status)",
         "Bash(git diff)",
         "Edit(~/artifact.md)",
         "Edit(~/commit-message.md)",
         "Edit(~/pull-request.md)",
+        "Edit(~/reply.md)",
         "Edit(//box/worktrees/**)"
       ],
       "passEnv": ["PATH", "CLAUDE_CODE_OAUTH_TOKEN"],

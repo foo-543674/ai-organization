@@ -27,6 +27,7 @@ const publishing = (
   businessTerms,
   checksWaitMs: 1,
   checksPollMs: 1,
+  commentAuthors: [],
 });
 
 describe("the private files the startup check keeps from the agents", () => {

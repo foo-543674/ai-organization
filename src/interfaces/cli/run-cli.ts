@@ -3,6 +3,7 @@ import { raiseEscalationResponse } from "../../contract/escalations.js";
 import {
   branchUpdateResponse,
   checksResponse,
+  commentReplyResponse,
   commitResponse,
   pullRequestResponse,
   pullRequestShowResponse,
@@ -40,6 +41,7 @@ export const USAGE = [
   "       aiorg pr     [--task <id>] --show",
   "       aiorg pr     [--task <id>] --update --title <text> (--body <text> | --body-file <path>)",
   "       aiorg checks [--task <id>]",
+  "       aiorg reply  [--task <id>] --to <target> (--body <text> | --body-file <path>)",
   "",
   "Defaults come from AIORG_TASK_ID, AIORG_ESCALATION_ID, and AIORG_API_SOCKET.",
 ].join("\n");
@@ -87,6 +89,12 @@ type Command =
       readonly source: TextSource;
     }
   | { readonly kind: "pr-show"; readonly taskId: string }
+  | {
+      readonly kind: "reply";
+      readonly taskId: string;
+      readonly to: string;
+      readonly source: TextSource;
+    }
   | { readonly kind: "checks"; readonly taskId: string };
 
 type Parsed =
@@ -107,6 +115,7 @@ const OPTION_NAMES = [
   "title",
   "body",
   "body-file",
+  "to",
 ] as const;
 type OptionName = (typeof OPTION_NAMES)[number];
 /** Options without a value. */
@@ -120,6 +129,7 @@ const PUBLISHING: Readonly<Record<string, readonly (OptionName | FlagName)[]>> =
   "update-branch": [],
   pr: ["title", "body", "body-file", "draft", "auto-merge", "update", "show"],
   checks: [],
+  reply: ["to", "body", "body-file"],
 };
 const PUBLISHING_OPTIONS = new Set(Object.values(PUBLISHING).flat());
 
@@ -181,6 +191,12 @@ const parsePublishing = (name: string, taskId: string, args: SplitArgs): Parsed 
     };
   }
   if (name === "update-branch") return { ok: true, command: { kind: "update-branch", taskId } };
+  if (name === "reply") {
+    const source = sourceOf(values.body, values["body-file"]);
+    if (values.to === undefined || source === undefined)
+      return { ok: false, message: "give --to and either --body or --body-file" };
+    return { ok: true, command: { kind: "reply", taskId, to: values.to, source } };
+  }
   return { ok: true, command: { kind: name === "push" ? "push" : "checks", taskId } };
 };
 
@@ -232,7 +248,7 @@ const parseCommand = (deps: CliDeps): Parsed => {
     PUBLISHING_OPTIONS.has(option as OptionName | FlagName),
   );
   if (misplaced !== undefined) {
-    return { ok: false, message: `--${misplaced} applies only to commit or pr` };
+    return { ok: false, message: `--${misplaced} applies only to commit, pr or reply` };
   }
   if (name === "context") {
     if (
@@ -452,6 +468,20 @@ const renderers: Record<Command["kind"], (json: unknown) => readonly string[] | 
           : [];
     return [`${created ? "opened" : "already open"} ${url}`, ...merge];
   },
+  reply: (json) => {
+    const replied = commentReplyResponse.safeParse(json);
+    if (!replied.success) return undefined;
+    const { url, thread } = replied.data;
+    const after =
+      thread === "resolved"
+        ? ["the server resolved the thread"]
+        : thread === "left-open"
+          ? ["the thread stays open: someone outside the reviewers you work with wrote in it"]
+          : thread === "resolve-failed"
+            ? ["the thread could not be resolved; the server tells the owner if it stays open"]
+            : [];
+    return [`replied ${inline(url)}`, ...after];
+  },
   checks: (json) => {
     const report = checksResponse.safeParse(json);
     return report.success ? renderChecks(report.data) : undefined;
@@ -548,6 +578,10 @@ export const runCli = async (deps: CliDeps): Promise<number> => {
   if (command.kind === "commit") {
     const body = { message: text, replaceUnpushed: command.replaceUnpushed };
     return post(deps, socketPath, `${taskPath(command.taskId)}/commits`, body, command.kind);
+  }
+  if (command.kind === "reply") {
+    const path = `${taskPath(command.taskId)}/comment-replies`;
+    return post(deps, socketPath, path, { to: command.to, body: text }, command.kind);
   }
   if (command.kind === "pr-update") {
     const path = `${taskPath(command.taskId)}/pull-request/update`;

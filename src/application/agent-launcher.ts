@@ -1,7 +1,7 @@
 import type { AnsweredEscalation, OpenEscalation } from "../domain/escalation.js";
 import type { AgentId } from "../domain/ids.js";
 import type { EventOf } from "../domain/organization-event.js";
-import type { PullRequestBlocker } from "../domain/pull-request-watch.js";
+import type { ExecutorBlocker } from "../domain/pull-request-watch.js";
 import type { RequestText } from "../domain/request-text.js";
 import type { PullRequestRef } from "../domain/task.js";
 import type { RoleId } from "../domain/role.js";
@@ -31,11 +31,12 @@ export type AssignmentEvent =
   | {
       /**
        * The agent that claimed a task continues it to fix the task's pull request, blocked by
-       * `blocker` (ADR 0008). The details are read with `aiorg checks`.
+       * `blocker` (ADR 0008). The details of failed checks are read with `aiorg checks`; the
+       * listed authors' comments come quoted in the blocker.
        */
       readonly kind: "pull-request-blocked";
       readonly event: EventOf<"pull-request-blocked">;
-      readonly blocker: PullRequestBlocker;
+      readonly blocker: ExecutorBlocker;
       readonly pullRequest: PullRequestRef;
     };
 

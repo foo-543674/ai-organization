@@ -271,4 +271,78 @@ export const migrations: readonly string[] = [
      organization_id TEXT NOT NULL,
      checked_at INTEGER NOT NULL
    ) STRICT;`,
+  // Comments on a task's pull request (ADR 0008 decision 7). The listed authors' comments are a
+  // cause handed to the executor, quoted in `comments`; review threads of authors outside the list
+  // who may write are a cause put to the owner only, named (link and logins) in `comments`. The
+  // hand-offs are rebuilt with the wider CHECK, and events with them, as in the migration before.
+  // The comment marks keep what the executor replied to (and the server's own replies) and the
+  // threads named to the owner; the dismissed threads keep, for the owner only, the threads of
+  // outsiders who may not write that the server resolved unread (link and logins, never text).
+  `CREATE TABLE pull_request_handoffs_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     cause TEXT NOT NULL CHECK (cause IN ('checks-failed', 'merge-conflict', 'review-comments',
+                                          'unresolved-threads')),
+     cause_key TEXT NOT NULL,
+     checks TEXT NOT NULL, -- a JSON array of the failing checks' names; [] for other causes
+     comments TEXT NOT NULL DEFAULT '[]', -- a JSON array of the items or threads of the cause
+     head TEXT NOT NULL,
+     handed_at INTEGER NOT NULL,
+     run_ended_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     CHECK (cause <> 'unresolved-threads' OR escalation_id IS NOT NULL)
+   ) STRICT;
+   INSERT INTO pull_request_handoffs_next (rowid, id, organization_id, task_id, cause, cause_key,
+                                           checks, head, handed_at, run_ended_at, escalation_id)
+     SELECT rowid, id, organization_id, task_id, cause, cause_key, checks, head, handed_at,
+            run_ended_at, escalation_id FROM pull_request_handoffs;
+   CREATE TABLE events_next (
+     id TEXT PRIMARY KEY,
+     organization_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('unclaimed-task-exists', 'escalation-raised',
+                                        'decision-recorded', 'pull-request-blocked')),
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     occurred_at INTEGER NOT NULL,
+     dispatched_at INTEGER,
+     escalation_id TEXT REFERENCES escalations (id),
+     handoff_id TEXT REFERENCES pull_request_handoffs_next (id),
+     recorded_by_kind TEXT NOT NULL DEFAULT 'unverified'
+       CHECK (recorded_by_kind IN ('owner', 'server', 'agent', 'unverified')),
+     recorded_by_agent TEXT,
+     recorded_by_role TEXT,
+     CHECK ((kind IN ('escalation-raised', 'decision-recorded')) = (escalation_id IS NOT NULL)),
+     CHECK ((kind = 'pull-request-blocked') = (handoff_id IS NOT NULL)),
+     CHECK ((recorded_by_kind = 'agent') = (recorded_by_agent IS NOT NULL)
+        AND (recorded_by_kind = 'agent') = (recorded_by_role IS NOT NULL))
+   ) STRICT;
+   INSERT INTO events_next (rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at,
+                            escalation_id, handoff_id, recorded_by_kind, recorded_by_agent,
+                            recorded_by_role)
+     SELECT rowid, id, organization_id, kind, task_id, occurred_at, dispatched_at, escalation_id,
+            handoff_id, recorded_by_kind, recorded_by_agent, recorded_by_role FROM events;
+   DROP TABLE events;
+   DROP TABLE pull_request_handoffs;
+   ALTER TABLE pull_request_handoffs_next RENAME TO pull_request_handoffs;
+   ALTER TABLE events_next RENAME TO events;
+   CREATE INDEX pull_request_handoffs_by_task
+     ON pull_request_handoffs (organization_id, task_id, handed_at);
+   CREATE INDEX events_undispatched ON events (occurred_at) WHERE dispatched_at IS NULL;
+   CREATE TABLE pull_request_comment_marks (
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     mark TEXT NOT NULL CHECK (mark IN ('handled', 'asked')),
+     key TEXT NOT NULL,
+     marked_at INTEGER NOT NULL,
+     PRIMARY KEY (organization_id, task_id, mark, key)
+   ) STRICT;
+   CREATE TABLE pull_request_dismissed_threads (
+     organization_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks (id),
+     thread_id TEXT NOT NULL,
+     url TEXT NOT NULL,
+     authors TEXT NOT NULL, -- a JSON array of logins
+     resolved_at INTEGER NOT NULL,
+     PRIMARY KEY (organization_id, task_id, thread_id)
+   ) STRICT;`,
 ];
