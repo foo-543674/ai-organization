@@ -138,10 +138,11 @@ case "$request" in
     exit 0
     ;;
   *merge-probe*)
-    # Takes its pull request to the merge the Organization set (ADR 0008 decisions 25-27). The
-    # first run opens it titled after the variant ("codeowners" makes the fake GitHub wait for a
-    # code owner). With "empty", the run resumed on a conflict merges main and resolves the
-    # README to main's text, so nothing of the change is left; it says so and pushes.
+    # Takes its pull request to the merge the repository's own rules lead to (ADR 0008 decisions
+    # 25-27, ADR 0009). The first run opens it titled after the variant ("codeowners" makes the
+    # fake GitHub wait for a code owner; a test may do so for another title). With "empty", the
+    # run resumed on a conflict merges main and resolves the README to main's text, so nothing of
+    # the change is left; it says so and pushes.
     out="$HOME/merge.txt"
     readme="$AIORG_WORKTREE/README.md"
     case "$request" in
@@ -158,10 +159,11 @@ case "$request" in
         ;;
     esac
     aiorg claim >/dev/null
-    variant=external
+    variant=outside
     case "$request" in
       *'merge-probe codeowners'*) variant=codeowners ;;
       *'merge-probe empty'*) variant=empty ;;
+      *'merge-probe late'*) variant=late ;;
     esac
     printf '# fixture\nfrom the %s probe\n' "$variant" >"$readme"
     printf 'Change the README\n' >"$HOME/commit-message.md"

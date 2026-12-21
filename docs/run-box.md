@@ -205,11 +205,7 @@ NOTE: 未検証。コミット・push・PR の段 (下の 4〜8) は、本物の
    ]
    ```
 
-   `codeRepository.publish.merge` には、作業先のマージの方針を書く。設定の例は `"auto-merge"` (無くても同じ。本体が自動マージを予約し、GitHub が条件のそろったところでマージする)。作業先が独自のマージの手順を持ち、自動マージの予約を禁じているなら `"external"` を書く (本体は予約もマージもしない。外の手順を誰がどう始めるかはまだ決まっていない、ADR 0008「決まっていないこと」)。それ以外の値では本体が起動しない。前の設定を写していて、遂行役の起動の許可や仕事に `--auto-merge` を書いていたら消す (`aiorg pr` は `--auto-merge` を断る)
-
-   ```json
-   "merge": "external"
-   ```
+   マージの方針は設定に書かない。本体は作業先の GitHub の決まりに従う (ADR 0009): 作業先のリポジトリの設定で自動マージ (Settings → General → Pull Requests の「Allow auto-merge」) を許していれば、本体が自動マージを予約し (既にマージできる PR は本体がマージし)、GitHub が ruleset と必須の検査のそろったところでマージする。許していなければ、本体は予約もマージもせず、作業先の手順でマージかクローズされるのを待つ。前の設定を写していて `codeRepository.publish.merge` (`"auto-merge"` / `"external"`) が残っていたら消す (残っていると本体は起動せず、その鍵を消すように出す)。`"external"` にしていた作業先は、自動マージを許していなければ同じに動く。`"auto-merge"` にしていた作業先で自動マージを許していなければ、本体はマージしなくなる (マージさせたいなら作業先の設定で許す)。遂行役の起動の許可や仕事に `--auto-merge` を書いていたら消す (`aiorg pr` は `--auto-merge` を断る)。本体は許しているかを App の `Contents: write` (公開に使う権限で、足すものは無い) で読む。読めなければ `box logs box` に `whether the repository allows auto-merge not read` と要る権限が出る
 
    語の検査を外す Organization (2 の仕事の Organization) では、写した設定の `codeRepository.publish` から `"businessTermsFile": "/etc/aiorg/business-terms"` の行を消し、代わりに `"businessTermsCheck": "off"` を書く (両方を書くと本体は起動しない。どちらも無いと起動はして、push も PR も断る)。`publish` の他の項目は上と同じ。`github.repository` と `codeRepository.url` は、その Organization の作業先のリポジトリにする
 
@@ -239,9 +235,9 @@ NOTE: 未検証。コミット・push・PR の段 (下の 4〜8) は、本物の
 
 5. 次を見る
    - 画面の Task に PR へのリンクと、遂行役の報告 (PR の URL、見た CI の状態、変更の要約) が出る。報告の後に CI が落ちると、見張りの間 (既定 60 秒) の内に「最後の止まり: 遂行役に直しを頼みました (そのとき通っていなかった検査: ...)」が出て、同じ遂行役が直して報告し直す。同じ原因で 3 回直せなければ、画面の「判断の要求」に問いが出る
-   - PR がマージされると (`"auto-merge"` では本体が予約した自動マージか本体のマージ、`"external"` では作業先の手順)、Task が「完了しました (PR #N をマージしました)」になる。`aiorg pr` の出力 (遂行役の報告に写っていれば) に `auto-merge reserved by the server` が出て、`box logs box` に、本体が予約し直したら `task <id> pull request #<番号>: auto-merge reserved`、本体がマージしたら `merged at <コミット>` が出る。NOTE: 未検証 (ADR 0008「引き受けること」)。ならなければ `box logs box` の `pull request not read` の行を判断依頼に書く
-   - CODEOWNERS の承認が要る PR (`"auto-merge"` の作業先) では、検査が通った後の見張りの間の内に、画面の「判断の要求」に「CODEOWNERS の持ち主の承認を待っています」が出て、遂行役は再開されない。承認すると自動マージでマージされ、Task が完了する
-   - GitHub の PR が `aiorg/<Task の id>` のブランチから出ていて、コミットの作者が App の bot で、コミットメッセージと PR の形が作業先の規則 (ai-organization なら `.agents/rules/writing.md` のコミット規約) に合っている。`"auto-merge"` の作業先では、本体が自動マージを予約している
+   - PR がマージされると (作業先が自動マージを許していれば本体が予約した自動マージか本体のマージ、許していなければ作業先の手順)、Task が「完了しました (PR #N をマージしました)」になる。`aiorg pr` の出力 (遂行役の報告に写っていれば) に `auto-merge reserved by the server` (許していない作業先では `auto-merge not reserved: the repository does not allow auto-merge; ...`) が出て、`box logs box` に、本体が予約し直したら `task <id> pull request #<番号>: auto-merge reserved`、本体がマージしたら `merged at <コミット>` が出る。NOTE: 未検証 (ADR 0008・ADR 0009「引き受けること」)。ならなければ `box logs box` の `pull request not read` と `whether the repository allows auto-merge not read` の行を判断依頼に書く。作業先の設定の「Allow auto-merge」を切った状態でも 1 度出し、本体が予約もマージもせず、外でマージすると完了することを見る
+   - CODEOWNERS の承認が要る PR (自動マージを許している作業先) では、検査が通った後の見張りの間の内に、画面の「判断の要求」に「CODEOWNERS の持ち主の承認を待っています」が出て、遂行役は再開されない。承認すると自動マージでマージされ、Task が完了する
+   - GitHub の PR が `aiorg/<Task の id>` のブランチから出ていて、コミットの作者が App の bot で、コミットメッセージと PR の形が作業先の規則 (ai-organization なら `.agents/rules/writing.md` のコミット規約) に合っている。自動マージを許している作業先では、本体が自動マージを予約している
    - ai-organization への PR では、受け入れの判定 (`aiorg/acceptance`) が台帳のスナップショットの無いことで落ちたままになる。箱の外のレビュー主体 (ホストの AI) がレビューしてスナップショットを出すまでマージされない (ADR 0007「引き受けること」。引き取り方は `docs/review-contract.md`「箱の遂行役の変更のレビュー」)
    - `box logs box` にトークンの値が出ていない。遂行役の成果・PR の本文に、業務の語と箱の秘密が出ていない
    - PR にレビューのスレッドを 1 つ書く (一覧に載せた自分のアカウントで)。見張りの間の内に「最後の止まり: 遂行役に直しを頼みました (一覧の書き手がコメントしていました)」が出て、同じ遂行役が直して push し、スレッドに返信し、本体がスレッドを解決する。一覧に無いアカウントでも書けるなら、書き込み権限の無いアカウントのスレッドが返信なしに解決されること (Task の完了の後に `box logs box` の `resolved unread by the server` の行) と、書き込み権限のあるアカウントのスレッドが「判断の要求」に出ることを見る。NOTE: 未検証 (ADR 0008「引き受けること」)。`box logs box` に `pull request not read` の行 (権限が足りなければ `the GitHub App may need the <権限> permission`) が出たら判断依頼に書く

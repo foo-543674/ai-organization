@@ -230,6 +230,39 @@ describe("the server's own merging (ADR 0008 decisions 25 and 27)", () => {
     });
   });
 
+  it.each([true, false])(
+    "reads whether the repository allows auto-merge (%s) from the repository (ADR 0009)",
+    async (allowed) => {
+      const { seen, fetchImpl } = fakeFetch(() =>
+        json({ full_name: "octo/repo", allow_auto_merge: allowed }),
+      );
+      expect(await gitHubRepositoryApi(settings, fetchImpl).autoMergeAllowed("tok")).toEqual({
+        ok: true,
+        value: allowed,
+      });
+      expect(seen[0]).toMatchObject({
+        method: "GET",
+        url: "https://api.example.test/repos/octo/repo",
+      });
+      expect(seen[0]?.headers.get("authorization")).toBe("Bearer tok");
+    },
+  );
+
+  it.each([
+    ["leaves the setting out", () => json({ full_name: "octo/repo" })],
+    ["refuses", () => json({ message: "Resource not accessible" }, 403)],
+  ])(
+    "names the Contents: write permission when GitHub %s, never reading it as not allowed",
+    async (_case, answer) => {
+      const { fetchImpl } = fakeFetch(answer);
+      expect(await gitHubRepositoryApi(settings, fetchImpl).autoMergeAllowed("tok")).toEqual({
+        ok: false,
+        error:
+          "reading whether the repository allows auto-merge: GitHub refused; the GitHub App may need the Contents: write permission",
+      });
+    },
+  );
+
   it("refuses a pull request answer of an unexpected shape", async () => {
     const { fetchImpl } = fakeFetch(() =>
       json({ state: "draft", merged: false, head: { sha: "not-a-commit" } }),

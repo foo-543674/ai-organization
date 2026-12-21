@@ -430,7 +430,10 @@ describe("aiorg publishing commands (ADR 0007)", () => {
   });
   it.each([
     [{ kind: "enabled" }, "auto-merge reserved by the server"],
-    [{ kind: "not-reserved", why: "external" }, "the repository's own process merges it"],
+    [
+      { kind: "not-reserved", why: "not-allowed" },
+      "auto-merge not reserved: the repository does not allow auto-merge; it is merged by the repository's own process",
+    ],
     [
       { kind: "failed", reason: "not allowed" },
       "auto-merge not reserved yet (the server tries again): not allowed",
@@ -594,7 +597,7 @@ describe("aiorg publishing commands (ADR 0007)", () => {
       ["pr", "--body", "b"],
       ["pr", "--update", "--title", "t", "--body", "b", "--draft"],
       ["pr", "--update", "--title", "t", "--body", "b", "--auto-merge"],
-      // The server reserves auto-merge by the Organization's setting (ADR 0008 decision 25).
+      // The server reserves auto-merge by the repository's own settings (ADR 0009).
       ["pr", "--title", "t", "--body", "b", "--auto-merge"],
       ["pr", "--title", "t"],
       ["checks", "--draft"],

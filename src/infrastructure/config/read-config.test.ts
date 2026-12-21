@@ -311,23 +311,23 @@ describe("codeRepository.publish", () => {
     });
   });
 
-  describe("merge (ADR 0008 decision 25)", () => {
-    const mergeOf = (overrides: Record<string, unknown>) => {
-      const result = parse(overrides);
-      return result.ok ? result.value.codeRepository?.publish?.merge : result.error.kind;
-    };
-
-    it("has the server reserve auto-merge by default", () => {
-      expect(mergeOf({})).toBe("auto-merge");
+  describe("merge (removed by ADR 0009)", () => {
+    it("starts without it: the server follows the repository's own settings", () => {
+      expect(parse({}).ok).toBe(true);
     });
 
-    it.each(["auto-merge", "external"])("takes %s", (merge) => {
-      expect(mergeOf({ merge })).toBe(merge);
-    });
-
-    it.each(["manual", "", "AUTO-MERGE", true, null])("refuses %j", (merge) => {
-      expect(mergeOf({ merge })).toBe("invalid-config");
-    });
+    it.each(["auto-merge", "external", "", null])(
+      "refuses %j, naming the key to delete and why",
+      (merge) => {
+        const result = parse({ merge });
+        expect(result.ok).toBe(false);
+        if (result.ok) return;
+        expect(result.error.kind).toBe("invalid-config");
+        expect(result.error.reason).toContain("codeRepository.publish.merge");
+        expect(result.error.reason).toContain("delete it");
+        expect(result.error.reason).toContain("ADR 0009");
+      },
+    );
   });
 
   it("refuses an https remote that is not the App's repository", () => {

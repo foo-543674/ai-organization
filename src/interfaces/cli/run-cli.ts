@@ -464,7 +464,9 @@ const renderers: Record<Command["kind"], (json: unknown) => readonly string[] | 
           ? ["auto-merge reserved by the server"]
           : autoMerge.why === "draft"
             ? ["auto-merge not reserved: the pull request is a draft"]
-            : ["the repository's own process merges it"];
+            : [
+                "auto-merge not reserved: the repository does not allow auto-merge; it is merged by the repository's own process",
+              ];
     return [`${created ? "opened" : "already open"} ${url}`, ...merge];
   },
   reply: (json) => {

@@ -92,11 +92,12 @@ export interface PullRequestRequest extends PullRequestUpdate {
 
 /**
  * Whether the server reserved auto-merge on the pull request it opened or found (ADR 0008
- * decision 25: by the Organization's merge policy, not by the executor): not when the repository
- * merges by its own process (`external`) or for a draft, which GitHub does not auto-merge.
+ * decision 25 and ADR 0009: by the repository's own GitHub settings, not by the executor): not when
+ * the repository does not allow auto-merge (`not-allowed`: its own process merges) or for a draft,
+ * which GitHub does not auto-merge.
  */
 export type AutoMergeOutcome =
-  | { readonly kind: "not-reserved"; readonly why: "external" | "draft" }
+  | { readonly kind: "not-reserved"; readonly why: "not-allowed" | "draft" }
   | { readonly kind: "enabled" }
   | { readonly kind: "failed"; readonly reason: string };
 

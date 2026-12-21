@@ -199,6 +199,15 @@ export interface GitHubRepositoryApi {
     token: string,
     pullRequest: Pick<PullRequest, "nodeId">,
   ): Promise<Result<void, string>>;
+  /**
+   * Whether the repository allows auto-merge (REST `allow_auto_merge`, ADR 0009). GitHub's REST
+   * reference ("Get a repository") says the merge-related settings are shown only to a caller with
+   * contents read and write, so this takes a token from `issueToken` (Contents: write). An answer
+   * without the field is an error naming that permission, never "not allowed". NOTE: unverified
+   * that an installation token without Contents: write gets the answer without the field (read in
+   * the reference, not observed). Check: issue a watch token in the box and GET the repository.
+   */
+  autoMergeAllowed(token: string): Promise<Result<boolean, string>>;
   /** GitHub's merge state of the pull request (draft, changed files, merge state, review). */
   pullRequestMergeState(token: string, number: number): Promise<Result<RawMergeState, string>>;
   /** Merges the pull request with a merge commit, only while its head is `sha` (`contents: write`). */
@@ -615,6 +624,23 @@ export const gitHubRepositoryApi = (
             nodeId: read.value.node_id,
           })
         : read;
+    },
+
+    autoMergeAllowed: async (token) => {
+      const what = "reading whether the repository allows auto-merge";
+      const read = await json(
+        what,
+        z.object({ allow_auto_merge: z.boolean().optional() }),
+        `${settings.apiUrl}${repoPath}`,
+        { method: "GET", authorization: bearer(token) },
+      );
+      if (!read.ok)
+        return read.error.includes("HTTP 403")
+          ? err(missingPermission(what, "Contents: write"))
+          : read;
+      // GitHub leaves the merge settings out for a caller without Contents: write.
+      const allowed = read.value.allow_auto_merge;
+      return allowed === undefined ? err(missingPermission(what, "Contents: write")) : ok(allowed);
     },
 
     pullRequestMergeState: async (token, number) => {

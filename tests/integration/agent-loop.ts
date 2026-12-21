@@ -129,7 +129,7 @@ export const waitFor = async <T>(
 // All three suites share the same numeric UIDs. A Linux abstract socket releases the lock
 // automatically if a test process exits unexpectedly.
 const poolLock = createServer();
-const start = async (identity: boolean, merge: "auto-merge" | "external") => {
+const start = async (identity: boolean, autoMergeAllowed: boolean) => {
   await waitFor(async () => {
     poolLock.listen("\0aiorg-test-61000");
     await once(poolLock, "listening");
@@ -210,8 +210,9 @@ const start = async (identity: boolean, merge: "auto-merge" | "external") => {
   }
 
   // Publishing (ADR 0007): pushes go to the file upstream, the GitHub API is a fake in this
-  // process, and the business-term list holds a made-up term.
-  github = await startFakeGitHub(upstream);
+  // process, and the business-term list holds a made-up term. Whether the repository allows
+  // auto-merge is GitHub's setting, which the server follows (ADR 0009).
+  github = await startFakeGitHub(upstream, { autoMergeAllowed });
   const keyPath = join(workDir, "github-app.pem");
   writeFileSync(keyPath, github.privateKeyPem, { mode: 0o600 });
   const termsPath = join(workDir, "business-terms");
@@ -242,7 +243,6 @@ const start = async (identity: boolean, merge: "auto-merge" | "external") => {
           checksWaitMs: 20_000,
           checksPollMs: 200,
           pullRequestWatchMs: 300,
-          merge,
         },
       },
       dispatchIntervalMs: 100,
@@ -319,10 +319,11 @@ export const agentSuite = (
   name: string,
   tests: () => void,
   identity = false,
-  merge: "auto-merge" | "external" = "auto-merge",
+  /** Whether the fake repository allows auto-merge (ADR 0009). */
+  autoMergeAllowed = true,
 ) => {
   describe.skipIf(process.env["AIORG_AGENT_USERS"] === "unavailable")(name, () => {
-    beforeAll(() => start(identity, merge), 480_000);
+    beforeAll(() => start(identity, autoMergeAllowed), 480_000);
     afterAll(stop, 30_000);
     tests();
   });

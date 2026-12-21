@@ -82,6 +82,7 @@ const fakeApi = (
     updatePullRequest: refuse("update a pull request"),
     checkRunAnnotations: refuse("read annotations"),
     enableAutoMerge: refuse("enable auto-merge"),
+    autoMergeAllowed: refuse("read the auto-merge setting with the watch token"),
     jobLogTail: refuse("read job logs"),
     pullRequestDiscussion: (token, number) => {
       calls.push(`discussion ${token} ${String(number)}`);
@@ -172,6 +173,10 @@ describe("gitHubPullRequestMerging (ADR 0008 decisions 25 and 27)", () => {
         calls.push(`auto-merge ${token} ${pull.nodeId}`);
         return Promise.resolve(ok(undefined));
       },
+      autoMergeAllowed: (token) => {
+        calls.push(`auto-merge-setting ${token}`);
+        return Promise.resolve(ok(false));
+      },
       mergePullRequest: (token, number, sha) => {
         calls.push(`merge ${token} ${String(number)} ${sha}`);
         return Promise.resolve(ok(undefined));
@@ -188,6 +193,12 @@ describe("gitHubPullRequestMerging (ADR 0008 decisions 25 and 27)", () => {
     const { merging, calls } = writer();
     expect(await merging.reserveAutoMerge(pullRequest)).toEqual(ok(undefined));
     expect(calls).toEqual(["write-token", "state write-token 7", "auto-merge write-token PR_7"]);
+  });
+
+  it("reads whether the repository allows auto-merge with a write token (ADR 0009)", async () => {
+    const { merging, calls } = writer();
+    expect(await merging.autoMergeAllowed()).toEqual(ok(false));
+    expect(calls).toEqual(["write-token", "auto-merge-setting write-token"]);
   });
 
   it("merges at the head it is given and closes, with a write token", async () => {

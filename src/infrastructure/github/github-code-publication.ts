@@ -13,7 +13,6 @@ import {
   PULL_REQUEST_TITLE_MAX_LENGTH,
 } from "../../domain/code-change-text.js";
 import { conversationCommentKey, threadCommentKey } from "../../domain/pull-request-discussion.js";
-import type { MergePolicy } from "../../domain/pull-request-watch.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import {
   findInPushedLog,
@@ -55,8 +54,6 @@ export interface GitHubCodePublicationOptions {
   readonly author: CommitAuthor;
   /** The branch pull requests target (the code repository's branch). */
   readonly baseBranch: string;
-  /** Whether the server reserves auto-merge on the pull requests it opens (ADR 0008 decision 25). */
-  readonly mergePolicy: MergePolicy;
   /** Whether pushes go over https (then they carry an installation token). */
   readonly pushesOverHttps: boolean;
   /** Reads what must not be published, each time (the term list may change). */
@@ -164,6 +161,21 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
     return findings.length > 0 ? err({ kind: "content-refused", findings }) : ok(undefined);
   };
 
+  /**
+   * Reserves auto-merge only when the repository allows it (ADR 0009). A setting that could not
+   * be read is a failed reservation: the pull request is open all the same.
+   */
+  const reserveIfAllowed = async (
+    token: string,
+    pullRequest: PullRequest,
+  ): Promise<AutoMergeOutcome> => {
+    const allowed = await options.github.autoMergeAllowed(token);
+    if (!allowed.ok) return { kind: "failed", reason: allowed.error };
+    if (!allowed.value) return { kind: "not-reserved", why: "not-allowed" };
+    const enabled = await options.github.enableAutoMerge(token, pullRequest);
+    return enabled.ok ? { kind: "enabled" } : { kind: "failed", reason: enabled.error };
+  };
+
   return {
     commit: async (work, message, replaceUnpushed) => {
       const reader = options.readerOf(work);
@@ -253,16 +265,12 @@ export const gitHubCodePublication = (options: GitHubCodePublicationOptions): Co
         if (!opened.ok) return githubFailed(opened.error);
         pullRequest = opened.value;
       }
-      // By the Organization's merge policy, never by the executor (ADR 0008 decision 25). A failure
-      // is not the executor's to fix: the watch reserves again, or merges once GitHub finds the
-      // pull request mergeable.
-      let autoMerge: AutoMergeOutcome;
-      if (options.mergePolicy === "external") autoMerge = { kind: "not-reserved", why: "external" };
-      else if (request.draft) autoMerge = { kind: "not-reserved", why: "draft" };
-      else {
-        const enabled = await options.github.enableAutoMerge(token.value, pullRequest);
-        autoMerge = enabled.ok ? { kind: "enabled" } : { kind: "failed", reason: enabled.error };
-      }
+      // By the repository's own GitHub settings, never by the executor (ADR 0008 decision 25, ADR
+      // 0009). A failure is not the executor's to fix: the watch reads the setting again, and
+      // reserves again or merges once GitHub finds the pull request mergeable.
+      const autoMerge: AutoMergeOutcome = request.draft
+        ? { kind: "not-reserved", why: "draft" }
+        : await reserveIfAllowed(token.value, pullRequest);
       return ok({ number: pullRequest.number, url: pullRequest.url, created, autoMerge });
     },
 

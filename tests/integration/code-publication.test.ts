@@ -39,8 +39,9 @@ agentSuite("publishing a task's code", () => {
     });
     expect(response.status).toBe(201);
     const { taskId } = submitRequestResponse.parse(await response.json());
-    // Reported with its pull request open; the server reserved auto-merge by the default merge
-    // policy, so GitHub merges it once its checks pass and the task completes (ADR 0008).
+    // Reported with its pull request open; the repository allows auto-merge, so the server
+    // reserved it and GitHub merges it once its checks pass and the task completes (ADR 0008,
+    // ADR 0009).
     const task = await waitFor(async () => {
       const found = (await fetchBoard()).find((item) => item.id === taskId);
       return found?.state === "completed" || found?.state === "abandoned" ? found : undefined;
@@ -112,6 +113,15 @@ agentSuite("publishing a task's code", () => {
     expect(reserved.length).toBeGreaterThan(0);
     expect(reserved[0]?.body).toMatchObject({ variables: { id: "PR_1" } });
     expect(requests.filter((r) => r.method === "PUT")).toEqual([]);
+    // It read the repository's setting before reserving (ADR 0009).
+    const setting = requests.findIndex(
+      (r) => r.method === "GET" && r.path === `/repos/${FAKE_REPOSITORY}`,
+    );
+    const reservedAt = requests.findIndex((r) =>
+      JSON.stringify(r.body ?? "").includes("enablePullRequestAutoMerge"),
+    );
+    expect(setting).toBeGreaterThanOrEqual(0);
+    expect(setting).toBeLessThan(reservedAt);
     const updates = requests.filter((r) => r.method === "PATCH");
     expect(updates).toHaveLength(1);
     expect(updates[0]?.path).toBe("/repos/octo/fixture/pulls/1");
@@ -288,12 +298,13 @@ agentSuite("publishing a task's code", () => {
   }, 180_000);
 });
 
-// A repository whose own process merges its pull requests (the publish.merge "external" policy,
-// ADR 0008 decision 25): the server reserves nothing and merges nothing, and waits for the merge
-// or the close. Conflicts are still the executor's, and a pull request left with no change is
-// closed by the server (decision 27).
+// A repository that does not allow auto-merge merges its pull requests by its own process (ADR
+// 0009): the server reserves nothing and merges nothing, and waits for the merge or the close.
+// Conflicts are still the executor's, and a pull request left with no change is closed by the
+// server (ADR 0008 decision 27). The server reads the setting each round, so once the repository
+// allows auto-merge it merges a pull request GitHub finds mergeable.
 agentSuite(
-  "a repository whose own process merges",
+  "a repository that does not allow auto-merge",
   () => {
     const submitTask = async (text: string) => {
       const response = await ownerFetch(`${baseUrl}/api/requests`, {
@@ -319,17 +330,28 @@ agentSuite(
         JSON.stringify(r.body ?? "").includes("enablePullRequestAutoMerge"),
       );
 
-    it("reserves nothing, merges nothing, and completes the task once the outside process merges", async () => {
-      const taskId = await submitTask("merge-probe external: README を変えて");
+    const askedAbout = async (taskId: string) =>
+      escalationsResponse
+        .parse(await (await ownerFetch(`${baseUrl}/api/escalations`)).json())
+        .escalations.filter((item) => item.taskId === taskId);
+
+    it("reserves nothing, merges nothing, asks nothing, and completes the task once the outside process merges", async () => {
+      // GitHub waits for a code owner, which the server would ask the owner about where the
+      // repository allows auto-merge (ADR 0008 decision 26); here the repository's process decides.
+      github?.requireCodeOwnerReview("Merge probe outside");
+      const taskId = await submitTask("merge-probe outside: README を変えて");
       const waiting = await awaitingPullRequest(taskId);
-      expect(waiting.artifact).toContain("the repository's own process merges it");
-      // Several rounds of the watch on a pull request GitHub would merge: nothing happens.
+      expect(waiting.artifact).toContain(
+        "auto-merge not reserved: the repository does not allow auto-merge; it is merged by the repository's own process",
+      );
+      // Several rounds of the watch: nothing happens.
       await new Promise((done) => setTimeout(done, 2_000));
       expect((await fetchBoard()).find((item) => item.id === taskId)?.state).toBe(
         "awaiting-pull-request",
       );
       expect(reservations()).toEqual([]);
       expect((github?.requests ?? []).filter((r) => r.method === "PUT")).toEqual([]);
+      expect(await askedAbout(taskId)).toEqual([]);
 
       expect(github?.mergePullRequest(waiting.pullRequest.number)).toBe(true);
       const task = await finished(taskId);
@@ -370,9 +392,38 @@ agentSuite(
       expect(reservations()).toEqual([]);
       expect(serverLog()).toContain(`task ${taskId} completed: pull request already-in-base`);
     }, 300_000);
+
+    // Last in the suite: it changes the repository's setting for the rest of it.
+    it("merges a pull request GitHub finds mergeable once the repository allows auto-merge", async () => {
+      const taskId = await submitTask("merge-probe late: README を変えて");
+      const waiting = await awaitingPullRequest(taskId);
+      const { number } = waiting.pullRequest;
+      expect(waiting.artifact).toContain("the repository does not allow auto-merge");
+      // Its checks passed and nothing blocks it: GitHub would merge it now.
+      await waitFor(
+        async () => ((await github?.mergeStatusOf(number)) === "CLEAN" ? true : undefined),
+        90_000,
+      );
+      github?.allowAutoMerge(true);
+
+      const task = await finished(taskId);
+      expect(task.state).toBe("completed");
+      if (task.state !== "completed") return;
+      expect(task.pullRequest).toEqual({ ...waiting.pullRequest, outcome: "merged" });
+      // GitHub found it mergeable already, so the server merged it itself at its head.
+      const merges = (github?.requests ?? []).filter(
+        (r) =>
+          r.method === "PUT" &&
+          r.path === `/repos/${FAKE_REPOSITORY}/pulls/${String(number)}/merge`,
+      );
+      expect(merges).toHaveLength(1);
+      expect(merges[0]?.body).toMatchObject({ merge_method: "merge" });
+      expect(reservations()).toEqual([]);
+      expect(serverLog()).toContain(`task ${taskId} pull request #${String(number)}: merged at`);
+    }, 300_000);
   },
   false,
-  "external",
+  false,
 );
 
 // Tasks that completed before ADR 0008 left their pull requests open with nobody to fix them. At

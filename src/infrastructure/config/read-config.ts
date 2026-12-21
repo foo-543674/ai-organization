@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import type { ListedAuthor } from "../../domain/pull-request-discussion.js";
-import type { MergePolicy } from "../../domain/pull-request-watch.js";
 import { err, ok, type Result } from "../../domain/result.js";
 import type { RoleId } from "../../domain/role.js";
 
@@ -97,13 +96,16 @@ const publishFields = z.strictObject({
   /** How often the server reads the pull requests of tasks awaiting them (ADR 0008 decision 3). */
   pullRequestWatchMs: z.int().positive().default(60_000),
   /**
-   * How the tasks' pull requests get merged (ADR 0008 decision 25): "auto-merge" (the default),
-   * the server reserves GitHub's auto-merge on them (and merges one GitHub already finds
-   * mergeable), and asks the owner for what only the owner can give; "external", the repository
-   * has its own merge process (one that forbids auto-merge, say), so the server neither reserves
-   * nor merges and waits for the pull request to be merged or closed.
+   * Removed (ADR 0009 replaces ADR 0008 decision 25): the server follows the work repository's own
+   * GitHub settings (whether it allows auto-merge, its rulesets and required checks) instead. A
+   * config that still has it is refused with what to delete, so nobody believes it still applies.
    */
-  merge: z.enum(["auto-merge", "external"]).default("auto-merge"),
+  merge: z
+    .never({
+      error:
+        "codeRepository.publish.merge is no longer read: delete it. The server now follows the repository's GitHub settings (reserves auto-merge only where the repository allows it, otherwise waits for the repository's own process) (ADR 0009)",
+    })
+    .optional(),
   /**
    * The GitHub accounts whose comments on a task's pull request go to its executor as quoted data
    * (ADR 0008 decision 7): the owner and the reviewers the owner chose, AI bot accounts included
@@ -246,8 +248,6 @@ export interface CodePublishing {
   readonly checksWaitMs: number;
   readonly checksPollMs: number;
   readonly pullRequestWatchMs: number;
-  /** Who merges the tasks' pull requests (ADR 0008 decision 25). */
-  readonly merge: MergePolicy;
   /** Whose pull request comments the executor is given (ADR 0008 decision 7). */
   readonly commentAuthors: readonly ListedAuthor[];
 }
@@ -333,7 +333,6 @@ export const parseConfig = (
       checksWaitMs,
       checksPollMs,
       pullRequestWatchMs,
-      merge,
       commentAuthors,
     } = publish;
     const businessTerms: BusinessTermsCheck =
@@ -358,7 +357,6 @@ export const parseConfig = (
         checksWaitMs,
         checksPollMs,
         pullRequestWatchMs,
-        merge,
         commentAuthors: commentAuthors.map(({ login, id }) => ({
           login,
           ...(id === undefined ? {} : { id }),

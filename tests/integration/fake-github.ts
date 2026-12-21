@@ -13,6 +13,8 @@ import type { AddressInfo } from "node:net";
 // a pull request opened with a seeded title starts with that discussion (ADR 0008 decision 7).
 // A pull request opened with a title marked for code owners waits for their approval, which
 // nobody gives; GraphQL's mergeStateStatus says what blocks a pull request (ADR 0008 decision 26).
+// The repository allows auto-merge or not (REST `allow_auto_merge`); where it does not, GitHub
+// refuses to reserve it (ADR 0009).
 
 export const FAKE_REPOSITORY = "octo/fixture";
 /** The account the App's replies are written as. */
@@ -80,6 +82,10 @@ export interface FakeGitHub {
   openPullRequest(pull: { readonly head: string; readonly autoMerge: boolean }): number;
   /** A pull request opened later with this title waits for a code owner's approval. */
   requireCodeOwnerReview(title: string): void;
+  /** GraphQL's mergeStateStatus of the pull request now; undefined if there is no such one. */
+  mergeStatusOf(number: number): Promise<string | undefined>;
+  /** Changes whether the repository allows auto-merge, as its admin would in its settings. */
+  allowAutoMerge(allowed: boolean): void;
   /** Merges the pull request as a process outside the server would; false if it is not open. */
   mergePullRequest(number: number): boolean;
   /** Whether the pull request was closed without being merged. */
@@ -155,8 +161,12 @@ const readBody = async (req: IncomingMessage): Promise<unknown> => {
   return text === "" ? undefined : (JSON.parse(text) as unknown);
 };
 
-export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => {
+export const startFakeGitHub = async (
+  upstream: string,
+  options: { readonly autoMergeAllowed: boolean } = { autoMergeAllowed: true },
+): Promise<FakeGitHub> => {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let autoMergeAllowed = options.autoMergeAllowed;
   const requests: FakeRequest[] = [];
   const pulls: {
     number: number;
@@ -251,6 +261,11 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       };
     }
     if (query.includes("enablePullRequestAutoMerge")) {
+      if (!autoMergeAllowed)
+        return {
+          data: { enablePullRequestAutoMerge: null },
+          errors: [{ message: "Auto merge is not allowed for this repository" }],
+        };
       const pull = pulls.find((item) => pullResponse(item).node_id === variables["id"]);
       if (pull !== undefined) pull.autoMerge = true;
       return { data: { enablePullRequestAutoMerge: { clientMutationId: null } } };
@@ -384,6 +399,14 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
       return true;
     }
     if (!byToken) return send(res, 401, { message: "Bad credentials" });
+
+    // The repository, with its merge settings (GitHub shows them to a token that may write
+    // contents; the fake has one token for all).
+    if (method === "GET" && target.pathname === repo)
+      return send(res, 200, {
+        full_name: FAKE_REPOSITORY,
+        allow_auto_merge: autoMergeAllowed,
+      });
 
     if (method === "GET" && target.pathname === `${repo}/pulls`) {
       const head = target.searchParams.get("head") ?? "";
@@ -584,6 +607,13 @@ export const startFakeGitHub = async (upstream: string): Promise<FakeGitHub> => 
     },
     requireCodeOwnerReview: (title) => {
       codeOwnerTitles.add(title);
+    },
+    mergeStatusOf: async (number) => {
+      const pull = pulls.find((item) => item.number === number);
+      return pull === undefined ? undefined : (await mergeStateOf(pull)).status;
+    },
+    allowAutoMerge: (allowed) => {
+      autoMergeAllowed = allowed;
     },
     mergePullRequest: (number) => {
       const pull = pulls.find((item) => item.number === number);
