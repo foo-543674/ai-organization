@@ -212,7 +212,6 @@ const publication: CodePublication =
         readerOf: (work) => agents.readerOf(work.agentId, work.taskId),
         author: publishing.author,
         baseBranch: code.branch,
-        mergePolicy: publishing.merge,
         pushesOverHttps: isHttpsUrl(code.url),
         // The values of the variables passed to any agent: none of them may leave the box in a
         // push or a pull request (ADR 0007). PATH and HOME are not secrets.
@@ -302,7 +301,6 @@ const watch =
           pullRequests: gitHubPullRequestReading(github, commentAuthors),
           threads: gitHubThreadResolution(github),
           merging: gitHubPullRequestMerging(github),
-          mergePolicy: publishing.merge,
           commentAuthors,
           handoffIds: randomPullRequestHandoffIdIssuer,
           eventIds: randomEventIdIssuer,
@@ -338,6 +336,11 @@ const watch =
           },
           reportUnread: (task, reason) => {
             console.error(`task ${task.id} pull request not read: ${reason}`);
+          },
+          reportAutoMergeUnread: (reason) => {
+            console.error(
+              `whether the repository allows auto-merge not read (no reservation, merge or merge question this round): ${reason}`,
+            );
           },
         }),
         intervalMs: publishing.pullRequestWatchMs,

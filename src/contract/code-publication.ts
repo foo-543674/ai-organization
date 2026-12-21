@@ -51,9 +51,9 @@ export const pullRequestResponse = z.object({
   number: z.int(),
   url: z.string(),
   created: z.boolean(),
-  /** Whether the server reserved auto-merge, by the Organization's merge policy (ADR 0008). */
+  /** Whether the server reserved auto-merge, by the repository's own GitHub settings (ADR 0009). */
   autoMerge: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("not-reserved"), why: z.enum(["external", "draft"]) }),
+    z.object({ kind: z.literal("not-reserved"), why: z.enum(["not-allowed", "draft"]) }),
     z.object({ kind: z.literal("enabled") }),
     z.object({ kind: z.literal("failed"), reason: z.string() }),
   ]),

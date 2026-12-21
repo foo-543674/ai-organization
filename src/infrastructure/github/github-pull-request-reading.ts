@@ -51,9 +51,15 @@ export const toMergeState = (raw: RawMergeState): MergeState => ({
 
 /**
  * Reserves auto-merge, merges and closes the tasks' pull requests with a token that may write
- * contents and pull requests, issued for each (ADR 0008 decisions 25 and 27).
+ * contents and pull requests, issued for each (ADR 0008 decisions 25 and 27); reads with the same
+ * kind of token whether the repository allows auto-merge (ADR 0009).
  */
 export const gitHubPullRequestMerging = (github: GitHubRepositoryApi): PullRequestMerging => ({
+  autoMergeAllowed: async () => {
+    const token = await github.issueToken();
+    if (!token.ok) return token;
+    return github.autoMergeAllowed(token.value);
+  },
   reserveAutoMerge: async (pullRequest) => {
     const token = await github.issueToken();
     if (!token.ok) return token;

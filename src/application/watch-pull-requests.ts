@@ -25,11 +25,11 @@ import {
   type DiscussionFindings,
   type ExecutorBlocker,
   type MergeFindings,
-  type MergePolicy,
   type MergeRequirement,
   type MergeRequirements,
   type PullRequestBlocker,
   type PullRequestObservation,
+  type RepositoryAutoMerge,
   type UnresolvedThreads,
 } from "../domain/pull-request-watch.js";
 import type { TaskId } from "../domain/ids.js";
@@ -63,10 +63,11 @@ export interface WatchPullRequestsDeps {
   readonly pullRequests: PullRequestReading;
   /** Resolves the threads of authors outside the list who may not write (ADR 0008 decision 7). */
   readonly threads: ThreadResolution;
-  /** Reserves auto-merge, merges and closes the tasks' pull requests (ADR 0008 decision 25). */
+  /**
+   * Reserves auto-merge, merges and closes the tasks' pull requests (ADR 0008 decision 25), and
+   * reads whether the repository allows auto-merge, which the server follows (ADR 0009).
+   */
   readonly merging: PullRequestMerging;
-  /** How the work repository merges pull requests: auto-merge by the server, or its own process. */
-  readonly mergePolicy: MergePolicy;
   /** The authors whose comments go to the executor (the owner and the reviewers the owner chose). */
   readonly commentAuthors: readonly ListedAuthor[];
   readonly handoffIds: PullRequestHandoffIdIssuer;
@@ -80,6 +81,11 @@ export interface WatchPullRequestsDeps {
   readonly reportEscalated: (handoff: PullRequestHandoff) => void;
   /** A pull request that could not be read this time; the next step reads it again. */
   readonly reportUnread: (task: AwaitingPullRequestTask, reason: string) => void;
+  /**
+   * Whether the repository allows auto-merge could not be read this round: the server neither
+   * reserves nor merges nor asks about the merge until a later round reads it (ADR 0009).
+   */
+  readonly reportAutoMergeUnread: (reason: string) => void;
   /** A thread the server resolved unread (its link and authors, never its text). */
   readonly reportDismissed: (task: AwaitingPullRequestTask, thread: ThreadRef) => void;
   /** What the server did itself to get the pull request merged (reserved auto-merge, merged). */
@@ -448,6 +454,7 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
     observation: Extract<PullRequestObservation, { state: "open" }>,
     marks: CommentMarks,
     discussion: DiscussionFindings | undefined,
+    autoMerge: RepositoryAutoMerge,
   ): Promise<MergeFindings | undefined> => {
     const read = await deps.pullRequests.readMergeState(task.pullRequest);
     if (!read.ok) {
@@ -467,7 +474,7 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
       unexplainedBlockMs = now.getTime() - since.getTime();
     } else unexplainedSince.delete(task.id);
     const reasons = mergeRequirementsOf({
-      policy: deps.mergePolicy,
+      autoMerge,
       merge: read.value,
       checks: observation.checks,
       openThreads,
@@ -492,9 +499,10 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
     observation: PullRequestObservation,
     merge: MergeFindings,
     mayMerge: boolean,
+    autoMerge: RepositoryAutoMerge,
   ): Promise<void> => {
     const action = decideMergeAction({
-      policy: deps.mergePolicy,
+      autoMerge,
       observation,
       merge: merge.state,
     });
@@ -536,6 +544,18 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
       );
   };
 
+  /**
+   * Whether the repository allows auto-merge, read at most once per round (the setting may change
+   * between rounds, so it is never kept longer) and only when a pull request is open.
+   */
+  let autoMergeOfRound: Promise<RepositoryAutoMerge> | undefined;
+  const readAutoMerge = async (): Promise<RepositoryAutoMerge> => {
+    const read = await deps.merging.autoMergeAllowed();
+    if (read.ok) return read.value ? "allowed" : "not-allowed";
+    deps.reportAutoMergeUnread(read.error);
+    return "unknown";
+  };
+
   const watchTask = async (task: AwaitingPullRequestTask): Promise<void> => {
     const observed = await deps.pullRequests.observe(task.id, task.pullRequest);
     if (!observed.ok) {
@@ -545,12 +565,15 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
     const observation = observed.value;
     let discussion: DiscussionFindings | undefined;
     let merge: MergeFindings | undefined;
+    let autoMerge: RepositoryAutoMerge = "unknown";
     if (observation.state === "open") {
+      autoMergeOfRound ??= readAutoMerge();
+      autoMerge = await autoMergeOfRound;
       // The marks are read before GitHub: a reply marks its comments only after resolving the
       // thread, so a thread marked here is already resolved in what GitHub answers next.
       const marks = await deps.handoffs.commentMarks(task.organizationId, task.id);
       discussion = await readComments(task, marks);
-      merge = await readMerge(task, observation, marks, discussion);
+      merge = await readMerge(task, observation, marks, discussion, autoMerge);
     } else {
       unexplainedSince.delete(task.id);
       tried.delete(task.id);
@@ -586,7 +609,13 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
     // the task open or is being asked one now: a reservation still leaves the merge to GitHub's
     // rules.
     if ((step.kind === "none" || step.kind === "ask-owner") && !running && merge !== undefined)
-      await advanceMerge(task, observation, merge, step.kind === "none" && !awaitsDecision);
+      await advanceMerge(
+        task,
+        observation,
+        merge,
+        step.kind === "none" && !awaitsDecision,
+        autoMerge,
+      );
     switch (step.kind) {
       case "none":
         return;
@@ -626,6 +655,7 @@ export const watchPullRequests = (deps: WatchPullRequestsDeps) => {
   };
 
   return async (): Promise<void> => {
+    autoMergeOfRound = undefined;
     const tasks = await deps.tasks.list(deps.organizationId);
     for (const task of tasks) {
       if (task.state === "awaiting-pull-request") await watchTask(task);

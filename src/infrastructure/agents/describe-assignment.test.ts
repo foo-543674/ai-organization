@@ -255,11 +255,11 @@ it.each(["unclaimed-task-exists", "task-resumed"] as const)(
     // The server watches the pull request after the report and starts the executor again
     // (ADR 0008), so the executor no longer counts failed rounds itself.
     expect(text).toContain("you may report without waiting for the checks to pass");
-    // The server reserves auto-merge or leaves the merge to the repository's process; the
-    // executor neither merges nor reserves (ADR 0008 decision 25).
+    // The server reserves auto-merge or leaves the merge to the repository's process, by the
+    // repository's own settings; the executor neither merges nor reserves (ADR 0009).
     expect(text).not.toContain("--auto-merge");
     expect(text).toContain(
-      "Do not merge it and do not ask for it to be merged: the server takes it to its merge the way the Organization set for this repository.",
+      "Do not merge it and do not ask for it to be merged: the server takes it to its merge following the repository's own GitHub rules.",
     );
     // A failure the change cannot fix is reported, not escalated (ADR 0008 decision 28).
     expect(text).toContain(

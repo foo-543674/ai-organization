@@ -42,9 +42,19 @@ export interface ThreadResolution {
 
 /**
  * What the server does itself to a task's pull request to end it (ADR 0008 decisions 25 and 27):
- * reserve GitHub's auto-merge, merge it at a given head (refused if the head moved), or close it.
+ * reserve GitHub's auto-merge, merge it at a given head (refused if the head moved), or close it;
+ * and whether the repository allows auto-merge, which decides whether it does the first two at all
+ * (ADR 0009).
  */
 export interface PullRequestMerging {
+  /**
+   * Whether the work repository allows GitHub's auto-merge (ADR 0009). Read here, with the writing
+   * token, and not through PullRequestReading: GitHub shows a repository's merge settings only to
+   * a caller that may write its contents, so the read-only watch token could not read it. A
+   * failure (an error naming the permission when GitHub left the setting out) is never "not
+   * allowed".
+   */
+  autoMergeAllowed(): Promise<Result<boolean, string>>;
   reserveAutoMerge(pullRequest: PullRequestRef): Promise<Result<void, string>>;
   merge(pullRequest: PullRequestRef, head: string): Promise<Result<void, string>>;
   close(pullRequest: PullRequestRef): Promise<Result<void, string>>;

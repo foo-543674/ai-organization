@@ -25,7 +25,6 @@ import type { EventId } from "../../domain/organization-event.js";
 import {
   PULL_REQUEST_FIX_ATTEMPTS_MAX,
   UNEXPLAINED_BLOCK_GRACE_MS,
-  type MergePolicy,
   type MergeState,
   type PullRequestObservation,
 } from "../../domain/pull-request-watch.js";
@@ -97,9 +96,13 @@ const conflicting = (head: string): OpenObservation => ({
   conflicts: "yes",
 });
 
+/**
+ * With `allowsAutoMerge`, whether the repository allows auto-merge (ADR 0009); a string fails the
+ * read of the setting.
+ */
 const setup = async (
   ownerWording: OwnerWording = "ja",
-  mergePolicy: MergePolicy = "auto-merge",
+  allowsAutoMerge: boolean | string = true,
 ) => {
   const db = openDatabase(":memory:");
   let tick = Date.UTC(2026, 11, 18);
@@ -201,6 +204,11 @@ const setup = async (
   /** What the server did itself to the pull request (reserve, merge, close), in order. */
   const merged: string[] = [];
   let closeFailure: string | undefined;
+  /** Whether the repository allows auto-merge; a string fails the read (ADR 0009). */
+  let autoMergeSetting: boolean | string = allowsAutoMerge;
+  /** How often the watch read the setting, and what it could not read. */
+  let autoMergeReads = 0;
+  const autoMergeUnread: string[] = [];
   /** The pull request's comments as the reading keeps them; a string answers a read failure. */
   let discussion: PullRequestDiscussion | string = NO_DISCUSSION;
   /** Write access per login; a missing login answers a failure (an unknown account). */
@@ -235,6 +243,12 @@ const setup = async (
       },
     },
     merging: {
+      autoMergeAllowed: () => {
+        autoMergeReads += 1;
+        return Promise.resolve(
+          typeof autoMergeSetting === "string" ? err(autoMergeSetting) : ok(autoMergeSetting),
+        );
+      },
       reserveAutoMerge: () => {
         merged.push("reserve");
         return Promise.resolve(ok(undefined));
@@ -249,7 +263,7 @@ const setup = async (
         return Promise.resolve(ok(undefined));
       },
     },
-    mergePolicy,
+    reportAutoMergeUnread: (reason) => autoMergeUnread.push(reason),
     reportMerging: () => undefined,
     handoffIds: { issue: () => next("h") as PullRequestHandoffId },
     reportSettled: (task, dismissed) =>
@@ -362,6 +376,12 @@ const setup = async (
     failClose: (reason: string) => {
       closeFailure = reason;
     },
+    /** The repository's auto-merge setting from now on; a string fails the read (ADR 0009). */
+    allowAutoMerge: (value: boolean | string) => {
+      autoMergeSetting = value;
+    },
+    autoMergeReads: () => autoMergeReads,
+    autoMergeUnread,
     /** Moves the clock on, as time passing between two steps of the watch. */
     advance: (ms: number) => {
       tick += ms;
@@ -1321,8 +1341,8 @@ describe("the merge of the task's pull request (ADR 0008 decisions 25-27)", () =
     expect(s.merged).toEqual(["reserve", `merge ${head1}`]);
   });
 
-  it("leaves the merge to the repository's own process: no reservation, no merge, no question", async () => {
-    const s = await setup("ja", "external");
+  it("leaves the merge to a repository that does not allow auto-merge: no reservation, no merge, no question (ADR 0009)", async () => {
+    const s = await setup("ja", false);
     await s.run();
     s.mergeState({ status: "clean", autoMergeReserved: false });
     s.observe(passed(head1));
@@ -1334,6 +1354,94 @@ describe("the merge of the task's pull request (ADR 0008 decisions 25-27)", () =
     s.observe({ state: "merged" });
     await s.watch();
     expect((await s.task())?.state).toBe("completed");
+  });
+
+  it("reads the setting once per step and again on the next, following a change (ADR 0009)", async () => {
+    const s = await setup("ja", false);
+    await s.run();
+    s.mergeState({ status: "clean", autoMergeReserved: false });
+    s.observe(passed(head1));
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    expect(s.autoMergeReads()).toBe(1);
+    s.allowAutoMerge(true);
+    await s.watch();
+    expect(s.merged).toEqual([`merge ${head1}`]);
+    expect(s.autoMergeReads()).toBe(2);
+  });
+
+  it("reads the setting once per step however many pull requests are open (ADR 0009)", async () => {
+    const s = await setup();
+    const other = "t-2" as TaskId;
+    const second = openTask({
+      id: other,
+      organizationId: org,
+      request: "CHANGELOG を直して" as RequestText,
+      createdAt: new Date(Date.UTC(2026, 11, 18)),
+    });
+    await s.deps.tasks.open(second, {
+      id: "e-second" as EventId,
+      organizationId: org,
+      recordedBy: { kind: "owner" },
+      occurredAt: second.createdAt,
+      kind: "unclaimed-task-exists",
+      taskId: other,
+    });
+    // Each first run claims its own task, opens its pull request and reports.
+    s.acts["unclaimed-task-exists"] = async (assignment, as) => {
+      const id = assignment.event.taskId;
+      const claimed = await claimTaskForAgent(s.deps)({
+        organizationId: org,
+        taskId: id,
+        identity: as,
+      });
+      if (!claimed.ok) throw new Error(`claim refused: ${claimed.error.kind}`);
+      await s.deps.tasks.recordPullRequest(
+        org,
+        id,
+        id === taskId
+          ? pullRequest
+          : { number: 8, url: "https://github.example/octo/fixture/pull/8" },
+        new Date(Date.UTC(2026, 11, 18, 1)),
+      );
+      const reported = await reportTaskResult(s.deps)({
+        organizationId: org,
+        taskId: id,
+        identity: as,
+        artifact: "最初の報告" as ArtifactText,
+      });
+      if (!reported.ok) throw new Error(`report refused: ${reported.error.kind}`);
+      return { kind: "finished", output: "" };
+    };
+    await s.run();
+    await s.run();
+    const states = await Promise.all(
+      [taskId, other].map(async (id) => (await s.deps.tasks.find(org, id))?.state),
+    );
+    expect(states).toEqual(["awaiting-pull-request", "awaiting-pull-request"]);
+    s.observe(passed(head1));
+    await s.watch();
+    expect(s.autoMergeReads()).toBe(1);
+    await s.watch();
+    expect(s.autoMergeReads()).toBe(2);
+  });
+
+  it("does nothing toward the merge and asks nothing when the setting cannot be read, but still hands back the cause (ADR 0009)", async () => {
+    const reason =
+      "reading whether the repository allows auto-merge: GitHub refused; the GitHub App may need the Contents: write permission";
+    const s = await setup("ja", reason);
+    await s.run();
+    s.mergeState({ status: "clean", autoMergeReserved: false });
+    s.observe(passed(head1));
+    await s.watch();
+    s.mergeState({ status: "blocked", review: "review-required", codeOwnerRequested: true });
+    await s.watch();
+    expect(s.merged).toEqual([]);
+    expect(await s.escalations()).toEqual([]);
+    expect(s.autoMergeUnread).toEqual([reason, reason]);
+    s.observe(failing(head1, "gates"));
+    await s.watch();
+    expect(s.handedOff.map((handoff) => handoff.blocker.kind)).toEqual(["checks-failed"]);
   });
 
   it("closes a pull request whose change is in the base already, and completes the task with a note", async () => {
@@ -1358,8 +1466,8 @@ describe("the merge of the task's pull request (ADR 0008 decisions 25-27)", () =
     expect(s.settled).toEqual([`${taskId} `]);
   });
 
-  it("closes the emptied pull request also in a repository that merges by its own process, even with a question open", async () => {
-    const s = await setup("ja", "external");
+  it("closes the emptied pull request also in a repository that does not allow auto-merge, even with a question open", async () => {
+    const s = await setup("ja", false);
     s.acts["unclaimed-task-exists"] = async (_, as) => {
       await s.agent.claim(as);
       await s.agent.openPullRequest();

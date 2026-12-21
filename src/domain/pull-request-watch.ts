@@ -66,12 +66,14 @@ export const mergeRequirements = (reasons: readonly MergeRequirement[]): MergeRe
 });
 
 /**
- * How the tasks' pull requests get merged in the Organization's work repository (ADR 0008
- * decision 25): the server reserves GitHub's auto-merge (`auto-merge`, the default), or the
- * repository has its own merge process the server leaves the merge to (`external`): the server
- * then never reserves nor merges, and waits for the pull request to be merged or closed.
+ * Whether the work repository allows GitHub's auto-merge, as the server read it this time (ADR
+ * 0009: the server follows the work repository's own merge rules). `allowed`: the server reserves
+ * auto-merge, or merges a pull request GitHub already finds mergeable, and asks the owner for what
+ * only the owner can give. `not-allowed`: the repository's own process merges or closes the pull
+ * request; the server never reserves nor merges, and asks nothing about the merge. `unknown`: the
+ * setting could not be read; the server does neither until it reads it again.
  */
-export type MergePolicy = "auto-merge" | "external";
+export type RepositoryAutoMerge = "allowed" | "not-allowed" | "unknown";
 
 /**
  * GitHub's view of whether a pull request can be merged (GraphQL `mergeStateStatus`,
@@ -109,20 +111,21 @@ export const blockedUnexplained = (merge: MergeState): boolean =>
   merge.review !== "changes-requested";
 
 /**
- * What only the owner can give for the pull request to be merged, under the auto-merge policy;
- * nothing under the external one (its own process decides, and its conditions may differ from what
- * GitHub shows). An unexplained block counts only once it lasted UNEXPLAINED_BLOCK_GRACE_MS with
- * the checks passed and no review thread open (the threads have their own cause).
+ * What only the owner can give for the pull request to be merged, when the repository allows
+ * auto-merge; nothing otherwise (its own process decides, and its conditions may differ from what
+ * GitHub shows; or the setting is unknown this time). An unexplained block counts only once it
+ * lasted UNEXPLAINED_BLOCK_GRACE_MS with the checks passed and no review thread open (the threads
+ * have their own cause).
  */
 export const mergeRequirementsOf = (input: {
-  readonly policy: MergePolicy;
+  readonly autoMerge: RepositoryAutoMerge;
   readonly merge: MergeState;
   readonly checks: "pending" | "success" | "failure";
   readonly openThreads: boolean;
   /** How long the same head has been blocked with nothing else to explain it, so far. */
   readonly unexplainedBlockMs: number;
 }): readonly MergeRequirement[] => {
-  if (input.policy === "external") return [];
+  if (input.autoMerge !== "allowed") return [];
   const { merge } = input;
   const reasons: MergeRequirement[] = [];
   if (merge.draft) reasons.push("draft");
@@ -146,15 +149,16 @@ export const mergeRequirementsAskedKey = (blocker: MergeRequirements, head: stri
   `merge-requirements:${blocker.reasons.join(",")}@${head}`;
 
 /**
- * What the server does itself to get the pull request merged under the auto-merge policy (ADR 0008
- * decision 25), when nothing is left for the executor: reserve auto-merge on it, or, when GitHub
- * already finds it mergeable (auto-merge cannot be reserved then; the gh CLI merges such a pull
- * request directly the same way, CLEAN, HAS_HOOKS and UNSTABLE alike) and every check run of its
- * head passed, merge it at that head. UNSTABLE means only checks the rules do not require fail
- * (GitHub's auto-merge would merge it too); with every check run passed, those are commit statuses
- * the server cannot read. NOTE: unverified that GitHub refuses to reserve auto-merge in these
- * states (read in the gh CLI's source, pkg/cmd/pr/merge/merge.go, not observed). Check: call
- * enablePullRequestAutoMerge on a CLEAN pull request of a trial repository.
+ * What the server does itself to get the pull request merged when the repository allows
+ * auto-merge (ADR 0008 decision 25, ADR 0009), when nothing is left for the executor: reserve
+ * auto-merge on it, or, when GitHub already finds it mergeable (auto-merge cannot be reserved
+ * then; the gh CLI merges such a pull request directly the same way, CLEAN, HAS_HOOKS and UNSTABLE
+ * alike) and every check run of its head passed, merge it at that head. UNSTABLE means only
+ * checks the rules do not require fail (GitHub's auto-merge would merge it too); with every check
+ * run passed, those are commit statuses the server cannot read. NOTE: unverified that GitHub
+ * refuses to reserve auto-merge in these states (read in the gh CLI's source,
+ * pkg/cmd/pr/merge/merge.go, not observed). Check: call enablePullRequestAutoMerge on a CLEAN pull
+ * request of a trial repository.
  */
 export type MergeAction =
   | { readonly kind: "none" }
@@ -162,12 +166,12 @@ export type MergeAction =
   | { readonly kind: "merge"; readonly head: string };
 
 export const decideMergeAction = (input: {
-  readonly policy: MergePolicy;
+  readonly autoMerge: RepositoryAutoMerge;
   readonly observation: PullRequestObservation;
   readonly merge: MergeState;
 }): MergeAction => {
   const { observation, merge } = input;
-  if (input.policy === "external" || observation.state !== "open") return { kind: "none" };
+  if (input.autoMerge !== "allowed" || observation.state !== "open") return { kind: "none" };
   if (merge.draft || merge.autoMergeReserved || merge.changedFiles === 0) return { kind: "none" };
   switch (merge.status) {
     case "clean":

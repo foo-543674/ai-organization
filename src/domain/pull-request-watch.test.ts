@@ -16,7 +16,7 @@ import {
   UNEXPLAINED_BLOCK_GRACE_MS,
   type LastHandoff,
   type MergeFindings,
-  type MergePolicy,
+  type RepositoryAutoMerge,
   type MergeRequirement,
   type MergeState,
   type PullRequestObservation,
@@ -392,7 +392,7 @@ describe("merging (ADR 0008 decisions 25-27)", () => {
     overrides: Partial<Parameters<typeof mergeRequirementsOf>[0]> = {},
   ) =>
     mergeRequirementsOf({
-      policy: "auto-merge",
+      autoMerge: "allowed",
       merge,
       checks: "success",
       openThreads: false,
@@ -438,13 +438,19 @@ describe("merging (ADR 0008 decisions 25-27)", () => {
       expect(requirements(state(), { ...long, openThreads: true })).toEqual([]);
     });
 
-    it("names nothing when the repository merges by its own process", () => {
-      expect(
-        requirements(state({ review: "review-required", codeOwnerRequested: true }), {
-          policy: "external",
-        }),
-      ).toEqual([]);
-    });
+    it.each(["not-allowed", "unknown"] as const)(
+      "names nothing when the repository's auto-merge setting is %s (ADR 0009)",
+      (autoMerge) => {
+        const long = { unexplainedBlockMs: UNEXPLAINED_BLOCK_GRACE_MS };
+        expect(
+          requirements(state({ review: "review-required", codeOwnerRequested: true }), {
+            autoMerge,
+          }),
+        ).toEqual([]);
+        expect(requirements(state({ draft: true }), { autoMerge })).toEqual([]);
+        expect(requirements(state(), { ...long, autoMerge })).toEqual([]);
+      },
+    );
   });
 
   describe("blockedUnexplained", () => {
@@ -474,8 +480,8 @@ describe("merging (ADR 0008 decisions 25-27)", () => {
     const action = (
       merge: MergeState,
       observation: PullRequestObservation = passed,
-      policy: MergePolicy = "auto-merge",
-    ) => decideMergeAction({ policy, observation, merge });
+      autoMerge: RepositoryAutoMerge = "allowed",
+    ) => decideMergeAction({ autoMerge, observation, merge });
 
     it.each(["blocked", "behind", "unknown"] as const)(
       "reserves auto-merge on a pull request GitHub finds %s",
@@ -501,10 +507,20 @@ describe("merging (ADR 0008 decisions 25-27)", () => {
       expect(action(state({ status: "dirty" }))).toEqual({ kind: "none" });
     });
 
-    it("does nothing when the repository merges by its own process", () => {
-      expect(action(state(), passed, "external")).toEqual({ kind: "none" });
-      expect(action(state({ status: "clean" }), passed, "external")).toEqual({ kind: "none" });
-    });
+    it.each(["not-allowed", "unknown"] as const)(
+      "neither reserves nor merges when the repository's auto-merge setting is %s (ADR 0009)",
+      (autoMerge) => {
+        for (const status of [
+          "blocked",
+          "behind",
+          "unknown",
+          "clean",
+          "has-hooks",
+          "unstable",
+        ] as const)
+          expect(action(state({ status }), passed, autoMerge)).toEqual({ kind: "none" });
+      },
+    );
   });
 
   describe("decideWatchStep", () => {
